@@ -33,7 +33,9 @@ Download from the [releases page](https://github.com/minpeter/kiro-lb/releases):
 | Windows x64 | `kirolb-windows-x64.exe` |
 | Windows ARM64 | `kirolb-windows-arm64.exe` |
 | Linux x64 (static, any distro) | `kirolb-linux-x64.tar.gz` |
-| Linux ARM64 (static, any distro) | `kirolb-linux-arm64.tar.gz` |
+| Linux ARM64 (static, any distro / Raspberry Pi 3/4/5/Zero 2 W 64-bit OS) | `kirolb-linux-arm64.tar.gz` |
+| Linux ARMv7 (static, hard-float / Raspberry Pi 2/3/4/5/Zero 2 W 32-bit OS) | `kirolb-linux-armv7.tar.gz` |
+| Linux ARMv6 (static, hard-float / Raspberry Pi 1/Zero/Zero W) | `kirolb-linux-armv6.tar.gz` |
 
 The Windows files are the executable itself: download and run. The Linux
 files are a tarball so the executable bit survives the download:
@@ -74,7 +76,7 @@ paused. Concurrent checks share one request, and results less than one minute
 old are reused to avoid exhausting GitHub's API limit. Opening the tab or
 refreshing dashboard data alone does not trigger an external check.
 
-On standalone Linux and Windows release binaries (x64/ARM64), **Update and
+On standalone Linux and Windows release binaries (x64/ARM64/ARMv7/ARMv6), **Update and
 restart** asks for confirmation, downloads the matching release asset, verifies
 `SHA256SUMS` and the candidate's `--version`, and saves `<executable>.previous`
 before replacing the executable. It then drains active requests, flushes runtime
@@ -96,7 +98,7 @@ creating configuration files.
 
 ### Docker
 
-A multi-arch image (`linux/amd64`, `linux/arm64`) is published to GHCR:
+A multi-arch image (`linux/amd64`, `linux/arm64`, `linux/arm/v7`, `linux/arm/v6`) is published to GHCR:
 
 ```bash
 docker run -d --name kiro-lb -p 8000:8000   -v "$PWD/data:/app/data" --env-file .env   ghcr.io/minpeter/kiro-lb:main
@@ -388,7 +390,7 @@ can be removed after verifying the token-free workflow.
 The release workflow uses the default `GITHUB_TOKEN` to create a tag and a
 **draft** release, then directly calls the existing build workflow for that
 exact tag. It does not depend on a bot-created tag triggering another workflow.
-Rust/frontend checks and all four binary builds must pass before upload. The
+Rust/frontend checks and all six binary builds must pass before upload. The
 publisher downloads the uploaded assets, verifies `SHA256SUMS`, and only then
 makes the release public. Published releases are never overwritten.
 

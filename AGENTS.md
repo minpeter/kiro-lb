@@ -262,7 +262,7 @@ CI (`.github/workflows/build.yml`):
 2. `test`: fmt, clippy and `cargo test`.
 3. `binaries`: builds the release executables:
    - `kirolb-windows-x64.exe` and `kirolb-windows-arm64.exe` (static CRT);
-   - `kirolb-linux-x64` and `kirolb-linux-arm64` (musl, statically linked, so they run on any distro).
+   - `kirolb-linux-x64`, `kirolb-linux-arm64`, `kirolb-linux-armv7` and `kirolb-linux-armv6` (musl, statically linked, so they run on any distro, including all Raspberry Pi models).
 4. `release`: runs on `v*` tags and attaches the binaries plus `SHA256SUMS` to a GitHub release.
 5. `docker`: builds and pushes a multi-arch image from the Linux binaries.
 

@@ -15,11 +15,25 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn asset_name() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some("kirolb-windows-x64.exe"),
-        ("windows", "aarch64") => Some("kirolb-windows-arm64.exe"),
-        ("linux", "x86_64") => Some("kirolb-linux-x64.tar.gz"),
-        ("linux", "aarch64") => Some("kirolb-linux-arm64.tar.gz"),
+    asset_name_for(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("KIROLB_BUILD_TARGET"),
+    )
+}
+
+fn asset_name_for(os: &str, arch: &str, target: &str) -> Option<&'static str> {
+    match (os, arch, target) {
+        ("windows", "x86_64", _) => Some("kirolb-windows-x64.exe"),
+        ("windows", "aarch64", _) => Some("kirolb-windows-arm64.exe"),
+        ("linux", "x86_64", _) => Some("kirolb-linux-x64.tar.gz"),
+        ("linux", "aarch64", _) => Some("kirolb-linux-arm64.tar.gz"),
+        ("linux", "arm", "armv7-unknown-linux-musleabihf" | "armv7-unknown-linux-gnueabihf") => {
+            Some("kirolb-linux-armv7.tar.gz")
+        }
+        ("linux", "arm", "arm-unknown-linux-musleabihf" | "arm-unknown-linux-gnueabihf") => {
+            Some("kirolb-linux-armv6.tar.gz")
+        }
         _ => None,
     }
 }
@@ -328,6 +342,42 @@ fn atomic_copy(source: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_release_asset_names_for_supported_targets() {
+        assert_eq!(
+            asset_name_for("windows", "x86_64", "x86_64-pc-windows-msvc"),
+            Some("kirolb-windows-x64.exe")
+        );
+        assert_eq!(
+            asset_name_for("windows", "aarch64", "aarch64-pc-windows-msvc"),
+            Some("kirolb-windows-arm64.exe")
+        );
+        assert_eq!(
+            asset_name_for("linux", "x86_64", "x86_64-unknown-linux-musl"),
+            Some("kirolb-linux-x64.tar.gz")
+        );
+        assert_eq!(
+            asset_name_for("linux", "aarch64", "aarch64-unknown-linux-musl"),
+            Some("kirolb-linux-arm64.tar.gz")
+        );
+        assert_eq!(
+            asset_name_for("linux", "arm", "armv7-unknown-linux-musleabihf"),
+            Some("kirolb-linux-armv7.tar.gz")
+        );
+        assert_eq!(
+            asset_name_for("linux", "arm", "arm-unknown-linux-musleabihf"),
+            Some("kirolb-linux-armv6.tar.gz")
+        );
+        assert_eq!(
+            asset_name_for("linux", "arm", "arm-unknown-linux-musleabi"),
+            None
+        );
+        assert_eq!(
+            asset_name_for("macos", "aarch64", "aarch64-apple-darwin"),
+            None
+        );
+    }
 
     #[test]
     fn checksum_rejects_mismatch_and_ambiguity() {

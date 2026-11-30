@@ -97,6 +97,20 @@ jobs:
             target: aarch64-unknown-linux-musl
             bin: kirolb
             musl: true
+          - name: kirolb-linux-armv7
+            os: ubuntu-latest
+            target: armv7-unknown-linux-musleabihf
+            bin: kirolb
+            bootlin_arch: armv7-eabihf
+            bootlin_release: "2026.08-1"
+            bootlin_sha256: "9147bafae4aa272321a3c6440d04d83b7e23411b2d344f875541d84c4444ba9b"
+          - name: kirolb-linux-armv6
+            os: ubuntu-latest
+            target: arm-unknown-linux-musleabihf
+            bin: kirolb
+            bootlin_arch: armv6-eabihf
+            bootlin_release: "2026.08-1"
+            bootlin_sha256: "73521cb071ef27c529c223caf5e8f157d3b87a6d862d20f3a7a01b3e0eb3139e"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -114,6 +128,36 @@ jobs:
       - name: Install musl tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Cache Bootlin musl toolchain
+        if: matrix.bootlin_arch != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bootlin-toolchain
+          key: bootlin-${{ matrix.bootlin_arch }}-${{ matrix.bootlin_release }}-${{ matrix.bootlin_sha256 }}
+      - name: Install Bootlin musl toolchain
+        if: matrix.bootlin_arch != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain_dir="${{ runner.temp }}/bootlin-toolchain/${{ matrix.bootlin_arch }}--musl--stable-${{ matrix.bootlin_release }}"
+          if [ ! -x "$toolchain_dir/bin/arm-buildroot-linux-musleabihf-gcc" ]; then
+            mkdir -p "${{ runner.temp }}/bootlin-toolchain"
+            tarball="${{ matrix.bootlin_arch }}--musl--stable-${{ matrix.bootlin_release }}.tar.xz"
+            url="https://toolchains.bootlin.com/downloads/releases/toolchains/${{ matrix.bootlin_arch }}/tarballs/${tarball}"
+            curl -fsSL --retry 3 --retry-delay 5 -o "${{ runner.temp }}/${tarball}" "$url"
+            echo "${{ matrix.bootlin_sha256 }}  ${{ runner.temp }}/${tarball}" | sha256sum -c -
+            tar -xf "${{ runner.temp }}/${tarball}" -C "${{ runner.temp }}/bootlin-toolchain"
+            rm -f "${{ runner.temp }}/${tarball}"
+          fi
+          (cd "$toolchain_dir" && ./relocate-sdk.sh)
+          target_env="${{ matrix.target }}"
+          target_lower="${target_env//-/_}"
+          target_upper="${target_lower^^}"
+          {
+            echo "CC_${target_lower}=${toolchain_dir}/bin/arm-buildroot-linux-musleabihf-gcc"
+            echo "AR_${target_lower}=${toolchain_dir}/bin/arm-buildroot-linux-musleabihf-ar"
+            echo "CARGO_TARGET_${target_upper}_LINKER=${toolchain_dir}/bin/arm-buildroot-linux-musleabihf-gcc"
+          } >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Rename
@@ -161,7 +205,7 @@ jobs:
       - name: Package
         working-directory: dist
         run: |
-          for f in kirolb-linux-x64 kirolb-linux-arm64 kirolb-windows-x64.exe kirolb-windows-arm64.exe; do
+          for f in kirolb-linux-x64 kirolb-linux-arm64 kirolb-linux-armv7 kirolb-linux-armv6 kirolb-windows-x64.exe kirolb-windows-arm64.exe; do
             test -s "$f"
           done
           for f in kirolb-linux-*; do
@@ -214,7 +258,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

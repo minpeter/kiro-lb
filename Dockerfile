@@ -1,7 +1,14 @@
 FROM alpine:3.22 AS pick
 ARG TARGETARCH
+ARG TARGETVARIANT
 COPY dist/ /dist/
-RUN if [ "$TARGETARCH" = "arm64" ]; then cp /dist/kirolb-linux-arm64 /kirolb; else cp /dist/kirolb-linux-x64 /kirolb; fi && chmod 0755 /kirolb
+RUN case "${TARGETARCH:-amd64}${TARGETVARIANT:+/$TARGETVARIANT}" in \
+      amd64) cp /dist/kirolb-linux-x64 /kirolb ;; \
+      arm64|arm64/*) cp /dist/kirolb-linux-arm64 /kirolb ;; \
+      arm/v7) cp /dist/kirolb-linux-armv7 /kirolb ;; \
+      arm/v6) cp /dist/kirolb-linux-armv6 /kirolb ;; \
+      *) echo "unsupported target: $TARGETARCH $TARGETVARIANT" >&2; exit 1 ;; \
+    esac && chmod 0755 /kirolb
 
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates wget && adduser -D -u 1000 kirolb && mkdir -p /app/data /app/debug_logs && chown -R kirolb /app
