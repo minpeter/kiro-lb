@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.15](https://github.com/minpeter/kiro-lb/compare/v0.2.14...v0.2.15) - 2026-12-02
+
+### Added
+
+- release Linux ARMv7 and ARMv6 binaries for all Raspberry Pi models
+
+### Other
+
+- *(deps)* patch rand and rustls security vulnerabilities ([#136](https://github.com/minpeter/kiro-lb/pull/136))
+
 ## [0.2.14](https://github.com/minpeter/kiro-lb/compare/v0.2.13...v0.2.14) - 2026-11-27
 
 ### Added
