@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.16](https://github.com/minpeter/kiro-lb/compare/v0.2.15...v0.2.16) - 2026-12-06
+
+### Other
+
+- optimize build/release workflows, gate PR matrix, bump Node 24 actions ([#137](https://github.com/minpeter/kiro-lb/pull/137))
+
 ## [0.2.15](https://github.com/minpeter/kiro-lb/compare/v0.2.14...v0.2.15) - 2026-12-02
 
 ### Added
