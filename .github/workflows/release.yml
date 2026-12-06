@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   prepare:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -70,6 +71,7 @@ jobs:
 
   release-pr:
     if: github.event_name == 'push'
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
       contents: write
