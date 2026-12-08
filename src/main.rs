@@ -88,6 +88,8 @@ fn router(state: app::Shared) -> Router {
         .route("/v1/models/{id}", get(v1::model).options(cors_preflight))
         .route("/health", get(v1::health))
         .route("/healthz", get(v1::healthz))
+        .route("/llms.txt", get(kiro_lb::docs::llms_txt))
+        .route("/.well-known/agent.json", get(kiro_lb::docs::agent_json))
         .route("/docs", get(kiro_lb::docs::swagger))
         .route("/openapi.json", get(kiro_lb::docs::openapi))
         .route("/metrics", get(d::metrics))

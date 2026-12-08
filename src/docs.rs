@@ -1,9 +1,190 @@
 //! API docs: an OpenAPI description of the public routes and a Swagger UI page.
 
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde_json::{json, Value};
 
 use crate::config;
+
+fn is_safe_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+}
+
+fn resolve_origin(headers: &HeaderMap) -> String {
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim);
+    let host = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| is_safe_host(s))
+        .or_else(|| {
+            headers
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| is_safe_host(s))
+        })
+        .unwrap_or("127.0.0.1:8000");
+
+    let proto = match forwarded_proto {
+        Some("https") => "https",
+        Some("http") => "http",
+        _ if host.split(':').next().unwrap_or("").ends_with(".internal") => "https",
+        _ => "http",
+    };
+    format!("{proto}://{host}")
+}
+
+pub fn build_llms_txt(origin: &str) -> String {
+    let base = origin.trim_end_matches('/');
+    let host = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .unwrap_or("127.0.0.1:8000");
+    format!(
+        r#"# Kiro Gateway (`{host}`)
+
+> Load-balanced OpenAI & Anthropic compatible LLM proxy (`kiro-lb` v{version}).
+
+## Auth & TLS
+- Base URL: `{base}`
+- TLS: Strict certificate verification (`curl -sS`, no `curl -k`).
+- **Unauthenticated**: `GET /health` → `{{"status":"healthy","timestamp":"...","version":"..."}}`, `GET /healthz`, `GET /openapi.json`, `GET /docs`, `GET /llms.txt`, `GET /.well-known/agent.json`.
+- **Authenticated `/v1/*`**: Require `Authorization: Bearer <token>` or `x-api-key: <token>` (returns `401` without token). Never guess or exfiltrate tokens.
+
+## Health Check
+```bash
+curl -sS {base}/health
+```
+
+## Authenticated LLM Endpoints
+- `GET /v1/models` — OpenAI-compatible model catalog
+- `GET /v1/models/{{id}}` — single model metadata
+- `POST /v1/chat/completions` — OpenAI-compatible chat completions (supports `"stream": true`)
+- `POST /v1/responses` — OpenAI Responses API
+- `POST /v1/messages` — Anthropic-compatible messages API (supports `"stream": true`)
+- `POST /v1/messages/count_tokens` — Anthropic token counting
+"#,
+        version = config::APP_VERSION
+    )
+}
+
+pub fn build_agent_json(origin: &str) -> Value {
+    let base = origin.trim_end_matches('/');
+    json!({
+        "schema_version": "1.0",
+        "id": "kiro",
+        "name": "Kiro Gateway",
+        "version": config::APP_VERSION,
+        "category": "ai-llm",
+        "base_url": base,
+        "auth": "bearer-token",
+        "protocols": ["openai", "anthropic"],
+        "description": "Load-balanced OpenAI & Anthropic compatible proxy for Kiro (`kiro-lb`).",
+        "docs": {
+            "llms_txt": format!("{base}/llms.txt"),
+            "agent_json": format!("{base}/.well-known/agent.json"),
+            "openapi": format!("{base}/openapi.json")
+        },
+        "capabilities": {
+            "health_path": "/health",
+            "unauthenticated_endpoints": [
+                "/health",
+                "/healthz",
+                "/openapi.json",
+                "/docs",
+                "/llms.txt",
+                "/.well-known/agent.json"
+            ],
+            "authenticated_endpoints": [
+                "/v1/models",
+                "/v1/chat/completions",
+                "/v1/responses",
+                "/v1/messages",
+                "/v1/messages/count_tokens"
+            ],
+            "auth_header": "Authorization: Bearer <KIRO_API_KEY>"
+        },
+        "endpoints": [
+            {
+                "method": "GET",
+                "path": "/health",
+                "description": "Unauthenticated liveness probe (`{\"status\":\"healthy\",\"version\":...}`)."
+            },
+            {
+                "method": "GET",
+                "path": "/openapi.json",
+                "description": "OpenAPI 3.0 specification."
+            },
+            {
+                "method": "GET",
+                "path": "/llms.txt",
+                "description": "Agent-readable service guide."
+            },
+            {
+                "method": "GET",
+                "path": "/.well-known/agent.json",
+                "description": "Machine-readable service capability descriptor."
+            },
+            {
+                "method": "GET",
+                "path": "/v1/models",
+                "description": "OpenAI-compatible model catalog (requires Bearer token; returns 401 without token)."
+            },
+            {
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "description": "OpenAI-compatible chat completions (requires Bearer token)."
+            },
+            {
+                "method": "POST",
+                "path": "/v1/responses",
+                "description": "OpenAI Responses API (requires Bearer token)."
+            },
+            {
+                "method": "POST",
+                "path": "/v1/messages",
+                "description": "Anthropic-compatible messages API (requires Bearer token)."
+            }
+        ]
+    })
+}
+
+pub async fn llms_txt(headers: HeaderMap) -> Response {
+    let body = build_llms_txt(&resolve_origin(&headers));
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "text/plain; charset=utf-8"),
+            ("cache-control", "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub async fn agent_json(headers: HeaderMap) -> Response {
+    let body = build_agent_json(&resolve_origin(&headers));
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "application/json; charset=utf-8"),
+            ("cache-control", "no-cache"),
+        ],
+        axum::Json(body),
+    )
+        .into_response()
+}
 
 fn op(tag: &str, summary: &str, auth: bool) -> Value {
     let mut v =
@@ -156,6 +337,8 @@ pub async fn openapi() -> Response {
             }},
             "/health": {"get": op("Health", "Health check", false)},
             "/healthz": {"get": op("Health", "Liveness", false)},
+            "/llms.txt": {"get": op("Discovery", "Agent-readable service guide", false)},
+            "/.well-known/agent.json": {"get": op("Discovery", "Machine-readable service capability descriptor", false)},
             "/metrics": {"get": {"tags": ["Observability"], "summary": "Prometheus exposition", "security": [{"bearer": []}], "responses": {"200": {"description": "OK"}}}},
             "/": {"get": op("Dashboard", "Dashboard page", false)},
         },
@@ -202,4 +385,38 @@ pub async fn swagger() -> Html<String> {
         config::APP_TITLE,
         config::APP_VERSION
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn resolves_origin_from_forwarded_headers_and_rejects_bad_host() {
+        let mut h = HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("kiro.minpeter.internal"));
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(resolve_origin(&h), "https://kiro.minpeter.internal");
+
+        let mut bad = HeaderMap::new();
+        bad.insert("host", HeaderValue::from_static("evil.com/path"));
+        assert_eq!(resolve_origin(&bad), "http://127.0.0.1:8000");
+    }
+
+    #[test]
+    fn builds_llms_txt_and_agent_json_with_dynamic_origin() {
+        let txt = build_llms_txt("https://kiro.minpeter.internal");
+        assert!(txt.contains("https://kiro.minpeter.internal/health"));
+        assert!(txt.contains("GET /v1/models"));
+
+        let doc = build_agent_json("https://kiro.minpeter.internal");
+        assert_eq!(doc["id"], "kiro");
+        assert_eq!(doc["base_url"], "https://kiro.minpeter.internal");
+        assert_eq!(doc["docs"]["llms_txt"], "https://kiro.minpeter.internal/llms.txt");
+        assert_eq!(
+            doc["docs"]["agent_json"],
+            "https://kiro.minpeter.internal/.well-known/agent.json"
+        );
+    }
 }
