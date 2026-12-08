@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.17](https://github.com/minpeter/kiro-lb/compare/v0.2.16...v0.2.17) - 2026-12-08
+
+### Added
+
+- *(docs)* serve native /llms.txt and /.well-known/agent.json self-description
+
+### Other
+
+- *(docker)* set restart: always on kiro-lb-edge
+
 ## [0.2.16](https://github.com/minpeter/kiro-lb/compare/v0.2.15...v0.2.16) - 2026-12-06
 
 ### Other
