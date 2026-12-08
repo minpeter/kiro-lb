@@ -58,7 +58,7 @@ services:
       - "10.10.10.10:8000:8000"
     volumes:
       - ./docker/haproxy-edge.generated.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
-    restart: unless-stopped
+    restart: always
     healthcheck:
       # An HTTP probe, not `haproxy -c`: validating the config file spends ~10s
       # resolving the idle slot's absent DNS name, overruns any sane timeout, and
