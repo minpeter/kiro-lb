@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.18](https://github.com/minpeter/kiro-lb/compare/v0.2.17...v0.2.18) - 2026-12-13
+
+### Fixed
+
+- *(docs)* format src/docs.rs to pass cargo fmt --check
+
 ## [0.2.17](https://github.com/minpeter/kiro-lb/compare/v0.2.16...v0.2.17) - 2026-12-08
 
 ### Added
