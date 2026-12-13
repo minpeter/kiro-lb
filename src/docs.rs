@@ -413,7 +413,10 @@ mod tests {
         let doc = build_agent_json("https://kiro.minpeter.internal");
         assert_eq!(doc["id"], "kiro");
         assert_eq!(doc["base_url"], "https://kiro.minpeter.internal");
-        assert_eq!(doc["docs"]["llms_txt"], "https://kiro.minpeter.internal/llms.txt");
+        assert_eq!(
+            doc["docs"]["llms_txt"],
+            "https://kiro.minpeter.internal/llms.txt"
+        );
         assert_eq!(
             doc["docs"]["agent_json"],
             "https://kiro.minpeter.internal/.well-known/agent.json"
