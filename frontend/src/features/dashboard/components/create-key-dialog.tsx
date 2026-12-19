@@ -42,10 +42,21 @@ export function CreateKeyDialog({ open, onOpenChange, onCreate }: CreateKeyDialo
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<number | null>(null);
+  // Tracks the active dialog session so a response from an externally closed
+  // session can never reveal a key or clear pending state in a newer session.
+  const sessionRef = useRef(0);
+  const pendingRef = useRef(false);
 
   // Re-open always starts at the entry step; a previously shown key must not
-  // linger into the next creation flow.
+  // linger into the next creation flow. Any open/close transition invalidates
+  // in-flight submissions from the prior session.
   useEffect(() => {
+    sessionRef.current += 1;
+    pendingRef.current = false;
+    if (copyTimer.current !== null) {
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    }
     if (!open) return;
     setName("");
     setRequestLimit("");
@@ -59,14 +70,22 @@ export function CreateKeyDialog({ open, onOpenChange, onCreate }: CreateKeyDialo
 
   useEffect(
     () => () => {
+      sessionRef.current += 1;
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
     },
     [],
   );
 
+  const handleOpenChange = (nextOpen: boolean) => {
+    // Keep the dialog open while creation is in flight so the one-time
+    // plaintext key cannot be lost to an Escape press or backdrop click.
+    if (!nextOpen && (pendingRef.current || isPending)) return;
+    onOpenChange(nextOpen);
+  };
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (isPending) return;
+    if (pendingRef.current || isPending) return;
     const normalized = normalizeKeyName(name);
     if (!normalized) {
       setError(t("keys.create.nameRequired"));
@@ -78,15 +97,27 @@ export function CreateKeyDialog({ open, onOpenChange, onCreate }: CreateKeyDialo
       setError(t("keys.limit.invalid"));
       return;
     }
+    const session = sessionRef.current;
+    pendingRef.current = true;
     setIsPending(true);
     setError(null);
     try {
-      setCreatedKey(await onCreate(normalized, { requestLimit: requests.value, tokenLimit: tokens.value, allowedModels }));
+      const secret = await onCreate(normalized, {
+        requestLimit: requests.value,
+        tokenLimit: tokens.value,
+        allowedModels,
+      });
+      if (sessionRef.current === session) setCreatedKey(secret);
     } catch (err) {
       // Keep the entered name so a retry is one click.
-      setError(err instanceof Error ? localizeError(language, err.message) : t("keys.create.failed"));
+      if (sessionRef.current === session) {
+        setError(err instanceof Error ? localizeError(language, err.message) : t("keys.create.failed"));
+      }
     } finally {
-      setIsPending(false);
+      if (sessionRef.current === session) {
+        pendingRef.current = false;
+        setIsPending(false);
+      }
     }
   };
 
@@ -104,8 +135,16 @@ export function CreateKeyDialog({ open, onOpenChange, onCreate }: CreateKeyDialo
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent
+        showCloseButton={!isPending}
+        onEscapeKeyDown={(event) => {
+          if (pendingRef.current || isPending) event.preventDefault();
+        }}
+        onPointerDownOutside={(event) => {
+          if (pendingRef.current || isPending) event.preventDefault();
+        }}
+      >
         {createdKey === null ? (
           <form onSubmit={handleSubmit} className="grid gap-4">
             <DialogHeader>
@@ -148,7 +187,7 @@ export function CreateKeyDialog({ open, onOpenChange, onCreate }: CreateKeyDialo
             />
             <KeyModelFields idPrefix="create-key" value={allowedModels} disabled={isPending} onChange={setAllowedModels} />
             <DialogFooter>
-              <Button type="button" variant="outline" disabled={isPending} onClick={() => onOpenChange(false)}>
+              <Button type="button" variant="outline" disabled={isPending} onClick={() => handleOpenChange(false)}>
                 {t("keys.cancel")}
               </Button>
               <Button

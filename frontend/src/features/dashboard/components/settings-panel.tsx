@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Coins,
@@ -108,8 +108,13 @@ export function SettingsPanel({ onNotice, leading }: SettingsPanelProps) {
   const [maxAccountConcurrency, setMaxAccountConcurrency] = useState(0);
   const [queueTimeout, setQueueTimeout] = useState(30);
   const [checking, setChecking] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const loadIdRef = useRef(0);
+  const busyRef = useRef(false);
 
   const load = useCallback(async () => {
+    const id = ++loadIdRef.current;
+    setLoading(true);
     try {
       const [endpointData, promptData, tunableData, dataData, costData, proxyData] = await Promise.all([
         dashboardApi.endpoints(),
@@ -119,6 +124,7 @@ export function SettingsPanel({ onNotice, leading }: SettingsPanelProps) {
         dashboardApi.modelCosts(),
         dashboardApi.proxies(),
       ]);
+      if (id !== loadIdRef.current) return;
       setEndpoints(endpointData);
       setPromptFilter(promptData);
       setTunables(tunableData);
@@ -140,11 +146,17 @@ export function SettingsPanel({ onNotice, leading }: SettingsPanelProps) {
       setProbeInterval(endpointData.settings.probeIntervalMinutes ?? 0);
       dashboardApi
         .dashboardModels()
-        .then((data) => setModelIds(data.models.map((m) => m.id)))
-        .catch(() => setModelIds([]));
+        .then((data) => {
+          if (id === loadIdRef.current) setModelIds(data.models.map((m) => m.id));
+        })
+        .catch(() => {
+          if (id === loadIdRef.current) setModelIds([]);
+        });
       setReps(endpointData.pingRepsDefault);
     } catch (loadError) {
-      pushError(loadError);
+      if (id === loadIdRef.current) pushError(loadError);
+    } finally {
+      if (id === loadIdRef.current) setLoading(false);
     }
   }, []);
 
@@ -153,18 +165,22 @@ export function SettingsPanel({ onNotice, leading }: SettingsPanelProps) {
   }, [load]);
 
   const run = async (kind: BusyKind, action: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(kind);
     try {
       await action();
     } catch (actionError) {
       pushError(actionError);
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };
 
   const save = () =>
     run("save", async () => {
+      loadIdRef.current += 1;
       const saved = await dashboardApi.saveEndpoints({
         rotation,
         order,
@@ -174,6 +190,11 @@ export function SettingsPanel({ onNotice, leading }: SettingsPanelProps) {
         probeIntervalMinutes: probeIntervalToSave(probeInterval),
       });
       setOrder(saved.settings.order);
+      setRotation(saved.settings.rotation);
+      setCooldown(saved.settings.cooldownSeconds);
+      setStrategy(saved.settings.strategy ?? "ordered");
+      setProbeModel(saved.settings.probeModel ?? "");
+      setProbeInterval(saved.settings.probeIntervalMinutes ?? 0);
       setEndpoints((previous) => (previous ? { ...previous, settings: saved.settings } : previous));
       onNotice(t("settings.savedNotice"));
     });
@@ -257,14 +278,19 @@ export function SettingsPanel({ onNotice, leading }: SettingsPanelProps) {
     >,
   ) =>
     run("tunables", async () => {
+      loadIdRef.current += 1;
       const saved = await dashboardApi.saveTunables(patch);
       setTunables(saved);
       setRefreshSeconds(saved.tokenRefreshSeconds);
+      setMaxConcurrency(saved.maxConcurrency);
+      setMaxAccountConcurrency(saved.maxAccountConcurrency);
+      setQueueTimeout(saved.queueTimeoutSeconds);
       setData(await dashboardApi.dataOverview());
     });
 
   const saveProxies = () =>
     run("proxies", async () => {
+      loadIdRef.current += 1;
       const entries = proxyText
         .split("\n")
         .map((line) => line.trim())
@@ -278,6 +304,7 @@ export function SettingsPanel({ onNotice, leading }: SettingsPanelProps) {
 
   const clear = (scope: "logs" | "usage") =>
     run(scope === "usage" ? "clear-usage" : "clear-logs", async () => {
+      loadIdRef.current += 1;
       const result = await dashboardApi.clearData(scope);
       setData(await dashboardApi.dataOverview());
       onNotice(
@@ -289,6 +316,7 @@ export function SettingsPanel({ onNotice, leading }: SettingsPanelProps) {
 
   const togglePrompt = (patch: { shortenTools?: boolean; writeHint?: boolean }) =>
     run("prompt", async () => {
+      loadIdRef.current += 1;
       const saved = await dashboardApi.savePromptFilter(patch);
       setPromptFilter((previous) => (previous ? { ...previous, ...saved } : saved));
     });
@@ -317,7 +345,7 @@ export function SettingsPanel({ onNotice, leading }: SettingsPanelProps) {
       queueTimeout !== tunables.queueTimeoutSeconds);
 
   const available = endpoints?.available ?? [];
-  const isBusy = busy !== null;
+  const isBusy = loading || busy !== null;
   const pingCost = reps * Math.max(available.length, 1);
 
   // Active providers first, in attempt order, so the list reads as the priority

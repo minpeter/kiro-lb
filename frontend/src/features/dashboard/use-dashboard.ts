@@ -112,6 +112,21 @@ export function useDashboard(): DashboardState {
   // Live-poll cadence with failure backoff; a ref so a failed tick can slow the
   // next arm without re-running the polling effect.
   const pollDelayRef = useRef(REFRESH_INTERVAL_MS);
+  // Monotonic generation for rate-window fetches so ABA switches and post-401
+  // responses cannot overwrite newer or cleared rate data.
+  const rateRequestId = useRef(0);
+  // Latest log query params so a quiet live poll or slow reload never fetches or
+  // writes a page for a superseded filter/offset closure.
+  const logQueryRef = useRef({
+    limit: DEFAULT_PAGE_SIZE,
+    offset: 0,
+    model: "",
+    order: "newest" as RequestLogOrder,
+  });
+  logQueryRef.current = { limit, offset, model: logModel, order: logOrder };
+  // In-flight counter for runAction so overlapping mutations cannot prematurely
+  // clear isMutating while another mutation is still running.
+  const activeMutationsRef = useRef(0);
 
   const handleFailure = useCallback((cause: unknown) => {
     const message = (cause as Error).message;
@@ -124,6 +139,9 @@ export function useDashboard(): DashboardState {
       return;
     }
     setIsAuthenticated(false);
+    // Invalidate any in-flight rate-window fetch so it cannot repopulate
+    // authenticated rate data after de-authentication.
+    rateRequestId.current += 1;
     setOverview(undefined);
     setAccounts([]);
     setApiKeys([]);
@@ -138,6 +156,7 @@ export function useDashboard(): DashboardState {
 
   const noteSuccess = useCallback(() => {
     setIsAuthenticated(true);
+    setIsLoading(false);
     setLastUpdatedAt(Date.now());
     setConnectionError(null);
     pollDelayRef.current = REFRESH_INTERVAL_MS;
@@ -150,27 +169,44 @@ export function useDashboard(): DashboardState {
   // cleared the flag only for the latest id, leaving the table on skeletons
   // forever. Concurrent quiet calls share a generation; the newest one wins
   // because it awaits later.
-  const loadLogs = useCallback(async (nextLimit: number, nextOffset: number, quiet = false) => {
-    const requestId = quiet ? logRequestId.current : ++logRequestId.current;
-    if (!quiet) setIsLogsLoading(true);
-    try {
-      const page = await dashboardApi.requestLogs(nextLimit, nextOffset, logModel, logOrder);
-      if (requestId !== logRequestId.current) return;
-      // Deleted or expired rows can leave the offset past the end of the table.
-      if (page.logs.length === 0 && page.total > 0 && nextOffset > 0) {
-        setOffset(0);
-        return;
+  const loadLogs = useCallback(
+    async (
+      nextLimit: number,
+      nextOffset: number,
+      quiet = false,
+      queryModel = logModel,
+      queryOrder = logOrder,
+    ) => {
+      const requestId = quiet ? logRequestId.current : ++logRequestId.current;
+      if (!quiet) setIsLogsLoading(true);
+      try {
+        const page = await dashboardApi.requestLogs(nextLimit, nextOffset, queryModel, queryOrder);
+        const currentQuery = logQueryRef.current;
+        const queryStillMatches =
+          currentQuery.limit === nextLimit &&
+          currentQuery.offset === nextOffset &&
+          currentQuery.model === queryModel &&
+          currentQuery.order === queryOrder;
+        if (requestId !== logRequestId.current || !queryStillMatches) return;
+        // Deleted or expired rows can leave the offset past the end of the table.
+        if (page.logs.length === 0 && page.total > 0 && nextOffset > 0) {
+          logQueryRef.current = { ...logQueryRef.current, offset: 0 };
+          setOffset(0);
+          return;
+        }
+        setLogs(page);
+      } finally {
+        if (!quiet && requestId === logRequestId.current) setIsLogsLoading(false);
       }
-      setLogs(page);
-    } finally {
-      if (!quiet && requestId === logRequestId.current) setIsLogsLoading(false);
-    }
-  }, [logModel, logOrder]);
+    },
+    [logModel, logOrder],
+  );
 
   const reload = useCallback(async () => {
     const requestId = ++dashboardRequestId.current;
     try {
       const window = rateWindowRef.current;
+      const rateReqId = rateRequestId.current;
       const [nextOverview, nextAccounts, nextKeys, nextRate, nextKeyUsage, nextAccountUsage] = await Promise.all([
         dashboardApi.overview(),
         dashboardApi.accounts(),
@@ -183,18 +219,19 @@ export function useDashboard(): DashboardState {
       setOverview(nextOverview);
       setAccounts(nextAccounts.accounts);
       setApiKeys(nextKeys.apiKeys);
-      if (window === rateWindowRef.current) setRate(nextRate);
+      if (window === rateWindowRef.current && rateReqId === rateRequestId.current) setRate(nextRate);
       setKeyUsage(nextKeyUsage.usage);
       setAccountTokenUsage(nextAccountUsage.usage);
       noteSuccess();
       setError("");
-      await loadLogs(limit, offset);
+      const currentQuery = logQueryRef.current;
+      await loadLogs(currentQuery.limit, currentQuery.offset, false, currentQuery.model, currentQuery.order);
     } catch (cause) {
       if (requestId === dashboardRequestId.current) handleFailure(cause);
     } finally {
       if (requestId === dashboardRequestId.current) setIsLoading(false);
     }
-  }, [handleFailure, limit, loadLogs, noteSuccess, offset]);
+  }, [handleFailure, loadLogs, noteSuccess]);
 
   // Live tick. Only the time-varying panels are refetched: API keys do not
   // change on their own, and refetching the log page every second would fight
@@ -203,6 +240,7 @@ export function useDashboard(): DashboardState {
     const requestId = ++dashboardRequestId.current;
     try {
       const window = rateWindowRef.current;
+      const rateReqId = rateRequestId.current;
       const [nextOverview, nextAccounts, nextRate, nextKeyUsage, nextAccountUsage] = await Promise.all([
         dashboardApi.overview(),
         dashboardApi.accounts(),
@@ -213,29 +251,34 @@ export function useDashboard(): DashboardState {
       if (requestId !== dashboardRequestId.current) return;
       setOverview(nextOverview);
       setAccounts(nextAccounts.accounts);
-      if (window === rateWindowRef.current) setRate(nextRate);
+      if (window === rateWindowRef.current && rateReqId === rateRequestId.current) setRate(nextRate);
       setKeyUsage(nextKeyUsage.usage);
       setAccountTokenUsage(nextAccountUsage.usage);
       noteSuccess();
       // The log has its own paging and generation guard, so it is refreshed
-      // through loadLogs rather than folded into the batch above. Without this
-      // the charts moved on a new request while the table stayed stale.
-      await loadLogs(limit, offset, true);
+      // through loadLogs rather than folded into the batch above. Read the
+      // latest query ref so a filter/page change during Promise.all is never
+      // overwritten by a stale closure.
+      const currentQuery = logQueryRef.current;
+      await loadLogs(currentQuery.limit, currentQuery.offset, true, currentQuery.model, currentQuery.order);
     } catch (cause) {
       if (requestId === dashboardRequestId.current) handleFailure(cause);
+    } finally {
+      if (requestId === dashboardRequestId.current) setIsLoading(false);
     }
-  }, [handleFailure, limit, loadLogs, noteSuccess, offset]);
+  }, [handleFailure, loadLogs, noteSuccess]);
 
   const setRateWindow = useCallback((seconds: RateWindowSeconds) => {
     rateWindowRef.current = seconds;
     setRateWindowState(seconds);
+    const reqId = ++rateRequestId.current;
     void dashboardApi
       .requestRate(seconds, rateBucket(seconds))
       .then((next) => {
-        if (rateWindowRef.current === seconds) setRate(next);
+        if (rateRequestId.current === reqId && rateWindowRef.current === seconds) setRate(next);
       })
       .catch((cause) => {
-        if (rateWindowRef.current === seconds) handleFailure(cause);
+        if (rateRequestId.current === reqId && rateWindowRef.current === seconds) handleFailure(cause);
       });
   }, [handleFailure]);
 
@@ -296,6 +339,7 @@ export function useDashboard(): DashboardState {
 
   const runAction = useCallback(
     async (action: () => Promise<unknown>) => {
+      activeMutationsRef.current += 1;
       setIsMutating(true);
       try {
         await action();
@@ -307,8 +351,12 @@ export function useDashboard(): DashboardState {
       } finally {
         // Resync regardless: a partial mutation is worse when the screen keeps
         // showing the pre-action state.
-        await reload();
-        setIsMutating(false);
+        try {
+          await reload();
+        } finally {
+          activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
+          if (activeMutationsRef.current === 0) setIsMutating(false);
+        }
       }
     },
     [reload],
@@ -359,13 +407,25 @@ export function useDashboard(): DashboardState {
   );
 
   const signOut = useCallback(async () => {
-    await dashboardApi.logout();
-    await reload();
-  }, [reload]);
+    rateRequestId.current += 1;
+    try {
+      await dashboardApi.logout();
+    } catch (cause) {
+      handleFailure(cause);
+    } finally {
+      await reload();
+    }
+  }, [handleFailure, reload]);
 
   const setLogLimit = useCallback((next: number) => {
+    logQueryRef.current = { ...logQueryRef.current, limit: next, offset: 0 };
     setLimit(next);
     setOffset(0);
+  }, []);
+
+  const setLogOffset = useCallback((next: number) => {
+    logQueryRef.current = { ...logQueryRef.current, offset: next };
+    setOffset(next);
   }, []);
 
   const clearActionError = useCallback(() => setActionError(null), []);
@@ -396,7 +456,7 @@ export function useDashboard(): DashboardState {
     signIn,
     signOut,
     setLogLimit,
-    setLogOffset: setOffset,
+    setLogOffset,
     actionNotice,
     notify: setActionNotice,
     clearActionNotice: () => setActionNotice(null),
@@ -410,10 +470,12 @@ export function useDashboard(): DashboardState {
     // Filtering or reordering changes which rows page 1 holds, so the offset
     // resets; keeping it would land the user on an empty page.
     setLogModel: (model: string) => {
+      logQueryRef.current = { ...logQueryRef.current, model, offset: 0 };
       setLogModel(model);
       setOffset(0);
     },
     setLogOrder: (order: RequestLogOrder) => {
+      logQueryRef.current = { ...logQueryRef.current, order, offset: 0 };
       setLogOrder(order);
       setOffset(0);
     },

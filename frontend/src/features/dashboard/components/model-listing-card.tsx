@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ListChecks, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,15 +13,25 @@ export function ModelListingCard({ onNotice }: { onNotice: (message: string) => 
   const { t } = usePreferences();
   const [models, setModels] = useState<DashboardModel[]>([]);
   const [hidden, setHidden] = useState<string[]>([]);
-  const [busy, setBusy] = useState<"save" | "refresh" | null>(null);
+  const [busy, setBusy] = useState<"load" | "save" | "refresh" | null>("load");
+  // Monotonic generation so a slow initial load cannot overwrite a newer
+  // refresh or toggle result, plus a synchronous ref to block overlapping clicks.
+  const loadIdRef = useRef(0);
+  const busyRef = useRef(false);
 
   const load = useCallback(async () => {
+    const id = ++loadIdRef.current;
     try {
       const data = await dashboardApi.dashboardModels();
+      if (id !== loadIdRef.current) return;
       setModels([...data.models].sort((a, b) => compareModels(a.id, b.id)));
       setHidden(data.hidden ?? []);
     } catch (e) {
-      pushError(e);
+      if (id === loadIdRef.current) pushError(e);
+    } finally {
+      if (id === loadIdRef.current) {
+        setBusy((current) => (current === "load" ? null : current));
+      }
     }
   }, []);
 
@@ -30,9 +40,12 @@ export function ModelListingCard({ onNotice }: { onNotice: (message: string) => 
   }, [load]);
 
   const toggle = async (model: DashboardModel, listed: boolean) => {
+    if (busyRef.current) return;
     const id = model.id;
     const key = model.key ?? id;
     const next = listed ? hidden.filter((h) => h !== key) : [...hidden.filter((h) => h !== key), key];
+    loadIdRef.current += 1;
+    busyRef.current = true;
     setBusy("save");
     try {
       const saved = await dashboardApi.saveListedModels(next);
@@ -41,11 +54,15 @@ export function ModelListingCard({ onNotice }: { onNotice: (message: string) => 
     } catch (e) {
       pushError(e);
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };
 
   const refresh = async () => {
+    if (busyRef.current) return;
+    loadIdRef.current += 1;
+    busyRef.current = true;
     setBusy("refresh");
     try {
       const result = await dashboardApi.refreshModels();
@@ -54,6 +71,7 @@ export function ModelListingCard({ onNotice }: { onNotice: (message: string) => 
     } catch (e) {
       pushError(e);
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };
@@ -69,7 +87,7 @@ export function ModelListingCard({ onNotice }: { onNotice: (message: string) => 
       <CardContent className="space-y-3">
         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {models.map((m) => {
-            const listed = m.listed ?? !hidden.includes(m.id);
+            const listed = m.listed ?? !hidden.includes(m.key ?? m.id);
             return (
               <label key={m.id} className="flex items-center gap-2 text-sm">
                 <input

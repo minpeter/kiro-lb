@@ -15,8 +15,11 @@ interface Harness {
   refIndex: number;
   latestAccounts: Account[];
   latestOverview?: Overview;
+  latestLogs?: RequestLogPage;
   latestRate?: RequestRate;
+  latestLoading?: boolean;
   latestAuth?: boolean;
+  latestMutating?: boolean;
   latestConnectionError?: string | null;
   latestActionError?: string | null;
   latestLogsLoading?: boolean;
@@ -47,8 +50,11 @@ const harness = vi.hoisted((): Harness => ({
   refIndex: 0,
   latestAccounts: [],
   latestOverview: undefined,
+  latestLogs: undefined,
   latestRate: undefined,
+  latestLoading: undefined,
   latestAuth: undefined,
+  latestMutating: undefined,
   latestConnectionError: undefined,
   latestActionError: undefined,
   timers: [],
@@ -78,11 +84,14 @@ const isAccountArray = (value: unknown): value is Account[] =>
 // accountTokenUsage state broke this file.
 const STATE_OVERVIEW = 0;
 const STATE_ACCOUNTS = 1;
+const STATE_LOGS = 5;
 const STATE_RATE = 6;
+const STATE_IS_LOADING = 11;
 // Forced true so the live-polling effect registers its interval; the hook only
 // polls once authenticated. Previously the literal 12, which the new
 // accountTokenUsage state shifted to 13.
 const STATE_IS_AUTHENTICATED = 13;
+const STATE_IS_MUTATING = 14;
 const STATE_IS_LOGS_LOADING = 12;
 // New states are appended at the end of the hook precisely so the indices
 // above stay put.
@@ -105,8 +114,11 @@ vi.mock("react", () => {
     return [current, (value: unknown) => {
       if (index === STATE_OVERVIEW) harness.latestOverview = value as Overview;
       if (index === STATE_ACCOUNTS && isAccountArray(value)) harness.latestAccounts = value;
+      if (index === STATE_LOGS) harness.latestLogs = value as RequestLogPage;
       if (index === STATE_RATE) harness.latestRate = value as RequestRate;
+      if (index === STATE_IS_LOADING) harness.latestLoading = value as boolean;
       if (index === STATE_IS_AUTHENTICATED) harness.latestAuth = value as boolean;
+      if (index === STATE_IS_MUTATING) harness.latestMutating = value as boolean;
       if (index === STATE_CONNECTION_ERROR) harness.latestConnectionError = value as string | null;
       if (index === STATE_ACTION_ERROR) harness.latestActionError = value as string | null;
       if (index === STATE_IS_LOGS_LOADING) harness.latestLogsLoading = value as boolean;
@@ -190,8 +202,11 @@ describe("useDashboard", () => {
     harness.refIndex = 0;
     harness.latestAccounts = [];
     harness.latestOverview = undefined;
+    harness.latestLogs = undefined;
     harness.latestRate = undefined;
+    harness.latestLoading = undefined;
     harness.latestAuth = undefined;
+    harness.latestMutating = undefined;
     harness.latestConnectionError = undefined;
     harness.latestActionError = undefined;
     harness.latestCheckingUpdates = undefined;
@@ -517,5 +532,149 @@ describe("useDashboard", () => {
     harness.api.overview.mockResolvedValue(healthyOverview());
     await awaitCompletion(harness.timers.at(-1)!(), 1_000);
     expect(harness.timerDelays.at(-1)).toBe(1_000);
+  });
+
+  it("clears initial isLoading even if a live poll supersedes reload during loadLogs", async () => {
+    mockHealthyLoad();
+    const slowInitialLogs = deferred<RequestLogPage>();
+    const liveLogs = deferred<RequestLogPage>();
+    harness.api.requestLogs
+      .mockReturnValueOnce(slowInitialLogs.promise)
+      .mockReturnValueOnce(liveLogs.promise);
+
+    const dashboard = useDashboard();
+    const initialReload = dashboard.reload();
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+
+    // A live poll fires before the initial reload's loadLogs resolves,
+    // advancing dashboardRequestId past the initial reload's id.
+    harness.effects[1]!();
+    const liveTick = harness.timers.at(-1)!();
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+
+    slowInitialLogs.resolve(logs);
+    await awaitCompletion(initialReload, 1_000);
+    expect(harness.latestLoading).toBe(false);
+
+    liveLogs.resolve(logs);
+    await awaitCompletion(liveTick, 1_000);
+    expect(harness.latestLoading).toBe(false);
+  });
+
+  it("prevents a quiet live poll from overwriting logs with a stale page after offset changes", async () => {
+    mockHealthyLoad();
+    const liveOverview = deferred<Overview>();
+    const staleQuietLogs = deferred<RequestLogPage>();
+    const page2Logs: RequestLogPage = {
+      logs: [{ id: 2, created_at: 2, route: "/v1/messages", status_code: 200, latency_ms: 10 }],
+      total: 50,
+      limit: 25,
+      offset: 25,
+      hasMore: false,
+    };
+    const page1Logs: RequestLogPage = {
+      logs: [{ id: 1, created_at: 1, route: "/v1/messages", status_code: 200, latency_ms: 10 }],
+      total: 50,
+      limit: 25,
+      offset: 0,
+      hasMore: true,
+    };
+
+    const dashboard = useDashboard();
+    await awaitCompletion(dashboard.reload(), 1_000);
+
+    // Live poll starts while on offset=0, suspended in Promise.all.
+    harness.api.overview.mockReturnValueOnce(liveOverview.promise);
+    harness.effects[1]!();
+    const liveTick = harness.timers.at(-1)!();
+
+    // Operator moves to offset=25 before live poll finishes its batch.
+    dashboard.setLogOffset(25);
+    harness.api.requestLogs.mockResolvedValueOnce(page2Logs);
+    harness.stateOverrides[10] = 25; // offset state
+    harness.stateIndex = 0;
+    harness.refIndex = 0;
+    harness.effects = [];
+    useDashboard();
+    harness.effects[2]!();
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    expect(harness.latestLogs?.offset).toBe(25);
+
+    // Now the live poll finishes its batch and fetches logs; it must query offset=25
+    // rather than the stale offset=0 closure.
+    harness.api.requestLogs.mockReturnValueOnce(staleQuietLogs.promise);
+    liveOverview.resolve(healthyOverview());
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    expect(harness.api.requestLogs).toHaveBeenLastCalledWith(25, 25, "", "newest");
+
+    // Even if another offset change happens before that quiet fetch resolves,
+    // its stale response is discarded.
+    dashboard.setLogOffset(0);
+    staleQuietLogs.resolve(page1Logs);
+    await awaitCompletion(liveTick, 1_000);
+    expect(harness.latestLogs?.offset).toBe(25);
+  });
+
+  it("ignores stale A-B-A setRateWindow responses and responses arriving after 401", async () => {
+    mockHealthyLoad();
+    const req1 = deferred<RequestRate>();
+    const req2 = deferred<RequestRate>();
+    const req3 = deferred<RequestRate>();
+    const rateOld: RequestRate = { bucketSeconds: 20, bucketStarts: [10], rateWindowSeconds: 3600, accounts: [] };
+    const rateMid: RequestRate = { bucketSeconds: 5, bucketStarts: [20], rateWindowSeconds: 900, accounts: [] };
+    const rateNew: RequestRate = { bucketSeconds: 20, bucketStarts: [30], rateWindowSeconds: 3600, accounts: [] };
+
+    const dashboard = useDashboard();
+    harness.api.requestRate
+      .mockReturnValueOnce(req1.promise)
+      .mockReturnValueOnce(req2.promise)
+      .mockReturnValueOnce(req3.promise);
+
+    dashboard.setRateWindow(3600);
+    dashboard.setRateWindow(900);
+    dashboard.setRateWindow(3600);
+
+    req2.resolve(rateMid);
+    req3.resolve(rateNew);
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    expect(harness.latestRate).toEqual(rateNew);
+
+    // Older request for the same 3600s window must not overwrite the newer one.
+    req1.resolve(rateOld);
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    expect(harness.latestRate).toEqual(rateNew);
+
+    // Now start another rate window fetch, then hit 401 before it resolves.
+    const afterAuthReq = deferred<RequestRate>();
+    harness.api.requestRate.mockReturnValueOnce(afterAuthReq.promise);
+    dashboard.setRateWindow(900);
+
+    harness.api.overview.mockRejectedValueOnce(new DashboardApiError("Dashboard authentication required", 401));
+    await awaitCompletion(dashboard.reload(), 1_000);
+    expect(harness.latestAuth).toBe(false);
+    expect(harness.latestRate).toBeUndefined();
+
+    afterAuthReq.resolve(rateMid);
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    expect(harness.latestRate).toBeUndefined();
+  });
+
+  it("keeps isMutating true until all overlapping runAction calls finish", async () => {
+    mockHealthyLoad();
+    const action1 = deferred<void>();
+    const action2 = deferred<void>();
+    const dashboard = useDashboard();
+
+    const first = dashboard.runAction(() => action1.promise);
+    const second = dashboard.runAction(() => action2.promise);
+    expect(harness.latestMutating).toBe(true);
+
+    action1.resolve();
+    await awaitCompletion(first, 1_000);
+    expect(harness.latestMutating).toBe(true);
+
+    action2.resolve();
+    await awaitCompletion(second, 1_000);
+    expect(harness.latestMutating).toBe(false);
   });
 });

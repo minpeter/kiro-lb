@@ -576,4 +576,38 @@ describe("organization device sign-in", () => {
     expect(harness.api.registerDeviceLogin).toHaveBeenCalledExactlyOnceWith("organization");
     expect(onRegistered).toHaveBeenCalledOnce();
   });
+
+  it("suppresses the stale link-copied alert when cancelled while clipboard write is pending", async () => {
+    const clipboardWrite = deferred<void>();
+    vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockReturnValue(clipboardWrite.promise) } });
+    fillOrganization();
+    const startClick = find(render(), (props) => Boolean(props.onSubmit))!.props.onSubmit!;
+    startClick({ preventDefault: () => undefined });
+    await flush();
+
+    // Cancel while clipboard.writeText has not yet settled.
+    button("Cancel").onClick!();
+    expect(button("Continue with Google").disabled).toBe(false);
+
+    clipboardWrite.resolve();
+    await flush();
+
+    expect(harness.pushAlert).not.toHaveBeenCalled();
+  });
+
+  it("ignores a second provider click before the first start commits", async () => {
+    const pendingStart = deferred<BrowserLoginFlow>();
+    harness.api.startBrowserLogin.mockReturnValue(pendingStart.promise);
+    const tree = render();
+    const google = find(tree, (props) => Boolean(props.onClick) && Children.toArray(props.children).includes("Continue with Google"))!;
+    const github = find(tree, (props) => Boolean(props.onClick) && Children.toArray(props.children).includes("Continue with GitHub"))!;
+
+    google.props.onClick!();
+    github.props.onClick!();
+
+    expect(harness.api.startBrowserLogin).toHaveBeenCalledExactlyOnceWith("google");
+    pendingStart.resolve(flow);
+    await flush();
+    expect(button("Cancel")).toBeDefined();
+  });
 });

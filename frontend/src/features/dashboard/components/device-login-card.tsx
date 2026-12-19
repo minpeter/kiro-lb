@@ -59,22 +59,35 @@ export function DeviceLoginCard({ onRegistered }: { onRegistered: () => Promise<
   // Consume the id before registration or cancellation. Late responses from
   // either polling or a pasted callback must not revive a finished flow.
   const pendingFlowId = useRef<string | undefined>(undefined);
+  const startingRef = useRef(false);
+  const registeringRef = useRef(false);
   const linkAlert = useRef<number | undefined>(undefined);
   const pasteId = useId();
 
-  const copyLink = async (url: string) => {
+  const dismissLinkAlert = useCallback(() => {
+    if (linkAlert.current === undefined) return;
+    dismissAlert(linkAlert.current);
+    linkAlert.current = undefined;
+  }, []);
+
+  const copyLink = async (url: string, expectedFlowId?: string) => {
     try {
       await navigator.clipboard.writeText(url);
+      if (expectedFlowId !== undefined && pendingFlowId.current !== expectedFlowId) return;
       linkAlert.current = pushAlert({ tone: "success", key: "accounts.login.linkCopied" });
     } catch {
+      if (expectedFlowId !== undefined && pendingFlowId.current !== expectedFlowId) return;
       linkAlert.current = pushAlert({ tone: "warning", key: "accounts.login.copyFailed" });
     }
   };
 
   const start = async (provider: DeviceLoginProvider, config?: IdentityCenterLoginConfig) => {
+    if (startingRef.current || registeringRef.current || pendingFlowId.current !== undefined) return;
+    startingRef.current = true;
     setStarting(true);
     setPasted("");
     setSelectedProfile("");
+    let deviceLinkToCopy: { url: string; flowId: string } | undefined;
     try {
       if (usesBrowserSignIn(provider, mode)) {
         const started = await dashboardApi.startBrowserLogin(provider);
@@ -88,13 +101,20 @@ export function DeviceLoginCard({ onRegistered }: { onRegistered: () => Promise<
         pendingFlowId.current = started.flowId;
         setActive({ kind: "device", flow: started });
         setDeadline(Date.now() + started.expiresInSeconds * 1000);
-        await copyLink(started.verificationUriComplete || started.verificationUri);
+        deviceLinkToCopy = {
+          url: started.verificationUriComplete || started.verificationUri,
+          flowId: started.flowId,
+        };
       }
       setNow(Date.now());
     } catch (cause) {
       pushError(cause);
     } finally {
+      startingRef.current = false;
       setStarting(false);
+    }
+    if (deviceLinkToCopy) {
+      await copyLink(deviceLinkToCopy.url, deviceLinkToCopy.flowId);
     }
   };
 
@@ -110,9 +130,9 @@ export function DeviceLoginCard({ onRegistered }: { onRegistered: () => Promise<
     if (!active || pendingFlowId.current !== active.flow.flowId) return;
     pendingFlowId.current = undefined;
     setActive(undefined);
-    if (linkAlert.current !== undefined) dismissAlert(linkAlert.current);
+    dismissLinkAlert();
     await flowApi[active.kind].cancel(active.flow.flowId).catch(() => undefined);
-  }, [active]);
+  }, [active, dismissLinkAlert]);
 
   // Registration is triggered by the approval itself, so the operator only ever
   // clicks once. Claim the flow before awaiting, even if another response arrives
@@ -121,27 +141,31 @@ export function DeviceLoginCard({ onRegistered }: { onRegistered: () => Promise<
     async (kind: ActiveFlow["kind"], flowId: string, profileArn?: string) => {
       if (pendingFlowId.current !== flowId) return;
       pendingFlowId.current = undefined;
+      registeringRef.current = true;
       setRegisteringFlow(true);
       try {
         const result = await (kind === "device" && profileArn
           ? flowApi.device.register(flowId, profileArn)
           : flowApi[kind].register(flowId));
         const registered = registrationMessage(language, result);
+        dismissLinkAlert();
         pushAlert({ tone: registered.tone === "ok" ? "success" : "warning", text: registered.text });
-        setActive(undefined);
+        setActive((current) => (current?.flow.flowId === flowId ? undefined : current));
         await onRegistered();
       } catch (cause) {
         pushError(cause);
         if (profileArn && isProfileChoiceError(cause)) {
           pendingFlowId.current = flowId;
         } else {
-          setActive(undefined);
+          dismissLinkAlert();
+          setActive((current) => (current?.flow.flowId === flowId ? undefined : current));
         }
       } finally {
+        registeringRef.current = false;
         setRegisteringFlow(false);
       }
     },
-    [onRegistered, language],
+    [onRegistered, language, dismissLinkAlert],
   );
 
   const settle = useCallback(
@@ -156,6 +180,7 @@ export function DeviceLoginCard({ onRegistered }: { onRegistered: () => Promise<
       if (next.kind === "device" && next.flow.status === "selecting_profile") return true;
       if (next.flow.status !== "pending") {
         pendingFlowId.current = undefined;
+        dismissLinkAlert();
         pushAlert(
           next.flow.detail
             ? { tone: "error", error: next.flow.detail }
@@ -166,7 +191,7 @@ export function DeviceLoginCard({ onRegistered }: { onRegistered: () => Promise<
       }
       return false;
     },
-    [registerApproved],
+    [registerApproved, dismissLinkAlert],
   );
 
   const submitPasted = async () => {
@@ -206,6 +231,7 @@ export function DeviceLoginCard({ onRegistered }: { onRegistered: () => Promise<
         pushError(cause);
         if (cause instanceof DashboardApiError && cause.status === 404) {
           pendingFlowId.current = undefined;
+          dismissLinkAlert();
           setActive(undefined);
           return;
         }
@@ -220,7 +246,7 @@ export function DeviceLoginCard({ onRegistered }: { onRegistered: () => Promise<
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [pendingKind, pendingId, settle]);
+  }, [pendingKind, pendingId, settle, dismissLinkAlert]);
 
   useEffect(() => {
     if (!pendingKind) return;
@@ -307,7 +333,7 @@ export function DeviceLoginCard({ onRegistered }: { onRegistered: () => Promise<
               </a>
             </Button>
           ) : null}
-          <Button size="sm" variant="outline" onClick={() => void copyLink(link)}>
+          <Button size="sm" variant="outline" onClick={() => void copyLink(link, active.flow.flowId)}>
             <Link2 />
             {t("accounts.login.copyLink")}
           </Button>
