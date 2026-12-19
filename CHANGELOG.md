@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.19](https://github.com/minpeter/kiro-lb/compare/v0.2.18...v0.2.19) - 2026-12-19
+
+### Fixed
+
+- *(dashboard)* resolve 7 state-machine race bugs verified with TLA-ts
+
 ## [0.2.18](https://github.com/minpeter/kiro-lb/compare/v0.2.17...v0.2.18) - 2026-12-13
 
 ### Fixed
