@@ -1,10 +1,11 @@
 //! Unified messages and tools to the Kiro payload. Both protocol adapters funnel here.
 
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::config;
 use crate::payload_guard::{self, PayloadTooLarge};
+use crate::tool_schema::{compile_tool_schema, Diagnostic, Enforcement, Fidelity, TargetProfile};
 
 pub const AGENT_TASK_TYPE: &str = "vibe";
 pub const ORIGIN: &str = "KIRO_CLI";
@@ -32,11 +33,13 @@ impl UnifiedMessage {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct UnifiedTool {
     pub name: String,
     pub description: Option<String>,
     pub input_schema: Option<Value>,
+    pub strict: Option<bool>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 pub struct KiroPayloadResult {
@@ -44,6 +47,7 @@ pub struct KiroPayloadResult {
     pub serialized: String,
     pub tool_documentation: String,
     pub input_tokens: usize,
+    pub tool_diagnostics: Vec<Diagnostic>,
 }
 
 #[derive(Debug)]
@@ -158,16 +162,34 @@ pub fn sanitize_json_schema(schema: Option<&Value>) -> Value {
     if map.is_empty() {
         return Value::Object(Map::new());
     }
+    let sorted: BTreeMap<&String, &Value> = map.iter().collect();
     let mut out = Map::with_capacity(map.len());
-    for (k, v) in map {
-        if k == "required" && v.as_array().is_some_and(Vec::is_empty) {
-            continue;
+    for (k, v) in sorted {
+        if k == "required" {
+            if let Some(items) = v.as_array() {
+                if items.is_empty() {
+                    continue;
+                }
+                let mut seen = HashSet::new();
+                let deduped: Vec<Value> = items
+                    .iter()
+                    .filter(|item| match item.as_str() {
+                        Some(s) => seen.insert(s.to_owned()),
+                        None => true,
+                    })
+                    .cloned()
+                    .collect();
+                if !deduped.is_empty() {
+                    out.insert(k.clone(), Value::Array(deduped));
+                }
+                continue;
+            }
         }
         let value = if k == "properties" && v.is_object() {
+            let sorted_props: BTreeMap<&String, &Value> = v.as_object().unwrap().iter().collect();
             Value::Object(
-                v.as_object()
-                    .unwrap()
-                    .iter()
+                sorted_props
+                    .into_iter()
                     .map(|(pn, pv)| {
                         (
                             pn.clone(),
@@ -215,19 +237,36 @@ pub fn process_tools_with_long_descriptions(
     }
     let mut docs = Vec::new();
     let mut processed = Vec::with_capacity(tools.len());
-    for tool in tools {
+    for mut tool in tools {
         let description = tool.description.clone().unwrap_or_default();
-        if description.chars().count() <= limit {
+        let char_count = description.chars().count();
+        if char_count <= limit {
             processed.push(tool);
         } else {
             docs.push(format!("## Tool: {}\n\n{}", tool.name, description));
-            processed.push(UnifiedTool {
-                description: Some(format!(
-                    "[Full documentation in system prompt under '## Tool: {}']",
+            tracing::warn!(
+                tool = %tool.name,
+                chars = char_count,
+                limit,
+                "Tool description exceeded Kiro limit and was relocated to system prompt"
+            );
+            tool.diagnostics.push(Diagnostic {
+                path: format!("tools.{}.description", tool.name),
+                code: "DESCRIPTION_RELOCATED_TO_SYSTEM_PROMPT".into(),
+                fidelity: Fidelity::Lossy,
+                enforcement: Enforcement::Descriptive,
+                distinction_lost: false,
+                message: format!(
+                    "Tool '{}' description ({char_count} chars) exceeded limit ({limit}) and was relocated to the system prompt",
                     tool.name
-                )),
-                ..tool
+                ),
+                action: "relocated_to_system_prompt".into(),
             });
+            tool.description = Some(format!(
+                "[Full documentation in system prompt under '## Tool: {}']",
+                tool.name
+            ));
+            processed.push(tool);
         }
     }
     let doc = if docs.is_empty() {
@@ -277,6 +316,63 @@ pub fn validate_tool_names(tools: Option<&Vec<UnifiedTool>>) -> Result<(), Build
         "Tool names must be unique; declared more than once: {}",
         repeated.join(", ")
     )))
+}
+
+pub fn compile_tools_to_kiro_format(
+    tools: Option<&Vec<UnifiedTool>>,
+) -> Result<(Vec<Value>, Vec<Diagnostic>), BuildError> {
+    let profile = TargetProfile::kiro_tool_spec();
+    let mut specs = Vec::new();
+    let mut diagnostics = Vec::new();
+    for tool in tools.into_iter().flatten() {
+        diagnostics.extend(tool.diagnostics.iter().cloned());
+        let compiled = compile_tool_schema(
+            &tool.name,
+            tool.input_schema.as_ref(),
+            tool.strict,
+            &profile,
+        );
+        if compiled.has_blocking_error() {
+            let reason = compiled
+                .diagnostics
+                .iter()
+                .filter(|d| d.is_blocking())
+                .map(|d| format!("[{}] {}: {}", d.code, d.path, d.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(BuildError::Invalid(format!(
+                "Invalid tool schema for '{}': {reason}",
+                tool.name
+            )));
+        }
+        for d in &compiled.diagnostics {
+            if d.fidelity == Fidelity::Lossy {
+                tracing::warn!(
+                    tool = %tool.name,
+                    code = %d.code,
+                    path = %d.path,
+                    "{}",
+                    d.message
+                );
+            }
+        }
+        diagnostics.extend(compiled.diagnostics);
+        let wire_schema = compiled
+            .wire_schema
+            .unwrap_or_else(|| sanitize_json_schema(tool.input_schema.as_ref()));
+        let description = tool
+            .description
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Tool: {}", tool.name));
+        specs.push(json!({"toolSpecification": {
+            "name": tool.name,
+            "description": description,
+            "inputSchema": {"json": wire_schema},
+        }}));
+    }
+    Ok((specs, diagnostics))
 }
 
 pub fn convert_tools_to_kiro_format(tools: Option<&Vec<UnifiedTool>>) -> Vec<Value> {
@@ -400,11 +496,25 @@ pub fn extract_tool_uses_from_message(
         }
         let func = tc.get("function").cloned().unwrap_or(json!({}));
         let input = match func.get("arguments") {
-            Some(Value::String(s)) if !s.is_empty() => serde_json::from_str(s)
-                .map_err(|e| BuildError::Invalid(format!("Invalid tool call arguments: {e}")))?,
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                let parsed: Value = serde_json::from_str(s).map_err(|e| {
+                    BuildError::Invalid(format!("Invalid tool call arguments: {e}"))
+                })?;
+                if !parsed.is_object() {
+                    return Err(BuildError::Invalid(
+                        "Invalid tool call arguments: expected a JSON object".into(),
+                    ));
+                }
+                parsed
+            }
             Some(Value::String(_)) | None | Some(Value::Null) => json!({}),
             Some(v) if is_falsy_value(v) => json!({}),
-            Some(v) => v.clone(),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => {
+                return Err(BuildError::Invalid(
+                    "Invalid tool call arguments: expected a JSON object".into(),
+                ))
+            }
         };
         uses.push(json!({"name": func.get("name").cloned().unwrap_or(json!("")), "input": input, "toolUseId": tc.get("id").cloned().unwrap_or(json!(""))}));
     }
@@ -835,7 +945,7 @@ pub fn build_kiro_payload(
     if !results.is_empty() {
         context.insert("toolResults".into(), Value::Array(results));
     }
-    let kiro_tools = convert_tools_to_kiro_format(processed_tools.as_ref());
+    let (kiro_tools, tool_diagnostics) = compile_tools_to_kiro_format(processed_tools.as_ref())?;
     if !kiro_tools.is_empty() {
         context.insert("tools".into(), Value::Array(kiro_tools));
     }
@@ -927,5 +1037,6 @@ pub fn build_kiro_payload(
         serialized,
         tool_documentation,
         input_tokens: sent_tokens,
+        tool_diagnostics,
     })
 }

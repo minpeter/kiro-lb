@@ -16,6 +16,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
+use crate::tool_schema::{canonicalize_json, Diagnostic, Enforcement, Fidelity};
+
 pub const FREEFORM_BODY_FIELD: &str = "input";
 const FORWARDABLE: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -128,6 +130,7 @@ pub struct ToolOrigin {
 pub struct ResponsesShape {
     pub tools: ToolMap,
     pub json_text: bool,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 impl From<ToolMap> for ResponsesShape {
@@ -135,6 +138,7 @@ impl From<ToolMap> for ResponsesShape {
         Self {
             tools,
             json_text: false,
+            diagnostics: Vec::new(),
         }
     }
 }
@@ -150,7 +154,12 @@ fn response_format(text: Option<&Value>) -> Option<Value> {
             let mut spec = Map::new();
             for key in ["name", "description", "schema", "strict"] {
                 if let Some(v) = format.get(key).filter(|v| !v.is_null()) {
-                    spec.insert(key.into(), v.clone());
+                    let v = if key == "schema" {
+                        canonicalize_json(v)
+                    } else {
+                        v.clone()
+                    };
+                    spec.insert(key.into(), v);
                 }
             }
             Some(json!({"type": "json_schema", "json_schema": spec}))
@@ -476,20 +485,49 @@ fn chat_tool(entry: &Value) -> Option<(String, bool, Value)> {
         .get("parameters")
         .filter(|d| !d.is_null())
         .or_else(|| nested.get("parameters"))
-        .cloned()
+        .map(canonicalize_json)
         .unwrap_or(Value::Null);
-    let tool = json!({"type": "function", "function": {"name": name, "description": description, "parameters": parameters}});
+    let strict = entry
+        .get("strict")
+        .filter(|v| v.is_boolean())
+        .or_else(|| nested.get("strict").filter(|v| v.is_boolean()))
+        .and_then(Value::as_bool);
+    let mut function_obj = Map::new();
+    function_obj.insert("name".into(), json!(name));
+    function_obj.insert("description".into(), description);
+    function_obj.insert("parameters".into(), parameters);
+    if let Some(strict) = strict {
+        function_obj.insert("strict".into(), json!(strict));
+    }
+    let tool = json!({"type": "function", "function": Value::Object(function_obj)});
     Some((name, false, tool))
 }
 
 /// Chat tools with names Kiro accepts, and the map that undoes them. A
 /// declaration repeated verbatim is sent once; one repeated with a different
 /// definition is refused, since either choice would run the wrong tool.
-fn build_tools(declared: Vec<Declared>) -> Result<(Vec<Value>, ToolMap), String> {
+fn build_tools(declared: Vec<Declared>) -> Result<(Vec<Value>, ToolMap, Vec<Diagnostic>), String> {
     let mut unique: Vec<(Option<String>, String, bool, Value)> = Vec::new();
     let mut seen: HashMap<(Option<String>, String), usize> = HashMap::new();
+    let mut diagnostics = Vec::new();
     for d in declared {
         let Some((name, freeform, tool)) = chat_tool(&d.entry) else {
+            let kind = s(&d.entry, "type").unwrap_or("<unknown>");
+            tracing::warn!(
+                tool_type = kind,
+                "Dropping unsupported Responses tool declaration during chat translation"
+            );
+            diagnostics.push(Diagnostic {
+                path: format!("tools.{kind}"),
+                code: "UNSUPPORTED_TOOL_TYPE_DROPPED".into(),
+                fidelity: Fidelity::Lossy,
+                enforcement: Enforcement::None,
+                distinction_lost: false,
+                message: format!(
+                    "Unsupported Responses tool type '{kind}' was dropped during chat translation"
+                ),
+                action: "dropped".into(),
+            });
             continue;
         };
         let key = (d.namespace.clone(), name.clone());
@@ -529,7 +567,7 @@ fn build_tools(declared: Vec<Declared>) -> Result<(Vec<Value>, ToolMap), String>
         map.insert(namespace, name, upstream, freeform);
         out.push(tool);
     }
-    Ok((out, map))
+    Ok((out, map, diagnostics))
 }
 
 pub fn normalize_effort(effort: Option<&str>) -> Option<String> {
@@ -557,7 +595,7 @@ pub fn responses_request_to_chat_with_tools(
     if req.get("previous_response_id").is_some_and(truthy) {
         return Err("previous_response_id is not supported: this gateway stores no responses. Send the full conversation in `input` with store=false.".into());
     }
-    let (tools, map) = build_tools(declarations(req))?;
+    let (tools, map, diagnostics) = build_tools(declarations(req))?;
     let mut messages = Vec::new();
     if let Some(i) = req.get("instructions").filter(|v| truthy(v)) {
         messages.push(json!({"role": "system", "content": i}));
@@ -636,6 +674,7 @@ pub fn responses_request_to_chat_with_tools(
         ResponsesShape {
             tools: map,
             json_text,
+            diagnostics,
         },
     ))
 }
@@ -675,7 +714,8 @@ pub fn reasoning_item(text: &str, id: &str) -> Value {
 
 fn args_string(arguments: Option<&Value>) -> String {
     match arguments {
-        Some(Value::String(a)) => a.clone(),
+        Some(Value::String(a)) if !a.trim().is_empty() => a.clone(),
+        Some(Value::String(_)) => "{}".into(),
         Some(v) if truthy(v) => v.to_string(),
         _ => "{}".into(),
     }

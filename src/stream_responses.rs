@@ -3,6 +3,7 @@
 
 use futures_util::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::pin::Pin;
 
 use crate::convert_responses::{
@@ -10,7 +11,25 @@ use crate::convert_responses::{
     ResponsesShape,
 };
 use crate::stream_core::StreamError;
-use crate::stream_openai::strip_json_code_fence;
+use crate::stream_openai::{merge_tool_call_delta, strip_json_code_fence};
+
+fn validate_accumulated_tool_call(call: &Value) -> Result<(), StreamError> {
+    if call.get("_parse_error").is_some_and(|v| !v.is_null()) {
+        return Err(StreamError::MalformedToolInput);
+    }
+    let raw = call
+        .pointer("/function/arguments")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    let parsed: Value = serde_json::from_str(raw).map_err(|_| StreamError::MalformedToolInput)?;
+    if !parsed.is_object() {
+        return Err(StreamError::MalformedToolInput);
+    }
+    Ok(())
+}
 
 fn sse(event: &str, payload: Value) -> String {
     let mut body = Map::new();
@@ -36,7 +55,7 @@ pub fn translate(
         let message_id = new_item_id("msg");
         let reasoning_id = new_item_id("rs");
         let (mut text_parts, mut reasoning_parts) = (String::new(), String::new());
-        let mut tool_calls: Vec<Value> = Vec::new();
+        let mut tool_calls: BTreeMap<usize, Value> = BTreeMap::new();
         let mut usage: Option<Value> = None;
         let mut finish: Option<String> = None;
         let (mut reasoning_open, mut message_open) = (false, false);
@@ -103,7 +122,7 @@ pub fn translate(
                             yield Ok(sse("response.output_text.delta", json!({"sequence_number": next(), "item_id": message_id, "output_index": message_index, "content_index": 0, "delta": c})));
                         }
                         for call in delta["tool_calls"].as_array().into_iter().flatten().filter(|c| c.is_object()) {
-                            tool_calls.push(call.clone());
+                            merge_tool_call_delta(&mut tool_calls, call);
                         }
                         if let Some(f) = choice["finish_reason"].as_str().filter(|f| !f.is_empty()) {
                             finish = Some(f.to_owned());
@@ -136,8 +155,18 @@ pub fn translate(
             yield Ok(sse("response.output_item.done", json!({"sequence_number": next(), "output_index": message_index, "item": message_item(&text_parts, &message_id, "completed")})));
             output.push(message_item(&text_parts, &message_id, "completed"));
         }
+        for call in tool_calls.values() {
+            if let Err(e) = validate_accumulated_tool_call(call) {
+                tracing::error!("Responses stream rejected malformed tool call arguments: {e}");
+                let error = json!({"code": "server_error", "message": "Internal server error"});
+                let env = response_envelope(&response_id, &model, "failed", vec![], None, None, error);
+                yield Ok(sse("response.failed", json!({"sequence_number": next(), "response": env})));
+                yield Err(StreamError::Terminal);
+                return;
+            }
+        }
         let base = output.len() as i64;
-        for (i, call) in tool_calls.iter().enumerate() {
+        for (i, call) in tool_calls.values().enumerate() {
             let index = base + i as i64;
             let item = output_item_for(call, &new_item_id("fc"), &shape.tools);
             let freeform_call = item["type"] == "custom_tool_call";

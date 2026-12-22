@@ -8,6 +8,7 @@ use crate::convert_core::{
 };
 use crate::model_resolver::get_model_id_for_kiro;
 use crate::native_thinking::{apply_native_thinking, effort_from_anthropic};
+use crate::tool_schema::{Diagnostic, Enforcement, Fidelity};
 use crate::{config, prompt_filter, settings};
 
 fn blocks(content: &Value) -> &[Value] {
@@ -195,10 +196,17 @@ pub fn convert_tools(tools: Option<&Value>, claude_code: bool) -> Option<Vec<Uni
         .iter()
         .map(|t| {
             let schema = t.get("input_schema").cloned();
+            let strict = t.get("strict").and_then(Value::as_bool);
+            let name = t
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let mut description = t
                 .get("description")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let mut diagnostics = Vec::new();
             if shorten {
                 stats.tools_seen += 1;
                 let before = description.as_ref().map_or(0, String::len);
@@ -207,22 +215,49 @@ pub fn convert_tools(tools: Option<&Value>, claude_code: bool) -> Option<Vec<Uni
                     prompt_filter::shorten_description(d, &required_fields(schema.as_ref()), limit)
                 }) {
                     stats.tools_shortened += 1;
+                    let after = short.len();
+                    tracing::warn!(
+                        tool = %name,
+                        bytes_before = before,
+                        bytes_after = after,
+                        "[PromptFilter] Shortened tool description"
+                    );
+                    diagnostics.push(Diagnostic {
+                        path: format!("tools.{name}.description"),
+                        code: "DESCRIPTION_SHORTENED".into(),
+                        fidelity: Fidelity::Lossy,
+                        enforcement: Enforcement::Descriptive,
+                        distinction_lost: false,
+                        message: format!(
+                            "Tool '{name}' description shortened for Claude Code ({before} -> {after} bytes)"
+                        ),
+                        action: "shortened_description".into(),
+                    });
                     description = Some(short);
                 }
                 stats.bytes_after += description.as_ref().map_or(0, String::len);
             }
-            let name = t
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
             if write_hint {
+                let before = description.clone();
                 description = prompt_filter::with_write_hint(&name, description);
+                if description != before {
+                    diagnostics.push(Diagnostic {
+                        path: format!("tools.{name}.description"),
+                        code: "DESCRIPTION_WRITE_HINT_APPENDED".into(),
+                        fidelity: Fidelity::Exact,
+                        enforcement: Enforcement::Descriptive,
+                        distinction_lost: false,
+                        message: format!("Appended Kiro chunked-write hint to tool '{name}'"),
+                        action: "appended_write_hint".into(),
+                    });
+                }
             }
             UnifiedTool {
                 name,
                 description,
                 input_schema: schema,
+                strict,
+                diagnostics,
             }
         })
         .collect();
