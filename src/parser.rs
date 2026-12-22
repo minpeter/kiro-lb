@@ -414,20 +414,32 @@ impl AwsEventStreamParser {
                     obj.keys()
                         .all(|k| matches!(k.as_str(), "toolUseId" | "name" | "input" | "stop"))
                 });
-                if known_tool_keys_only
-                    && data.get("name").is_some()
-                    && (data.get("input").is_some() || data.get("stop").is_some())
-                {
+                let has_name = data
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if known_tool_keys_only && has_name {
                     self.start_tool(&data).into_iter().collect()
                 } else {
                     Vec::new()
                 }
             }
             "tool_input" => {
+                if !frame_matches {
+                    return Vec::new();
+                }
                 self.append_input(&data);
+                if truthy(data.get("stop")) {
+                    return self.stop_tool(&data).into_iter().collect();
+                }
                 Vec::new()
             }
-            "tool_stop" => self.stop_tool(&data).into_iter().collect(),
+            "tool_stop" => {
+                if !frame_matches {
+                    return Vec::new();
+                }
+                self.stop_tool(&data).into_iter().collect()
+            }
             "metering" => {
                 let unit_bearing = data.get("unit").is_some()
                     || data.get("unitPlural").is_some()
