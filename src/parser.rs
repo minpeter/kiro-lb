@@ -10,11 +10,12 @@ use std::sync::OnceLock;
 use crate::pyjson;
 use crate::utils::tool_call_id;
 
-const PATTERNS: [(&str, &str); 21] = [
+const PATTERNS: [(&str, &str); 22] = [
     ("{\"content\":", "content"),
     ("{\"name\":", "tool_start"),
     ("{\"input\":", "tool_input"),
     ("{\"stop\":", "tool_stop"),
+    ("{\"toolUseId\":", "tool_frame"),
     ("{\"followupPrompt\":", "followup"),
     ("{\"unit\":", "metering"),
     ("{\"usage\":", "metering"),
@@ -392,7 +393,7 @@ impl AwsEventStreamParser {
             }
             return Vec::new();
         }
-        if truthy(data.get("stop")) && self.current_tool_call.is_some() {
+        if truthy(data.get("stop")) && self.current_tool_call.is_some() && frame_matches {
             return self.stop_tool(&data).into_iter().collect();
         }
         match kind {
@@ -408,6 +409,20 @@ impl AwsEventStreamParser {
                 )]
             }
             "tool_start" => self.start_tool(&data).into_iter().collect(),
+            "tool_frame" => {
+                let known_tool_keys_only = data.as_object().is_some_and(|obj| {
+                    obj.keys()
+                        .all(|k| matches!(k.as_str(), "toolUseId" | "name" | "input" | "stop"))
+                });
+                if known_tool_keys_only
+                    && data.get("name").is_some()
+                    && (data.get("input").is_some() || data.get("stop").is_some())
+                {
+                    self.start_tool(&data).into_iter().collect()
+                } else {
+                    Vec::new()
+                }
+            }
             "tool_input" => {
                 self.append_input(&data);
                 Vec::new()
@@ -576,7 +591,16 @@ impl AwsEventStreamParser {
             tc["function"]["arguments"] = json!("{}");
         } else {
             match serde_json::from_str::<Value>(&args) {
-                Ok(parsed) => tc["function"]["arguments"] = json!(pyjson::dumps(&parsed)),
+                Ok(parsed) if parsed.is_object() => {
+                    tc["function"]["arguments"] = json!(pyjson::dumps(&parsed));
+                }
+                Ok(_) => {
+                    tracing::warn!("Failed to parse tool '{name}' arguments: expected JSON object");
+                    tc["_parse_error"] = json!({
+                        "type": "invalid_tool_arguments",
+                        "message": "Tool call arguments must be a JSON object"
+                    });
+                }
                 Err(e) => {
                     let info = diagnose_truncation(&args);
                     if info["is_truncated"] == json!(true) {
@@ -812,7 +836,8 @@ pub fn parse_bracket_tool_calls(text: &str) -> Vec<Value> {
     if text.is_empty() || !text.contains("[Called") {
         return vec![];
     }
-    let re = RE.get_or_init(|| Regex::new(r"(?i)\[Called\s+(\w+)\s+with\s+args:\s*").unwrap());
+    let re = RE
+        .get_or_init(|| Regex::new(r"(?i)\[Called\s+([A-Za-z0-9_-]+)\s+with\s+args:\s*").unwrap());
     let mut out = Vec::new();
     for m in re.captures_iter(text) {
         let name = m[1].to_owned();
@@ -825,8 +850,8 @@ pub fn parse_bracket_tool_calls(text: &str) -> Vec<Value> {
             continue;
         };
         match serde_json::from_str::<Value>(&text[start..=end]) {
-            Ok(args) => out.push(json!({"id": tool_call_id(), "type": "function", "_bracket": true, "function": {"name": name, "arguments": pyjson::dumps(&args)}})),
-            Err(_) => tracing::warn!("Failed to parse tool call arguments"),
+            Ok(args) if args.is_object() => out.push(json!({"id": tool_call_id(), "type": "function", "_bracket": true, "function": {"name": name, "arguments": pyjson::dumps(&args)}})),
+            Ok(_) | Err(_) => tracing::warn!("Failed to parse tool call arguments"),
         }
     }
     out

@@ -79,6 +79,73 @@ fn data(v: &Value) -> String {
     format!("data: {}\n\n", serde_json::to_string(v).unwrap_or_default())
 }
 
+fn validated_tool_arguments(tool: &Value) -> Result<String, StreamError> {
+    if tool.get("_parse_error").is_some_and(|v| !v.is_null()) {
+        return Err(StreamError::MalformedToolInput);
+    }
+    let raw = tool
+        .pointer("/function/arguments")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if raw.trim().is_empty() {
+        return Ok("{}".into());
+    }
+    let parsed: Value = serde_json::from_str(raw).map_err(|_| StreamError::MalformedToolInput)?;
+    if !parsed.is_object() {
+        return Err(StreamError::MalformedToolInput);
+    }
+    Ok(raw.to_owned())
+}
+
+pub(crate) fn merge_tool_call_delta(
+    calls: &mut std::collections::BTreeMap<usize, Value>,
+    delta: &Value,
+) {
+    let idx = delta
+        .get("index")
+        .and_then(Value::as_u64)
+        .map(|i| i as usize)
+        .unwrap_or_else(|| calls.len());
+    let entry = calls.entry(idx).or_insert_with(|| {
+        json!({
+            "index": idx,
+            "id": "",
+            "type": "function",
+            "function": {"name": "", "arguments": ""}
+        })
+    });
+    if let Some(id) = delta
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entry["id"] = json!(id);
+    }
+    if let Some(kind) = delta
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entry["type"] = json!(kind);
+    }
+    if let Some(func) = delta.get("function").and_then(Value::as_object) {
+        if let Some(name) = func
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(Value::String(existing)) = entry.pointer_mut("/function/name") {
+                existing.push_str(name);
+            }
+        }
+        if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+            if let Some(Value::String(existing)) = entry.pointer_mut("/function/arguments") {
+                existing.push_str(args);
+            }
+        }
+    }
+}
+
 pub fn stream(
     events: EventStream,
     ctx: StreamCtx,
@@ -228,11 +295,12 @@ pub fn stream(
             }
         }
         if !all.is_empty() {
-            let indexed: Vec<Value> = all.iter().enumerate().map(|(i, tc)| {
+            let mut indexed: Vec<Value> = Vec::with_capacity(all.len());
+            for (i, tc) in all.iter().enumerate() {
+                let args = validated_tool_arguments(tc)?;
                 let f = tc.get("function").cloned().unwrap_or(json!({}));
-                let args = f.get("arguments").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("{}");
-                json!({"index": i, "id": tc.get("id"), "type": tc.get("type").and_then(Value::as_str).unwrap_or("function"), "function": {"name": f.get("name").and_then(Value::as_str).unwrap_or(""), "arguments": args}})
-            }).collect();
+                indexed.push(json!({"index": i, "id": tc.get("id"), "type": tc.get("type").and_then(Value::as_str).unwrap_or("function"), "function": {"name": f.get("name").and_then(Value::as_str).unwrap_or(""), "arguments": args}}));
+            }
             let p = chunk(json!({"tool_calls": indexed}), Value::Null);
             v.accept(Some(&p), false)?;
             yield data(&p);
@@ -274,7 +342,8 @@ pub async fn collect(
     let mut s = stream(events, ctx, opts);
     let (mut content, mut reasoning, mut usage, mut finish) =
         (String::new(), String::new(), None, "stop".to_owned());
-    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut tool_calls: std::collections::BTreeMap<usize, Value> =
+        std::collections::BTreeMap::new();
     while let Some(chunk) = s.next().await {
         let chunk = chunk?;
         let Some(body) = chunk.strip_prefix("data:").map(str::trim) else {
@@ -294,7 +363,9 @@ pub async fn collect(
             reasoning.push_str(r);
         }
         if let Some(t) = delta.get("tool_calls").and_then(Value::as_array) {
-            tool_calls.extend(t.iter().cloned());
+            for tc in t.iter().filter(|c| c.is_object()) {
+                merge_tool_call_delta(&mut tool_calls, tc);
+            }
         }
         if let Some(f) = v["choices"][0]["finish_reason"].as_str() {
             finish = f.to_owned();
@@ -311,10 +382,19 @@ pub async fn collect(
         message["reasoning"] = json!(reasoning);
     }
     if !tool_calls.is_empty() {
-        message["tool_calls"] = json!(tool_calls
-            .iter()
-            .map(|tc| json!({"id": tc["id"], "type": tc.get("type").and_then(Value::as_str).unwrap_or("function"), "function": {"name": tc["function"]["name"].as_str().unwrap_or(""), "arguments": tc["function"]["arguments"].as_str().unwrap_or("{}")}}))
-            .collect::<Vec<_>>());
+        let mut collected = Vec::with_capacity(tool_calls.len());
+        for tc in tool_calls.values() {
+            let args = validated_tool_arguments(tc)?;
+            collected.push(json!({
+                "id": tc["id"],
+                "type": tc.get("type").and_then(Value::as_str).unwrap_or("function"),
+                "function": {
+                    "name": tc["function"]["name"].as_str().unwrap_or(""),
+                    "arguments": args
+                }
+            }));
+        }
+        message["tool_calls"] = json!(collected);
     }
     Ok(json!({
         "id": utils::completion_id(), "object": "chat.completion", "created": crate::store::now_i64(), "model": model,

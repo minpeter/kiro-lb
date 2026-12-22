@@ -138,12 +138,16 @@ pub fn convert_tools(tools: Option<&Value>) -> Option<Vec<UnifiedTool>> {
                     name: str_field(f, "name").unwrap_or("").to_owned(),
                     description: str_field(f, "description").map(str::to_owned),
                     input_schema: f.get("parameters").cloned().filter(|v| !v.is_null()),
+                    strict: f.get("strict").and_then(Value::as_bool),
+                    diagnostics: Vec::new(),
                 })
             } else if let Some(name) = str_field(t, "name") {
                 Some(UnifiedTool {
                     name: name.to_owned(),
                     description: str_field(t, "description").map(str::to_owned),
                     input_schema: t.get("input_schema").cloned().filter(|v| !v.is_null()),
+                    strict: t.get("strict").and_then(Value::as_bool),
+                    diagnostics: Vec::new(),
                 })
             } else {
                 tracing::warn!("Skipping invalid tool: no function or name field found");
@@ -179,7 +183,7 @@ pub fn response_format_directive(rf: Option<&Value>) -> String {
         let schema = spec
             .get("schema")
             .filter(|s| !s.is_null())
-            .map(Value::to_string)
+            .map(crate::tool_schema::canonical_json_string)
             .unwrap_or_else(|| "{}".into());
         return format!("{RAW_JSON_DIRECTIVE} The JSON object MUST conform to the following JSON schema named \"{name}\":\n{schema}");
     }

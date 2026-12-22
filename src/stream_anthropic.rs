@@ -88,16 +88,26 @@ fn resolve_anthropic_input(
 }
 
 fn tool_input(tool: &Value) -> Result<Value, StreamError> {
+    if tool.get("_parse_error").is_some_and(|v| !v.is_null()) {
+        return Err(StreamError::MalformedToolInput);
+    }
     let raw = tool
         .pointer("/function/arguments")
         .filter(|v| !stream_core::is_zero(v))
         .or_else(|| tool.get("input"))
         .cloned()
         .unwrap_or(json!({}));
-    match raw {
-        Value::String(s) => serde_json::from_str(&s).map_err(|_| StreamError::MalformedToolInput),
-        other => Ok(other),
+    let parsed = match raw {
+        Value::String(s) if s.trim().is_empty() => json!({}),
+        Value::String(s) => {
+            serde_json::from_str(&s).map_err(|_| StreamError::MalformedToolInput)?
+        }
+        other => other,
+    };
+    if !parsed.is_object() {
+        return Err(StreamError::MalformedToolInput);
     }
+    Ok(parsed)
 }
 
 fn tool_name(tool: &Value) -> String {
