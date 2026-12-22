@@ -1,6 +1,6 @@
 //! Opt-in live verification against Leaseline OpenAI-compatible API (DeepSeek & Solar).
 //!
-//! Run with: `RUN_LIVE_LEASELINE=1 cargo test --test live_leaseline -- --nocapture`
+//! Run with: `RUN_LIVE_LEASELINE=1 cargo test --test live_leaseline -- --ignored --nocapture`
 //!
 //! Reads `providers.leaseline.settings.{baseURL, apiKey}` from `~/.config/opencode/opencode.json`.
 //! NEVER prints, logs, or echoes the API key.
@@ -25,10 +25,12 @@ struct LeaselineConfig {
     api_key: String,
 }
 
-fn load_leaseline_config() -> Option<LeaselineConfig> {
-    if std::env::var("RUN_LIVE_LEASELINE").ok().as_deref() != Some("1") {
-        return None;
-    }
+fn load_leaseline_config() -> LeaselineConfig {
+    assert_eq!(
+        std::env::var("RUN_LIVE_LEASELINE").ok().as_deref(),
+        Some("1"),
+        "Set RUN_LIVE_LEASELINE=1 when running --ignored live_leaseline tests"
+    );
     let home = std::env::var("HOME").expect("HOME env var must be set");
     let path = PathBuf::from(home).join(".config/opencode/opencode.json");
     let text = std::fs::read_to_string(&path).expect("failed to read opencode.json");
@@ -48,7 +50,7 @@ fn load_leaseline_config() -> Option<LeaselineConfig> {
         .filter(|s| !s.is_empty())
         .expect("providers.leaseline.settings.apiKey missing")
         .to_owned();
-    Some(LeaselineConfig { base_url, api_key })
+    LeaselineConfig { base_url, api_key }
 }
 
 fn build_anthropic_and_responses_tools() -> (
@@ -166,10 +168,9 @@ async fn post_chat(
 }
 
 #[tokio::test]
+#[ignore = "requires RUN_LIVE_LEASELINE=1 and Leaseline credentials in ~/.config/opencode/opencode.json"]
 async fn live_leaseline_deepseek_and_solar_tool_schema_roundtrip() {
-    let Some(cfg) = load_leaseline_config() else {
-        return;
-    };
+    let cfg = load_leaseline_config();
 
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(60));
     for ca_path in [

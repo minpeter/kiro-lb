@@ -8,7 +8,7 @@
 //! 4. Runtime argument decoder & validator (`CompileResult::decode_arguments` and
 //!    `validate_arguments_against_source`)
 
-use regex::Regex;
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -298,6 +298,8 @@ pub struct CompileResult {
     pub wire_schema: Option<Value>,
     pub decoder: Decoder,
     pub null_sentinel_paths: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_schema: Option<Value>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -320,41 +322,136 @@ impl CompileResult {
     }
 
     /// Applies the declared decoder to model-returned arguments.
-    /// For `Decoder::NullSentinelToMissing`, only paths encoded as null sentinels
-    /// are stripped when `null`; required nullable properties keep explicit `null`.
+    /// For `Decoder::NullSentinelToMissing`, performs schema-guided traversal against
+    /// the semantic source schema (resolving `$ref` and selecting active union branches)
+    /// so only optional non-nullable properties decode `null` -> missing while required
+    /// nullable properties keep explicit `null` and `$defs` optional fields never corrupt
+    /// unrelated root properties.
     pub fn decode_arguments(&self, args: &Value) -> Value {
-        if self.decoder != Decoder::NullSentinelToMissing || self.null_sentinel_paths.is_empty() {
+        if self.decoder != Decoder::NullSentinelToMissing {
             return args.clone();
         }
         let mut out = args.clone();
-        for path in &self.null_sentinel_paths {
-            strip_null_at_path(&mut out, path);
+        if let Some(ref source) = self.source_schema {
+            decode_with_source_schema(source, source, &mut out, 0);
         }
         out
     }
 }
 
-fn strip_null_at_path(node: &mut Value, path: &[String]) {
-    if path.is_empty() {
+fn decode_with_source_schema(root: &Value, schema: &Value, value: &mut Value, depth: usize) {
+    if depth > MAX_SCHEMA_DEPTH {
         return;
     }
-    if path[0] == "*" {
-        if let Value::Array(items) = node {
-            for item in items {
-                strip_null_at_path(item, &path[1..]);
-            }
-        }
-        return;
-    }
-    let Some(obj) = node.as_object_mut() else {
+    let Some(map) = schema.as_object() else {
         return;
     };
-    if path.len() == 1 {
-        if obj.get(&path[0]).is_some_and(Value::is_null) {
-            obj.remove(&path[0]);
+
+    // Follow local `$ref` first, then continue with Draft 2020-12 sibling keywords.
+    if let Some(r) = map.get("$ref").and_then(Value::as_str) {
+        if !is_external_uri(r) {
+            if let Some(target) = lookup_ref(root, r) {
+                decode_with_source_schema(root, target, value, depth + 1);
+            }
         }
-    } else if let Some(child) = obj.get_mut(&path[0]) {
-        strip_null_at_path(child, &path[1..]);
+    }
+
+    // Apply `allOf` subschemas sequentially.
+    if let Some(Value::Array(branches)) = map.get("allOf") {
+        for b in branches {
+            decode_with_source_schema(root, b, value, depth + 1);
+        }
+    }
+
+    // For `anyOf` / `oneOf`, decode against the active branch whose decoded value validates.
+    for key in ["oneOf", "anyOf"] {
+        if let Some(Value::Array(branches)) = map.get(key) {
+            let mut matched_candidate: Option<Value> = None;
+            let mut match_count = 0usize;
+            for b in branches {
+                let mut candidate = value.clone();
+                decode_with_source_schema(root, b, &mut candidate, depth + 1);
+                let mut errs = Vec::new();
+                validate_node(root, b, &candidate, "$", depth + 1, &mut errs);
+                if errs.is_empty() {
+                    match_count += 1;
+                    if matched_candidate.is_none() {
+                        matched_candidate = Some(candidate);
+                    }
+                    if key == "anyOf" {
+                        break;
+                    }
+                }
+            }
+            if let Some(candidate) = matched_candidate {
+                if key == "anyOf" || match_count == 1 {
+                    *value = candidate;
+                }
+            }
+        }
+    }
+
+    if let Value::Array(items) = value {
+        if let Some(Value::Array(prefix)) = map.get("prefixItems") {
+            for (i, item) in items.iter_mut().enumerate() {
+                if let Some(ps) = prefix.get(i) {
+                    decode_with_source_schema(root, ps, item, depth + 1);
+                } else if let Some(rest_schema) = map.get("items").filter(|s| s.is_object()) {
+                    decode_with_source_schema(root, rest_schema, item, depth + 1);
+                }
+            }
+        } else if let Some(item_schema) = map.get("items") {
+            match item_schema {
+                Value::Array(tuple) => {
+                    for (i, item) in items.iter_mut().enumerate() {
+                        if let Some(ts) = tuple.get(i) {
+                            decode_with_source_schema(root, ts, item, depth + 1);
+                        } else if let Some(addl) =
+                            map.get("additionalItems").filter(|s| s.is_object())
+                        {
+                            decode_with_source_schema(root, addl, item, depth + 1);
+                        }
+                    }
+                }
+                Value::Object(_) => {
+                    for item in items.iter_mut() {
+                        decode_with_source_schema(root, item_schema, item, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Value::Object(obj) = value {
+        let required: HashSet<&str> = map
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let props = map.get("properties").and_then(Value::as_object);
+        let keys: Vec<String> = obj.keys().cloned().collect();
+        for k in keys {
+            if let Some(prop_schema) = props.and_then(|p| p.get(&k)) {
+                let is_optional = !required.contains(k.as_str());
+                if is_optional && obj.get(&k).is_some_and(Value::is_null) {
+                    let mut ref_seen = HashSet::new();
+                    if !schema_allows_null(prop_schema, root, &mut ref_seen) {
+                        obj.remove(&k);
+                        continue;
+                    }
+                }
+                if let Some(child) = obj.get_mut(&k) {
+                    decode_with_source_schema(root, prop_schema, child, depth + 1);
+                }
+            } else if let Some(ap) = map.get("additionalProperties").filter(|v| v.is_object()) {
+                if let Some(child) = obj.get_mut(&k) {
+                    decode_with_source_schema(root, ap, child, depth + 1);
+                }
+            }
+        }
     }
 }
 
@@ -528,15 +625,36 @@ impl<'a> CompileCtx<'a> {
             });
             return Value::Object(Map::new());
         }
-        if node.is_boolean() {
+        if let Some(b) = node.as_bool() {
+            if !is_root && !self.profile.supports_strict_grammar {
+                let lowered = if b {
+                    Value::Object(Map::new())
+                } else {
+                    serde_json::json!({"not": {}})
+                };
+                self.push(Diagnostic {
+                    path: path.to_owned(),
+                    code: "BOOLEAN_SCHEMA_LOWERED".into(),
+                    fidelity: Fidelity::Exact,
+                    enforcement: Enforcement::Descriptive,
+                    distinction_lost: false,
+                    message: format!(
+                        "Lowered boolean schema `{b}` to equivalent object schema for target '{}'",
+                        self.profile.target_id
+                    ),
+                    action: "lowered_boolean_schema".into(),
+                });
+                return lowered;
+            }
             self.push(Diagnostic {
                 path: path.to_owned(),
                 code: "BARE_BOOLEAN_SCHEMA".into(),
                 fidelity: Fidelity::Unsupported,
                 enforcement: Enforcement::None,
                 distinction_lost: true,
-                message: "Bare boolean JSON Schema (true/false) is not allowed for tool schemas"
-                    .into(),
+                message:
+                    "Bare boolean JSON Schema (true/false) is not allowed for strict tool schemas"
+                        .into(),
                 action: "reject".into(),
             });
             return Value::Object(Map::new());
@@ -587,24 +705,41 @@ impl<'a> CompileCtx<'a> {
             }
         }
 
-        // Security check: reject external $ref / $id URIs (C19, C33).
-        for uri_key in ["$ref", "$id"] {
-            if let Some(uri) = map.get(uri_key).and_then(Value::as_str) {
-                if is_external_uri(uri) {
+        // Security check: reject external $ref URIs (C19, C33).
+        // Note: `$id` is a schema identifier URI (e.g. `https://example.com/schema.json`),
+        // not a network fetch target, so `$id` must never be blocked.
+        if let Some(uri) = map.get("$ref").and_then(Value::as_str) {
+            if is_external_uri(uri) {
+                self.push(Diagnostic {
+                    path: format!("{path}.$ref"),
+                    code: "EXTERNAL_REF_FORBIDDEN".into(),
+                    fidelity: Fidelity::Unsupported,
+                    enforcement: Enforcement::None,
+                    distinction_lost: true,
+                    message: format!(
+                        "External URI in $ref ('{uri}') is forbidden; inline schemas locally"
+                    ),
+                    action: "reject".into(),
+                });
+            } else if !self.profile.allow_recursion {
+                // Check recursion by walking target through active_refs.
+                if self.active_refs.contains(uri) {
                     self.push(Diagnostic {
-                        path: format!("{path}.{uri_key}"),
-                        code: "EXTERNAL_REF_FORBIDDEN".into(),
+                        path: format!("{path}.$ref"),
+                        code: "RECURSIVE_REF_UNSUPPORTED".into(),
                         fidelity: Fidelity::Unsupported,
                         enforcement: Enforcement::None,
                         distinction_lost: true,
                         message: format!(
-                            "External URI in {uri_key} ('{uri}') is forbidden; inline schemas locally"
+                            "Recursive $ref '{uri}' is not supported by target '{}'",
+                            self.profile.target_id
                         ),
                         action: "reject".into(),
                     });
-                } else if uri_key == "$ref" && !self.profile.allow_recursion {
-                    // Check recursion by walking target through active_refs.
-                    if self.active_refs.contains(uri) {
+                } else if let Some(target) = lookup_ref(self.root, uri) {
+                    self.active_refs.insert(uri.to_owned());
+                    let mut cycle_seen = self.active_refs.clone();
+                    if contains_cycle(target, self.root, &mut cycle_seen, 0) {
                         self.push(Diagnostic {
                             path: format!("{path}.$ref"),
                             code: "RECURSIVE_REF_UNSUPPORTED".into(),
@@ -617,25 +752,8 @@ impl<'a> CompileCtx<'a> {
                             ),
                             action: "reject".into(),
                         });
-                    } else if let Some(target) = lookup_ref(self.root, uri) {
-                        self.active_refs.insert(uri.to_owned());
-                        let mut cycle_seen = self.active_refs.clone();
-                        if contains_cycle(target, self.root, &mut cycle_seen, 0) {
-                            self.push(Diagnostic {
-                                path: format!("{path}.$ref"),
-                                code: "RECURSIVE_REF_UNSUPPORTED".into(),
-                                fidelity: Fidelity::Unsupported,
-                                enforcement: Enforcement::None,
-                                distinction_lost: true,
-                                message: format!(
-                                    "Recursive $ref '{uri}' is not supported by target '{}'",
-                                    self.profile.target_id
-                                ),
-                                action: "reject".into(),
-                            });
-                        }
-                        self.active_refs.remove(uri);
                     }
+                    self.active_refs.remove(uri);
                 }
             }
         }
@@ -885,6 +1003,52 @@ impl<'a> CompileCtx<'a> {
                 }
             }
             if k == "items" {
+                if let Value::Array(tuple_items) = v {
+                    if self.profile.supports_strict_grammar {
+                        self.push(Diagnostic {
+                            path: format!("{path}.items"),
+                            code: "TUPLE_ITEMS_UNSUPPORTED".into(),
+                            fidelity: Fidelity::Unsupported,
+                            enforcement: Enforcement::None,
+                            distinction_lost: true,
+                            message: format!(
+                                "Tuple array 'items: [...]' is not supported by strict target '{}'",
+                                self.profile.target_id
+                            ),
+                            action: "reject".into(),
+                        });
+                    } else {
+                        let compiled_tuple: Vec<Value> = tuple_items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, item)| {
+                                let mut next_arg_path = arg_path.to_vec();
+                                next_arg_path.push(i.to_string());
+                                self.compile_node(
+                                    item,
+                                    &format!("{path}.items[{i}]"),
+                                    &next_arg_path,
+                                    depth + 1,
+                                    false,
+                                )
+                            })
+                            .collect();
+                        self.push(Diagnostic {
+                            path: format!("{path}.items"),
+                            code: "TUPLE_ITEMS_FORWARDED".into(),
+                            fidelity: Fidelity::Lossy,
+                            enforcement: Enforcement::Descriptive,
+                            distinction_lost: false,
+                            message: format!(
+                                "Forwarded Draft-07 tuple 'items: [...]' to non-strict target '{}'",
+                                self.profile.target_id
+                            ),
+                            action: "forwarded_tuple_items".into(),
+                        });
+                        out.insert(k.clone(), Value::Array(compiled_tuple));
+                    }
+                    continue;
+                }
                 let mut next_arg_path = arg_path.to_vec();
                 next_arg_path.push("*".into());
                 let compiled = self.compile_node(
@@ -956,10 +1120,11 @@ impl<'a> CompileCtx<'a> {
                     let sorted_defs: BTreeMap<&String, &Value> = defs.iter().collect();
                     let mut compiled_defs = Map::with_capacity(defs.len());
                     for (dn, dv) in sorted_defs {
+                        let def_arg_path = vec![k.clone(), dn.clone()];
                         let compiled_def = self.compile_node(
                             dv,
                             &format!("{path}.{k}.{dn}"),
-                            arg_path,
+                            &def_arg_path,
                             depth + 1,
                             false,
                         );
@@ -968,6 +1133,12 @@ impl<'a> CompileCtx<'a> {
                     out.insert(k.clone(), Value::Object(compiled_defs));
                     continue;
                 }
+            }
+            // Data-valued JSON Schema keywords must be copied verbatim (canonicalized)
+            // and NEVER recursively compiled as JSON Schemas.
+            if matches!(k.as_str(), "default" | "const" | "enum" | "examples") {
+                out.insert(k.clone(), canonicalize_json(v));
+                continue;
             }
             if v.is_object() {
                 out.insert(
@@ -1122,13 +1293,13 @@ pub fn compile_tool_schema(
             path: format!("tools.{tool_name}.strict"),
             code: "STRICT_MODE_NOT_ENFORCED".into(),
             fidelity: Fidelity::Lossy,
-            enforcement: Enforcement::Descriptive,
+            enforcement: Enforcement::None,
             distinction_lost: false,
             message: format!(
-                "Tool '{tool_name}' requested strict=true, but target '{}' does not enforce constrained grammar decoding",
+                "Tool '{tool_name}' requested strict=true, but target '{}' does not enforce constrained grammar decoding and does not validate tool arguments at runtime; client must validate arguments",
                 profile.target_id
             ),
-            action: "validate_at_runtime".into(),
+            action: "client_must_validate_at_runtime".into(),
         });
     }
 
@@ -1141,6 +1312,7 @@ pub fn compile_tool_schema(
                     wire_schema: Some(Value::Object(Map::new())),
                     decoder: Decoder::Identity,
                     null_sentinel_paths: Vec::new(),
+                    source_schema: None,
                     diagnostics,
                 };
             }
@@ -1158,6 +1330,7 @@ pub fn compile_tool_schema(
                 wire_schema: Some(Value::Object(Map::new())),
                 decoder: Decoder::Identity,
                 null_sentinel_paths: Vec::new(),
+                source_schema: Some(Value::Object(Map::new())),
                 diagnostics,
             };
         }
@@ -1187,6 +1360,7 @@ pub fn compile_tool_schema(
             wire_schema: None,
             decoder: Decoder::None,
             null_sentinel_paths: Vec::new(),
+            source_schema: Some(effective.clone()),
             diagnostics: ctx.diagnostics,
         }
     } else {
@@ -1199,6 +1373,7 @@ pub fn compile_tool_schema(
                 Decoder::Identity
             },
             null_sentinel_paths: ctx.null_sentinel_paths,
+            source_schema: Some(effective.clone()),
             diagnostics: ctx.diagnostics,
         }
     }
@@ -1441,6 +1616,14 @@ fn validate_node(
         errors.push(format!("{path}: schema validation exceeded max depth"));
         return;
     }
+    if let Some(b) = schema.as_bool() {
+        if !b {
+            errors.push(format!(
+                "{path}: value is disallowed by boolean schema false"
+            ));
+        }
+        return;
+    }
     let Some(map) = schema.as_object() else {
         return;
     };
@@ -1451,10 +1634,11 @@ fn validate_node(
         }
         if let Some(target) = lookup_ref(root, r) {
             validate_node(root, target, value, path, depth + 1, errors);
+        } else {
+            errors.push(format!("{path}: unresolved internal $ref '{r}'"));
             return;
         }
-        errors.push(format!("{path}: unresolved internal $ref '{r}'"));
-        return;
+        // Draft 2020-12: continue evaluating sibling keywords alongside `$ref`.
     }
 
     if let Some(c) = map.get("const") {
@@ -1500,7 +1684,7 @@ fn validate_node(
             }
         }
         if let Some(pat) = map.get("pattern").and_then(Value::as_str) {
-            match Regex::new(pat) {
+            match RegexBuilder::new(pat).size_limit(1 << 16).build() {
                 Ok(re) => {
                     if !re.is_match(s) {
                         errors.push(format!("{path}: string does not match pattern '{pat}'"));
@@ -1543,6 +1727,11 @@ fn validate_node(
                 ));
             }
         }
+        if let Some(mult) = map.get("multipleOf").and_then(Value::as_f64) {
+            if mult.is_finite() && mult > 0.0 && !is_multiple_of(n, mult) {
+                errors.push(format!("{path}: value {n} is not a multiple of {mult}"));
+            }
+        }
     }
 
     if let Some(arr) = value.as_array() {
@@ -1562,21 +1751,84 @@ fn validate_node(
                 ));
             }
         }
-        if let Some(item_schema) = map.get("items") {
+        if map.get("uniqueItems") == Some(&Value::Bool(true)) && !array_items_unique(arr) {
+            errors.push(format!(
+                "{path}: array contains duplicate items (uniqueItems: true)"
+            ));
+        }
+        if let Some(Value::Array(prefix)) = map.get("prefixItems") {
             for (i, item) in arr.iter().enumerate() {
-                validate_node(
-                    root,
-                    item_schema,
-                    item,
-                    &format!("{path}[{i}]"),
-                    depth + 1,
-                    errors,
-                );
+                if let Some(ps) = prefix.get(i) {
+                    validate_node(root, ps, item, &format!("{path}[{i}]"), depth + 1, errors);
+                } else if let Some(rest_schema) = map.get("items") {
+                    validate_node(
+                        root,
+                        rest_schema,
+                        item,
+                        &format!("{path}[{i}]"),
+                        depth + 1,
+                        errors,
+                    );
+                }
+            }
+        } else if let Some(item_schema) = map.get("items") {
+            match item_schema {
+                Value::Array(tuple) => {
+                    for (i, item) in arr.iter().enumerate() {
+                        if let Some(ts) = tuple.get(i) {
+                            validate_node(
+                                root,
+                                ts,
+                                item,
+                                &format!("{path}[{i}]"),
+                                depth + 1,
+                                errors,
+                            );
+                        } else if let Some(addl) = map.get("additionalItems") {
+                            validate_node(
+                                root,
+                                addl,
+                                item,
+                                &format!("{path}[{i}]"),
+                                depth + 1,
+                                errors,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    for (i, item) in arr.iter().enumerate() {
+                        validate_node(
+                            root,
+                            item_schema,
+                            item,
+                            &format!("{path}[{i}]"),
+                            depth + 1,
+                            errors,
+                        );
+                    }
+                }
             }
         }
     }
 
     if let Some(obj) = value.as_object() {
+        if let Some(min_props) = map.get("minProperties").and_then(Value::as_u64) {
+            if (obj.len() as u64) < min_props {
+                errors.push(format!(
+                    "{path}: object has {} properties, fewer than minProperties {min_props}",
+                    obj.len()
+                ));
+            }
+        }
+        if let Some(max_props) = map.get("maxProperties").and_then(Value::as_u64) {
+            if (obj.len() as u64) > max_props {
+                errors.push(format!(
+                    "{path}: object has {} properties, more than maxProperties {max_props}",
+                    obj.len()
+                ));
+            }
+        }
         if let Some(Value::Array(req)) = map.get("required") {
             for r in req.iter().filter_map(Value::as_str) {
                 if !obj.contains_key(r) {
@@ -1641,6 +1893,105 @@ fn validate_node(
             validate_node(root, b, value, path, depth + 1, errors);
         }
     }
+    if let Some(not_schema) = map.get("not") {
+        let mut sub = Vec::new();
+        validate_node(root, not_schema, value, path, depth + 1, &mut sub);
+        if sub.is_empty() {
+            errors.push(format!("{path}: value must not match negated 'not' schema"));
+        }
+    }
+}
+
+fn is_multiple_of(num: f64, mult: f64) -> bool {
+    if !num.is_finite() || !mult.is_finite() || mult <= 0.0 {
+        return false;
+    }
+    let ratio = num / mult;
+    let rounded = ratio.round();
+    if !rounded.is_finite() {
+        return false;
+    }
+    let eps = 1e-9_f64.max(1e-9 * ratio.abs());
+    (ratio - rounded).abs() <= eps
+}
+
+fn json_values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => match (na.as_f64(), nb.as_f64()) {
+            (Some(fa), Some(fb)) => fa == fb,
+            _ => na == nb,
+        },
+        (Value::Array(aa), Value::Array(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(x, y)| json_values_equal(x, y))
+        }
+        (Value::Object(oa), Value::Object(ob)) => {
+            oa.len() == ob.len()
+                && oa
+                    .iter()
+                    .all(|(k, va)| ob.get(k).is_some_and(|vb| json_values_equal(va, vb)))
+        }
+        _ => a == b,
+    }
+}
+
+fn array_items_unique(arr: &[Value]) -> bool {
+    for i in 0..arr.len() {
+        for j in (i + 1)..arr.len() {
+            if json_values_equal(&arr[i], &arr[j]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn validate_rfc3339_time(s: &str) -> bool {
+    if !s.is_ascii() || s.len() < 9 {
+        return false;
+    }
+    let b = s.as_bytes();
+    if !(b[2] == b':'
+        && b[5] == b':'
+        && b[0..2].iter().all(u8::is_ascii_digit)
+        && b[3..5].iter().all(u8::is_ascii_digit)
+        && b[6..8].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let hh = s[0..2].parse::<u32>().unwrap_or(99);
+    let mm = s[3..5].parse::<u32>().unwrap_or(99);
+    let ss = s[6..8].parse::<u32>().unwrap_or(99);
+    if hh > 23 || mm > 59 || ss > 60 {
+        return false;
+    }
+    let mut rest = &s[8..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return false;
+        }
+        rest = &after_dot[frac_len..];
+    }
+    if rest == "Z" || rest == "z" {
+        return true;
+    }
+    if rest.len() == 6 {
+        let rb = rest.as_bytes();
+        let sign_ok = rb[0] == b'+' || rb[0] == b'-';
+        let digits_ok = rb[3] == b':'
+            && rb[1..3].iter().all(u8::is_ascii_digit)
+            && rb[4..6].iter().all(u8::is_ascii_digit);
+        if sign_ok && digits_ok {
+            let oh = rest[1..3].parse::<u32>().unwrap_or(99);
+            let om = rest[4..6].parse::<u32>().unwrap_or(99);
+            return oh <= 23 && om <= 59;
+        }
+    }
+    false
 }
 
 fn matches_any_type(value: &Value, allowed: &[&str]) -> bool {
@@ -1676,9 +2027,11 @@ fn value_type_name(value: &Value) -> &'static str {
 fn validate_format(fmt: &str, s: &str) -> bool {
     match fmt {
         "date" => {
+            if !s.is_ascii() || s.len() != 10 {
+                return false;
+            }
             let b = s.as_bytes();
-            b.len() == 10
-                && b[4] == b'-'
+            b[4] == b'-'
                 && b[7] == b'-'
                 && b[0..4].iter().all(u8::is_ascii_digit)
                 && b[5..7].iter().all(u8::is_ascii_digit)
@@ -1686,15 +2039,64 @@ fn validate_format(fmt: &str, s: &str) -> bool {
                 && (1..=12).contains(&s[5..7].parse::<u32>().unwrap_or(0))
                 && (1..=31).contains(&s[8..10].parse::<u32>().unwrap_or(0))
         }
-        "date-time" => s.len() >= 20 && s.contains('T') && validate_format("date", &s[..10]),
+        "time" => validate_rfc3339_time(s),
+        "date-time" => {
+            if !s.is_ascii() || s.len() < 20 {
+                return false;
+            }
+            let b = s.as_bytes();
+            (b[10] == b'T' || b[10] == b't')
+                && validate_format("date", &s[..10])
+                && validate_rfc3339_time(&s[11..])
+        }
+        "duration" => {
+            if !s.is_ascii() || s.len() < 2 || !s.starts_with('P') {
+                return false;
+            }
+            s.bytes().skip(1).all(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, b'Y' | b'M' | b'W' | b'D' | b'T' | b'H' | b'S' | b'.')
+            })
+        }
         "email" => {
             let Some((local, domain)) = s.split_once('@') else {
                 return false;
             };
             !local.is_empty()
+                && !local.chars().any(char::is_whitespace)
+                && !domain.chars().any(char::is_whitespace)
                 && domain.contains('.')
                 && !domain.starts_with('.')
                 && !domain.ends_with('.')
+        }
+        "hostname" => {
+            if !s.is_ascii() || s.is_empty() || s.len() > 253 {
+                return false;
+            }
+            s.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        }
+        "uri" => {
+            let Some((scheme, rest)) = s.split_once(':') else {
+                return false;
+            };
+            !rest.is_empty()
+                && !s.chars().any(char::is_whitespace)
+                && scheme.is_ascii()
+                && scheme
+                    .bytes()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+                && scheme
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
         }
         "uuid" => uuid::Uuid::parse_str(s).is_ok(),
         "ipv4" => s.parse::<std::net::Ipv4Addr>().is_ok(),

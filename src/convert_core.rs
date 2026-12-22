@@ -225,6 +225,27 @@ pub fn sanitize_json_schema(schema: Option<&Value>) -> Value {
     Value::Object(out)
 }
 
+fn is_valid_portable_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn sanitize_tool_name_for_prompt(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "unnamed_tool".into()
+    } else {
+        cleaned
+    }
+}
+
 pub fn process_tools_with_long_descriptions(
     tools: Option<Vec<UnifiedTool>>,
 ) -> (Option<Vec<UnifiedTool>>, String) {
@@ -243,28 +264,28 @@ pub fn process_tools_with_long_descriptions(
         if char_count <= limit {
             processed.push(tool);
         } else {
-            docs.push(format!("## Tool: {}\n\n{}", tool.name, description));
+            let safe_name = sanitize_tool_name_for_prompt(&tool.name);
+            docs.push(format!("## Tool: {}\n\n{}", safe_name, description));
             tracing::warn!(
-                tool = %tool.name,
+                tool = %safe_name,
                 chars = char_count,
                 limit,
                 "Tool description exceeded Kiro limit and was relocated to system prompt"
             );
             tool.diagnostics.push(Diagnostic {
-                path: format!("tools.{}.description", tool.name),
+                path: format!("tools.{safe_name}.description"),
                 code: "DESCRIPTION_RELOCATED_TO_SYSTEM_PROMPT".into(),
                 fidelity: Fidelity::Lossy,
                 enforcement: Enforcement::Descriptive,
                 distinction_lost: false,
                 message: format!(
-                    "Tool '{}' description ({char_count} chars) exceeded limit ({limit}) and was relocated to the system prompt",
-                    tool.name
+                    "Tool '{safe_name}' description ({char_count} chars) exceeded limit ({limit}) and was relocated to the system prompt"
                 ),
                 action: "relocated_to_system_prompt".into(),
             });
             tool.description = Some(format!(
                 "[Full documentation in system prompt under '## Tool: {}']",
-                tool.name
+                safe_name
             ));
             processed.push(tool);
         }
@@ -289,15 +310,26 @@ pub fn process_tools_with_long_descriptions(
 
 pub fn validate_tool_names(tools: Option<&Vec<UnifiedTool>>) -> Result<(), BuildError> {
     let Some(tools) = tools else { return Ok(()) };
-    let bad: Vec<String> = tools
+    let too_long: Vec<String> = tools
         .iter()
         .filter(|t| t.name.chars().count() > 64)
         .map(|t| format!("  - '{}' ({} characters)", t.name, t.name.chars().count()))
         .collect();
-    if !bad.is_empty() {
+    if !too_long.is_empty() {
         return Err(BuildError::Invalid(format!(
             "Tool name(s) exceed Kiro API limit of 64 characters:\n{}\n\nSolution: Use shorter tool names (max 64 characters).\nExample: 'get_user_data' instead of 'get_authenticated_user_profile_data_with_extended_information_about_it'",
-            bad.join("\n")
+            too_long.join("\n")
+        )));
+    }
+    let invalid_chars: Vec<String> = tools
+        .iter()
+        .filter(|t| !is_valid_portable_tool_name(&t.name))
+        .map(|t| format!("  - {:?}", t.name))
+        .collect();
+    if !invalid_chars.is_empty() {
+        return Err(BuildError::Invalid(format!(
+            "Tool name(s) must match ^[a-zA-Z0-9_-]{{1,64}}$:\n{}",
+            invalid_chars.join("\n")
         )));
     }
     // Kiro rejects a request whose tools share a name with an opaque
@@ -878,8 +910,8 @@ pub fn build_kiro_payload(
     profile_arn: &str,
 ) -> Result<KiroPayloadResult, BuildError> {
     let has_tools = tools.as_ref().is_some_and(|t| !t.is_empty());
+    validate_tool_names(tools.as_ref())?;
     let (processed_tools, tool_documentation) = process_tools_with_long_descriptions(tools);
-    validate_tool_names(processed_tools.as_ref())?;
 
     let full_system = if tool_documentation.is_empty() {
         system_prompt.to_owned()
