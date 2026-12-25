@@ -4,12 +4,13 @@
 
 use bytes::Bytes;
 use parking_lot::Mutex;
+use rand::Rng;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 use crate::auth::{AuthError, KiroAuth};
 use crate::errors::{is_suspension_error, reason_of};
@@ -20,7 +21,7 @@ pub struct UpstreamResponse {
     pub status: u16,
     pub headers: reqwest::header::HeaderMap,
     pub body: UpstreamBody,
-    pub permits: Vec<OwnedSemaphorePermit>,
+    pub permits: Vec<ConcurrencyPermit>,
 }
 
 pub enum UpstreamBody {
@@ -47,7 +48,7 @@ impl UpstreamResponse {
         String::from_utf8_lossy(&self.bytes().await).into_owned()
     }
 
-    pub fn into_stream(self) -> (crate::stream_core::ByteStream, Vec<OwnedSemaphorePermit>) {
+    pub fn into_stream(self) -> (crate::stream_core::ByteStream, Vec<ConcurrencyPermit>) {
         use futures_util::StreamExt;
         let permits = self.permits;
         let s: crate::stream_core::ByteStream = match self.body {
@@ -364,36 +365,112 @@ async fn send_once(
 
 // ----- concurrency gate ----------------------------------------------------------------
 
-struct Gate {
+struct GateState {
     limit: usize,
-    sem: Arc<Semaphore>,
+    held: usize,
+}
+
+struct DynamicGate {
+    state: Mutex<GateState>,
+    notify: Notify,
+}
+
+impl DynamicGate {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateState { limit, held: 0 }),
+            notify: Notify::new(),
+        })
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let wake = {
+            let mut state = self.state.lock();
+            state.limit = limit;
+            limit == 0 || state.held < limit
+        };
+        if wake {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn load(&self) -> (usize, usize) {
+        let state = self.state.lock();
+        (state.held, state.limit)
+    }
+}
+
+pub struct ConcurrencyPermit {
+    gate: Arc<DynamicGate>,
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        let wake = {
+            let mut state = self.gate.state.lock();
+            state.held = state.held.saturating_sub(1);
+            state.limit == 0 || state.held < state.limit
+        };
+        if wake {
+            self.gate.notify.notify_waiters();
+        }
+    }
 }
 
 #[derive(Default)]
 struct Gates {
-    global: Option<Gate>,
-    accounts: HashMap<String, Gate>,
+    global: Option<Arc<DynamicGate>>,
+    accounts: HashMap<String, Arc<DynamicGate>>,
     waiting: HashMap<String, i64>,
 }
 
 static GATES: Mutex<Option<Gates>> = Mutex::new(None);
 
-fn gate(slot: &mut Option<Gate>, limit: usize) -> Option<Arc<Semaphore>> {
+/// Updates an existing gate's limit in place instead of swapping in a fresh
+/// semaphore, so in-flight permits always count against the new cap.
+fn gate(slot: &mut Option<Arc<DynamicGate>>, limit: usize) -> Option<Arc<DynamicGate>> {
     if limit == 0 {
-        *slot = None;
+        if let Some(existing) = slot.as_ref() {
+            existing.set_limit(0);
+            if existing.load().0 == 0 {
+                *slot = None;
+            }
+        }
         return None;
     }
-    if slot.as_ref().is_none_or(|g| g.limit != limit) {
-        *slot = Some(Gate {
-            limit,
-            sem: Arc::new(Semaphore::new(limit)),
-        });
+    match slot {
+        Some(existing) => {
+            existing.set_limit(limit);
+            Some(existing.clone())
+        }
+        None => {
+            let created = DynamicGate::new(limit);
+            *slot = Some(created.clone());
+            Some(created)
+        }
     }
-    slot.as_ref().map(|g| g.sem.clone())
+}
+
+pub fn sync_concurrency_limits() {
+    let t = settings::tunables();
+    let global_limit = t.max_concurrency.max(0) as usize;
+    let account_limit = t.max_account_concurrency.max(0) as usize;
+    if let Some(gates) = GATES.lock().as_mut() {
+        let _ = gate(&mut gates.global, global_limit);
+        let keys: Vec<String> = gates.accounts.keys().cloned().collect();
+        for key in keys {
+            let mut slot = gates.accounts.remove(&key);
+            let _ = gate(&mut slot, account_limit);
+            if let Some(existing) = slot {
+                gates.accounts.insert(key, existing);
+            }
+        }
+    }
 }
 
 pub fn reset_concurrency() {
     *GATES.lock() = None;
+    reset_rpm_buckets();
 }
 
 /// Current use of an account's generation slots. `None` means per-account
@@ -407,31 +484,43 @@ pub fn account_concurrency_load(account: &str) -> Option<(usize, usize)> {
         .lock()
         .as_ref()
         .and_then(|gates| gates.accounts.get(account))
-        .map(|gate| gate.limit.saturating_sub(gate.sem.available_permits()))
+        .map(|gate| gate.load().0)
         .unwrap_or(0);
     Some((held, limit))
 }
 
 async fn acquire(
-    sem: Arc<Semaphore>,
+    gate: Arc<DynamicGate>,
     timeout: f64,
     label: &str,
-    limit: usize,
-) -> Result<OwnedSemaphorePermit, TransportError> {
-    match tokio::time::timeout(Duration::from_secs_f64(timeout), sem.acquire_owned()).await {
-        Ok(Ok(p)) => Ok(p),
-        _ => {
-            let msg = format!("waited {timeout:.0}s for a {label} slot with {limit} in flight");
+) -> Result<ConcurrencyPermit, TransportError> {
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
+    loop {
+        let notified = gate.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let limit_snapshot = {
+            let mut state = gate.state.lock();
+            if state.limit == 0 || state.held < state.limit {
+                state.held += 1;
+                return Ok(ConcurrencyPermit { gate: gate.clone() });
+            }
+            state.limit
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+            let msg =
+                format!("waited {timeout:.0}s for a {label} slot with {limit_snapshot} in flight");
             tracing::warn!("[Concurrency] Rejected a request: {msg}");
-            Err(TransportError::Http {
+            return Err(TransportError::Http {
                 status: 503,
                 detail: format!("Gateway is at capacity: {msg}"),
-            })
+            });
         }
     }
 }
 
-pub async fn concurrency_slot(account: &str) -> Result<Vec<OwnedSemaphorePermit>, TransportError> {
+pub async fn concurrency_slot(account: &str) -> Result<Vec<ConcurrencyPermit>, TransportError> {
     let t = settings::tunables();
     let (global_limit, account_limit) = (
         t.max_concurrency.max(0) as usize,
@@ -461,10 +550,10 @@ pub async fn concurrency_slot(account: &str) -> Result<Vec<OwnedSemaphorePermit>
     let mut permits = Vec::new();
     let result = async {
         if let Some(g) = g {
-            permits.push(acquire(g, timeout, "global", global_limit).await?);
+            permits.push(acquire(g, timeout, "global").await?);
         }
         if let Some(a) = a {
-            permits.push(acquire(a, timeout, "per-account", account_limit).await?);
+            permits.push(acquire(a, timeout, "per-account").await?);
         }
         Ok::<(), TransportError>(())
     }
@@ -486,12 +575,214 @@ impl Drop for WaitingGuard {
     }
 }
 
+// ----- per-account token-bucket RPM pacer ----------------------------------------------
+
+pub fn effective_rpm_burst(rpm: usize, configured_burst: usize) -> usize {
+    if rpm == 0 {
+        return 0;
+    }
+    if configured_burst > 0 {
+        configured_burst
+    } else {
+        (rpm / 6).clamp(2, 10).min(rpm).max(1)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    last_refill: Instant,
+    last_dispatch: Option<Instant>,
+}
+
+impl TokenBucket {
+    pub fn new(now: Instant, capacity: usize) -> Self {
+        let cap = capacity.max(1) as f64;
+        Self {
+            tokens: cap,
+            capacity: cap,
+            last_refill: now,
+            last_dispatch: None,
+        }
+    }
+
+    fn refill_at(&mut self, now: Instant, rpm: usize, burst: usize) {
+        let cap = effective_rpm_burst(rpm, burst).max(1) as f64;
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if rpm > 0 && elapsed > 0.0 {
+            let refill_per_sec = rpm as f64 / 60.0;
+            self.tokens = (self.tokens + elapsed * refill_per_sec).min(cap);
+        } else {
+            self.tokens = self.tokens.min(cap);
+        }
+        self.capacity = cap;
+        self.last_refill = now;
+    }
+
+    pub fn wait_duration(
+        &self,
+        now: Instant,
+        rpm: usize,
+        burst: usize,
+        min_spacing: Duration,
+    ) -> Duration {
+        let mut wait = Duration::ZERO;
+        if !min_spacing.is_zero() {
+            if let Some(last) = self.last_dispatch {
+                let next_allowed = last + min_spacing;
+                if next_allowed > now {
+                    wait = wait.max(next_allowed.saturating_duration_since(now));
+                }
+            }
+        }
+        if rpm > 0 {
+            let cap = effective_rpm_burst(rpm, burst).max(1) as f64;
+            let elapsed = now
+                .saturating_duration_since(self.last_refill)
+                .as_secs_f64();
+            let refill_per_sec = rpm as f64 / 60.0;
+            let available = (self.tokens + elapsed * refill_per_sec).min(cap);
+            if available < 1.0 {
+                let deficit_secs = (1.0 - available) / refill_per_sec;
+                wait = wait.max(Duration::from_secs_f64(deficit_secs.max(0.0)));
+            }
+        }
+        wait
+    }
+
+    pub fn try_acquire(
+        &mut self,
+        now: Instant,
+        rpm: usize,
+        burst: usize,
+        min_spacing: Duration,
+    ) -> Result<(), Duration> {
+        if rpm > 0 {
+            self.refill_at(now, rpm, burst);
+        }
+        let wait = self.wait_duration(now, rpm, burst, min_spacing);
+        if !wait.is_zero() {
+            return Err(wait);
+        }
+        if rpm > 0 {
+            self.tokens = (self.tokens - 1.0).max(0.0);
+        }
+        self.last_dispatch = Some(now);
+        Ok(())
+    }
+
+    pub fn available_tokens(&self, now: Instant, rpm: usize, burst: usize) -> f64 {
+        if rpm == 0 {
+            return 0.0;
+        }
+        let cap = effective_rpm_burst(rpm, burst).max(1) as f64;
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        (self.tokens + elapsed * (rpm as f64 / 60.0)).min(cap)
+    }
+}
+
+static RPM_BUCKETS: Mutex<Option<HashMap<String, TokenBucket>>> = Mutex::new(None);
+static RPM_NOTIFY: OnceLock<Notify> = OnceLock::new();
+
+fn rpm_notify() -> &'static Notify {
+    RPM_NOTIFY.get_or_init(Notify::new)
+}
+
+pub fn reset_rpm_buckets() {
+    *RPM_BUCKETS.lock() = None;
+    rpm_notify().notify_waiters();
+}
+
+pub fn sync_rpm_limits() {
+    rpm_notify().notify_waiters();
+}
+
+fn rpm_settings() -> (usize, usize, Duration) {
+    let t = settings::tunables();
+    (
+        t.max_account_rpm.max(0) as usize,
+        t.account_rpm_burst.max(0) as usize,
+        Duration::from_millis(t.account_min_request_spacing_ms.max(0) as u64),
+    )
+}
+
+/// True when an account has no immediately available RPM token or is within its
+/// minimum inter-request spacing window, so pool routing prefers idle siblings.
+pub fn account_rpm_saturated(account: &str) -> bool {
+    if account.is_empty() {
+        return false;
+    }
+    let (rpm, burst, min_spacing) = rpm_settings();
+    if rpm == 0 && min_spacing.is_zero() {
+        return false;
+    }
+    let guard = RPM_BUCKETS.lock();
+    let Some(bucket) = guard.as_ref().and_then(|m| m.get(account)) else {
+        return false;
+    };
+    !bucket
+        .wait_duration(Instant::now(), rpm, burst, min_spacing)
+        .is_zero()
+}
+
+/// Waits for an account's token-bucket RPM permit and minimum request spacing,
+/// bounded by `queue_timeout_seconds`. Cancellation-safe: tokens are deducted
+/// only when a slot is actually granted.
+pub async fn acquire_rpm_slot(account: &str) -> Result<(), TransportError> {
+    if account.is_empty() {
+        return Ok(());
+    }
+    let timeout = settings::tunables().queue_timeout_seconds.max(1) as f64;
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+    loop {
+        let (rpm, burst, min_spacing) = rpm_settings();
+        if rpm == 0 && min_spacing.is_zero() {
+            return Ok(());
+        }
+        let notified = rpm_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let wait = {
+            let now = Instant::now();
+            let mut guard = RPM_BUCKETS.lock();
+            let buckets = guard.get_or_insert_with(HashMap::new);
+            let bucket = buckets
+                .entry(account.to_owned())
+                .or_insert_with(|| TokenBucket::new(now, effective_rpm_burst(rpm, burst).max(1)));
+            match bucket.try_acquire(now, rpm, burst, min_spacing) {
+                Ok(()) => return Ok(()),
+                Err(w) => w,
+            }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let msg = format!("waited {timeout:.0}s for a per-account RPM slot ({rpm} RPM limit)");
+            tracing::warn!("[RatePacer] Rejected a request: {msg}");
+            return Err(TransportError::Http {
+                status: 503,
+                detail: format!("Gateway is at capacity: {msg}"),
+            });
+        }
+        let sleep_for = wait.min(remaining);
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_for) => {}
+            _ = notified => {}
+        }
+    }
+}
+
 pub fn concurrency_status() -> Value {
     let t = settings::tunables();
     let guard = GATES.lock();
-    let stats = |g: &Option<Gate>| match g {
+    let stats = |g: &Option<Arc<DynamicGate>>| match g {
         Some(g) => {
-            serde_json::json!({"limit": g.limit, "held": g.limit - g.sem.available_permits(), "waiting": 0})
+            let (held, limit) = g.load();
+            serde_json::json!({"limit": limit, "held": held, "waiting": 0})
         }
         None => serde_json::json!({"limit": 0, "held": 0, "waiting": 0}),
     };
@@ -500,13 +791,58 @@ pub fn concurrency_status() -> Value {
             stats(&gs.global),
             gs.accounts
                 .iter()
-                .filter(|(_, g)| g.limit > g.sem.available_permits())
-                .map(|(k, g)| (crate::pool::account_label(k), serde_json::json!({"limit": g.limit, "held": g.limit - g.sem.available_permits(), "waiting": gs.waiting.get(k).copied().unwrap_or(0)})))
+                .filter(|(k, g)| {
+                    let (held, _) = g.load();
+                    held > 0 || gs.waiting.get(*k).copied().unwrap_or(0) > 0
+                })
+                .map(|(k, g)| {
+                    let (held, limit) = g.load();
+                    (
+                        crate::pool::account_label(k),
+                        serde_json::json!({"limit": limit, "held": held, "waiting": gs.waiting.get(k).copied().unwrap_or(0)}),
+                    )
+                })
                 .collect::<serde_json::Map<_, _>>(),
         ),
         None => (stats(&None), Default::default()),
     };
-    serde_json::json!({"global": global, "accounts": accounts, "queueTimeoutSeconds": t.queue_timeout_seconds})
+    let (rpm, burst, min_spacing) = rpm_settings();
+    let now = Instant::now();
+    let rpm_accounts = if rpm > 0 || !min_spacing.is_zero() {
+        RPM_BUCKETS
+            .lock()
+            .as_ref()
+            .map(|buckets| {
+                buckets
+                    .iter()
+                    .map(|(k, b)| {
+                        let wait_ms = b.wait_duration(now, rpm, burst, min_spacing).as_millis() as u64;
+                        (
+                            crate::pool::account_label(k),
+                            serde_json::json!({
+                                "availableTokens": (b.available_tokens(now, rpm, burst) * 100.0).round() / 100.0,
+                                "burst": effective_rpm_burst(rpm, burst),
+                                "waitMs": wait_ms,
+                            }),
+                        )
+                    })
+                    .collect::<serde_json::Map<_, _>>()
+            })
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    serde_json::json!({
+        "global": global,
+        "accounts": accounts,
+        "queueTimeoutSeconds": t.queue_timeout_seconds,
+        "rpm": {
+            "maxAccountRpm": rpm,
+            "burst": effective_rpm_burst(rpm, burst),
+            "minSpacingMs": min_spacing.as_millis() as u64,
+            "accounts": rpm_accounts,
+        }
+    })
 }
 
 // ----- request -------------------------------------------------------------------------
@@ -533,28 +869,116 @@ fn network_detail(e: &reqwest::Error) -> (u16, String) {
 
 const MAX_RETRY_AFTER_SECONDS: f64 = 10.0;
 
-/// Parse upstream retry-after hints.
-/// AWS SDK's `x-amz-retry-after` is an integer delay in milliseconds, whereas
-/// standard HTTP `retry-after` is in seconds.
-pub(crate) fn parse_retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<f64> {
+/// Converts a UTC civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Parses an RFC 9110 IMF-fixdate (`Wed, 21 Oct 2015 07:28:00 GMT`) into Unix epoch seconds.
+fn parse_imf_fixdate_epoch(raw: &str) -> Option<f64> {
+    let (_, rest) = raw.trim().split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let hms: Vec<&str> = parts[3].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: u32 = hms[0].parse().ok()?;
+    let min: u32 = hms[1].parse().ok()?;
+    let sec: u32 = hms[2].parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (min as i64) * 60 + sec as i64)?;
+    Some(secs as f64)
+}
+
+pub fn parse_retry_after_seconds_with_cap(
+    headers: &reqwest::header::HeaderMap,
+    max_seconds: f64,
+    now_epoch: f64,
+) -> Option<f64> {
+    let cap = max_seconds.max(0.0);
     if let Some(raw) = headers
         .get("x-amz-retry-after")
         .and_then(|v| v.to_str().ok())
     {
         if let Ok(millis) = raw.trim().parse::<u64>() {
             if millis > 0 {
-                return Some((millis as f64 / 1000.0).min(MAX_RETRY_AFTER_SECONDS));
+                return Some((millis as f64 / 1000.0).min(cap));
             }
         }
     }
     if let Some(raw) = headers.get("retry-after").and_then(|v| v.to_str().ok()) {
         if let Ok(seconds) = raw.trim().parse::<f64>() {
             if seconds.is_finite() && seconds > 0.0 {
-                return Some(seconds.min(MAX_RETRY_AFTER_SECONDS));
+                return Some(seconds.min(cap));
+            }
+        }
+        if let Some(target_epoch) = parse_imf_fixdate_epoch(raw) {
+            let delta = target_epoch - now_epoch;
+            if delta.is_finite() && delta > 0.0 {
+                return Some(delta.min(cap));
             }
         }
     }
     None
+}
+
+fn current_unix_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Parse upstream retry-after hints for inline retries (clamped to 10s).
+/// AWS SDK's `x-amz-retry-after` is an integer delay in milliseconds, whereas
+/// standard HTTP `retry-after` is in seconds or an HTTP-date.
+pub(crate) fn parse_retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<f64> {
+    parse_retry_after_seconds_with_cap(headers, MAX_RETRY_AFTER_SECONDS, current_unix_seconds())
+}
+
+/// Parse upstream retry-after hints for account-level pool cooldowns, bounded
+/// by `ACCOUNT_RATE_LIMIT_MAX_COOLDOWN`.
+pub fn parse_account_retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<f64> {
+    let cap = config::get().account_rate_limit_max_cooldown.max(1) as f64;
+    parse_retry_after_seconds_with_cap(headers, cap, current_unix_seconds())
+}
+
+fn jittered_inline_retry_delay(attempt: u32) -> f64 {
+    let base = config::BASE_RETRY_DELAY * 2f64.powi(attempt as i32);
+    let jitter = config::get().account_rate_limit_jitter.clamp(0.0, 0.5);
+    let factor = 1.0 + (rand::thread_rng().gen::<f64>() * 2.0 - 1.0) * jitter;
+    (base * factor).max(0.05)
 }
 
 impl Transport {
@@ -694,13 +1118,13 @@ impl Transport {
                     return Ok(buffered);
                 }
                 let delay = parse_retry_after_seconds(&buffered.headers)
-                    .unwrap_or_else(|| config::BASE_RETRY_DELAY * 2f64.powi(attempt as i32));
+                    .unwrap_or_else(|| jittered_inline_retry_delay(attempt));
                 last_response = Some(buffered);
                 if attempt + 1 >= max_retries {
                     break;
                 }
                 tracing::warn!(
-                    "Received 429, waiting {delay}s (attempt {}/{max_retries})",
+                    "Received 429, waiting {delay:.2}s (attempt {}/{max_retries})",
                     attempt + 1
                 );
                 tokio::time::sleep(Duration::from_secs_f64(delay)).await;
@@ -828,6 +1252,7 @@ impl Transport {
         body: Bytes,
     ) -> Result<UpstreamResponse, TransportError> {
         let permits = concurrency_slot(account_id).await?;
+        acquire_rpm_slot(account_id).await?;
         let token = auth.access_token().await.map_err(TransportError::Auth)?;
         let proxies = proxy_attempt_order();
         let proxy = proxies.first().map(String::as_str);
@@ -855,6 +1280,7 @@ impl Transport {
         retry_rate_limits: bool,
     ) -> Result<UpstreamResponse, TransportError> {
         let permits = concurrency_slot(account_id).await?;
+        acquire_rpm_slot(account_id).await?;
         endpoints::note_generation();
         let s = settings::endpoint_settings();
         let result = if !s.rotation {

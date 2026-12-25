@@ -66,6 +66,8 @@ pub struct AccountState {
     pub failures: i64,
     pub last_failure_time: f64,
     pub rate_limited_until: f64,
+    pub consecutive_rate_limits: u32,
+    pub last_rate_limit_at: f64,
     pub quota_exhausted_until: f64,
     pub suspended_until: f64,
     pub auth_dead_until: f64,
@@ -113,10 +115,12 @@ fn is_free_routed(model: &str, accounts: &[Arc<Account>], free_types: &[String])
     })
 }
 
-/// Every concurrency slot of the account is taken, so a request would queue on it.
+/// Every concurrency slot of the account is taken or its RPM token bucket has
+/// no immediate permit, so a request would wait on it.
 fn is_saturated(a: &Account) -> bool {
     crate::upstream::http::account_concurrency_load(&a.id)
         .is_some_and(|(held, limit)| held >= limit)
+        || crate::upstream::http::account_rpm_saturated(&a.id)
 }
 
 fn is_free_tier(s: &AccountState, free_types: &[String]) -> bool {
@@ -685,6 +689,12 @@ impl AccountManager {
                 let f = |k: &str| d.get(k).and_then(Value::as_f64).unwrap_or(0.0);
                 restored.failures = d.get("failures").and_then(Value::as_i64).unwrap_or(0);
                 restored.last_failure_time = f("last_failure_time");
+                restored.consecutive_rate_limits = d
+                    .get("consecutive_rate_limits")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(u32::MAX as u64) as u32;
+                restored.last_rate_limit_at = f("last_rate_limit_at");
                 restored.quota_exhausted_until = f("quota_exhausted_until");
                 restored.suspended_until = f("suspended_until");
                 restored.auth_dead_until = f("auth_dead_until");
@@ -742,6 +752,8 @@ impl AccountManager {
                     json!({
                         "login_identity": s.login_identity,
                         "failures": s.failures, "last_failure_time": s.last_failure_time,
+                        "consecutive_rate_limits": s.consecutive_rate_limits,
+                        "last_rate_limit_at": s.last_rate_limit_at,
                         "quota_exhausted_until": s.quota_exhausted_until, "suspended_until": s.suspended_until,
                         "auth_dead_until": s.auth_dead_until, "models_cached_at": s.models_cached_at,
                         "aws_login_issue_at": s.aws_login_issue_at,
@@ -1264,9 +1276,7 @@ impl AccountManager {
                 .map(|index| accounts.remove(index))
         });
         let pinned = pinned.and_then(|a| {
-            if crate::upstream::http::account_concurrency_load(&a.id)
-                .is_none_or(|(held, limit)| held < limit)
-            {
+            if !is_saturated(&a) {
                 Some(a)
             } else {
                 accounts.push(a);
@@ -1278,7 +1288,8 @@ impl AccountManager {
             let load = crate::upstream::http::account_concurrency_load(&a.id)
                 .map(|(held, limit)| (held >= limit, held))
                 .unwrap_or((false, 0));
-            (load.0, support, load.1)
+            let rpm_saturated = crate::upstream::http::account_rpm_saturated(&a.id);
+            (load.0 || rpm_saturated, support, load.1)
         });
         let cfg = config::get();
         let free_types = &cfg.free_tier_subscription_types;
@@ -1561,6 +1572,8 @@ impl AccountManager {
             let mut s = a.state.lock();
             s.failures = 0;
             s.rate_limited_until = 0.0;
+            s.consecutive_rate_limits = 0;
+            s.last_rate_limit_at = 0.0;
             s.auth_dead_until = 0.0;
             if s.suspended_until > 0.0 {
                 s.suspended_until = 0.0;
@@ -1624,6 +1637,39 @@ impl AccountManager {
         self.commit_failure(&a, model, error_type, status, reason, message);
     }
 
+    /// Computes an adaptive 429 cooldown in seconds.
+    ///
+    /// - Honors upstream `Retry-After` / `x-amz-retry-after` when present (bounded to `[1, max]`).
+    /// - Exponentially backs off across consecutive 429s with symmetric jitter up to `max`.
+    /// - On repeated 429s (`consecutive >= 2`), takes the larger of `Retry-After` and the
+    ///   jittered exponential backoff so static small hints cannot cause retry storms.
+    pub fn compute_rate_limit_cooldown(
+        consecutive: u32,
+        retry_after_seconds: Option<f64>,
+        base_seconds: f64,
+        max_seconds: f64,
+        jitter_fraction: f64,
+        rand_unit: f64,
+    ) -> f64 {
+        let base = base_seconds.max(1.0);
+        let max_cd = max_seconds.max(base);
+        let jitter = jitter_fraction.clamp(0.0, 0.5);
+        let rand = rand_unit.clamp(0.0, 1.0);
+        let exp = (base * 2f64.powi(consecutive.saturating_sub(1).min(16) as i32)).min(max_cd);
+        let factor = 1.0 + (rand * 2.0 - 1.0) * jitter;
+        let jittered = (exp * factor).clamp(1.0, max_cd);
+        if let Some(ra) = retry_after_seconds.filter(|v| v.is_finite() && *v > 0.0) {
+            let hint = ra.clamp(1.0, max_cd);
+            if consecutive <= 1 {
+                hint
+            } else {
+                hint.max(jittered)
+            }
+        } else {
+            jittered
+        }
+    }
+
     fn daily_quota_quarantine_until(now: f64) -> f64 {
         let cap = config::get().account_quota_quarantine as f64;
         let seconds_into_day = now.rem_euclid(86_400.0);
@@ -1639,6 +1685,20 @@ impl AccountManager {
         status: u16,
         reason: Option<&str>,
         message: Option<&str>,
+    ) -> bool {
+        self.commit_failure_with_retry_after(a, model, error_type, status, reason, message, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_failure_with_retry_after(
+        &self,
+        a: &Arc<Account>,
+        model: &str,
+        error_type: ErrorType,
+        status: u16,
+        reason: Option<&str>,
+        message: Option<&str>,
+        retry_after_seconds: Option<f64>,
     ) -> bool {
         let mut inner = self.inner.lock();
         if !inner
@@ -1661,18 +1721,6 @@ impl AccountManager {
                     reason.unwrap_or("INVALID_MODEL_ID")
                 );
                 None
-            } else if crate::errors::is_rate_limit_reason(reason) {
-                s.rate_limited_until = now + cfg.account_rate_limit_cooldown as f64;
-                s.stats.total += 1;
-                s.stats.failed += 1;
-                tracing::warn!(
-                    "Account {} rate limited: status={status}, reason={}, cooldown={} (failures unchanged at {})",
-                    a.id,
-                    reason.unwrap_or("UNKNOWN"),
-                    format_duration(cfg.account_rate_limit_cooldown as f64),
-                    s.failures
-                );
-                Some("rate_limited")
             } else if is_suspension_error(status, message, reason) {
                 s.suspended_until = now + cfg.account_suspension_quarantine as f64;
                 s.stats.total += 1;
@@ -1707,6 +1755,42 @@ impl AccountManager {
                     format_duration((s.quota_exhausted_until - now).max(0.0))
                 );
                 Some("quota_exhausted")
+            } else if crate::errors::is_rate_limit_reason(reason) || status == 429 {
+                let base = cfg.account_rate_limit_cooldown.max(1) as f64;
+                let max_cd = cfg
+                    .account_rate_limit_max_cooldown
+                    .max(cfg.account_rate_limit_cooldown)
+                    .max(1) as f64;
+                // Decay an old rate-limit streak after a quiet window so an isolated
+                // historical 429 does not escalate a fresh throttle.
+                if s.consecutive_rate_limits > 0
+                    && s.last_rate_limit_at > 0.0
+                    && now - s.last_rate_limit_at >= max_cd * 2.0
+                {
+                    s.consecutive_rate_limits = 0;
+                }
+                s.consecutive_rate_limits = s.consecutive_rate_limits.saturating_add(1);
+                s.last_rate_limit_at = now;
+                let cooldown = Self::compute_rate_limit_cooldown(
+                    s.consecutive_rate_limits,
+                    retry_after_seconds,
+                    base,
+                    max_cd,
+                    cfg.account_rate_limit_jitter,
+                    rand::thread_rng().gen::<f64>(),
+                );
+                s.rate_limited_until = s.rate_limited_until.max(now + cooldown);
+                s.stats.total += 1;
+                s.stats.failed += 1;
+                tracing::warn!(
+                    "Account {} rate limited: status={status}, reason={}, streak={}, retry_after={retry_after_seconds:?}, cooldown={} (failures unchanged at {})",
+                    a.id,
+                    reason.unwrap_or("UNKNOWN"),
+                    s.consecutive_rate_limits,
+                    format_duration(cooldown),
+                    s.failures
+                );
+                Some("rate_limited")
             } else {
                 if error_type == ErrorType::Recoverable {
                     s.failures += 1;

@@ -40,6 +40,9 @@ pub struct Tunables {
     pub max_concurrency: i64,
     pub max_account_concurrency: i64,
     pub queue_timeout_seconds: i64,
+    pub max_account_rpm: i64,
+    pub account_rpm_burst: i64,
+    pub account_min_request_spacing_ms: i64,
 }
 
 impl Tunables {
@@ -53,9 +56,12 @@ impl Tunables {
                 "sticky"
             }
             .into(),
-            max_concurrency: 0,
-            max_account_concurrency: 0,
+            max_concurrency: cfg.default_max_concurrency,
+            max_account_concurrency: cfg.default_max_account_concurrency,
             queue_timeout_seconds: 30,
+            max_account_rpm: cfg.default_max_account_rpm,
+            account_rpm_burst: cfg.default_account_rpm_burst,
+            account_min_request_spacing_ms: cfg.default_account_min_request_spacing_ms,
         }
     }
 }
@@ -66,15 +72,21 @@ pub enum TunableKey {
     MaxConcurrency,
     MaxAccountConcurrency,
     QueueTimeoutSeconds,
+    MaxAccountRpm,
+    AccountRpmBurst,
+    AccountMinRequestSpacingMs,
 }
 
 impl TunableKey {
-    pub const ALL: [TunableKey; 5] = [
+    pub const ALL: [TunableKey; 8] = [
         TunableKey::TokenRefreshSeconds,
         TunableKey::LoadBalancing,
         TunableKey::MaxConcurrency,
         TunableKey::MaxAccountConcurrency,
         TunableKey::QueueTimeoutSeconds,
+        TunableKey::MaxAccountRpm,
+        TunableKey::AccountRpmBurst,
+        TunableKey::AccountMinRequestSpacingMs,
     ];
 
     pub fn store_key(&self) -> &'static str {
@@ -84,6 +96,9 @@ impl TunableKey {
             TunableKey::MaxConcurrency => "max_concurrency",
             TunableKey::MaxAccountConcurrency => "max_account_concurrency",
             TunableKey::QueueTimeoutSeconds => "queue_timeout_seconds",
+            TunableKey::MaxAccountRpm => "max_account_rpm",
+            TunableKey::AccountRpmBurst => "account_rpm_burst",
+            TunableKey::AccountMinRequestSpacingMs => "account_min_request_spacing_ms",
         }
     }
 
@@ -94,6 +109,9 @@ impl TunableKey {
             TunableKey::MaxConcurrency => "maxConcurrency",
             TunableKey::MaxAccountConcurrency => "maxAccountConcurrency",
             TunableKey::QueueTimeoutSeconds => "queueTimeoutSeconds",
+            TunableKey::MaxAccountRpm => "maxAccountRpm",
+            TunableKey::AccountRpmBurst => "accountRpmBurst",
+            TunableKey::AccountMinRequestSpacingMs => "accountMinRequestSpacingMs",
         }
     }
 
@@ -103,6 +121,9 @@ impl TunableKey {
             TunableKey::MaxConcurrency => json!(bounded_int(raw, 0, 512)?),
             TunableKey::MaxAccountConcurrency => json!(bounded_int(raw, 0, 128)?),
             TunableKey::QueueTimeoutSeconds => json!(bounded_int(raw, 1, 600)?),
+            TunableKey::MaxAccountRpm => json!(bounded_int(raw, 0, 6000)?),
+            TunableKey::AccountRpmBurst => json!(bounded_int(raw, 0, 600)?),
+            TunableKey::AccountMinRequestSpacingMs => json!(bounded_int(raw, 0, 60_000)?),
             TunableKey::LoadBalancing => {
                 let s = raw
                     .as_str()
@@ -136,6 +157,11 @@ impl TunableKey {
                 t.max_account_concurrency = v.as_i64().unwrap_or(0)
             }
             TunableKey::QueueTimeoutSeconds => t.queue_timeout_seconds = v.as_i64().unwrap_or(30),
+            TunableKey::MaxAccountRpm => t.max_account_rpm = v.as_i64().unwrap_or(0),
+            TunableKey::AccountRpmBurst => t.account_rpm_burst = v.as_i64().unwrap_or(0),
+            TunableKey::AccountMinRequestSpacingMs => {
+                t.account_min_request_spacing_ms = v.as_i64().unwrap_or(0)
+            }
         }
     }
 }
@@ -184,6 +210,9 @@ pub fn tunables_snapshot() -> Value {
         "maxConcurrency": t.max_concurrency,
         "maxAccountConcurrency": t.max_account_concurrency,
         "queueTimeoutSeconds": t.queue_timeout_seconds,
+        "maxAccountRpm": t.max_account_rpm,
+        "accountRpmBurst": t.account_rpm_burst,
+        "accountMinRequestSpacingMs": t.account_min_request_spacing_ms,
     })
 }
 
