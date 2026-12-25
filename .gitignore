@@ -17,6 +17,7 @@ deploy/pushgateway/kiro-lb.env
 /kiro-rs/
 frontend/node_modules/
 dist/
+storybook-static/
 
 # Debug logs (generated when DEBUG_MODE is enabled)
 debug_logs*/
