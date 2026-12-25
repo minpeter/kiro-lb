@@ -393,6 +393,8 @@ async fn attempt(state: &Shared, plan: &Arc<Plan>, account: Arc<Account>) -> Att
     };
     if response.status != 200 {
         let status = response.status;
+        let retry_after =
+            crate::upstream::http::parse_account_retry_after_seconds(&response.headers);
         let text = response.text().await;
         let (reason, upstream_message, user_message) = match serde_json::from_str::<Value>(&text) {
             Ok(j) if j.is_object() => {
@@ -406,13 +408,14 @@ async fn attempt(state: &Shared, plan: &Arc<Plan>, account: Arc<Account>) -> Att
             ),
         };
         let kind = classify_error(status, reason.as_deref());
-        state.pool.commit_failure(
+        state.pool.commit_failure_with_retry_after(
             &account,
             &plan.model,
             kind,
             status,
             reason.as_deref(),
             Some(&upstream_message),
+            retry_after,
         );
         if crate::errors::is_context_overflow_reason(reason.as_deref()) {
             let limit = account
