@@ -1,0 +1,1401 @@
+/// Byte-compatible SQLite persistence layer via `kiro_sqlite` (`src/store.rs`).
+/// Opens existing Rust/Python `data/dashboard.sqlite3` files with zero migration breakage.
+namespace kiro_pool
+
+pub const DB_FILENAME: str = "dashboard.sqlite3"
+
+pub const INFERX_SCHEMA: str =
+    "CREATE TABLE IF NOT EXISTS inferx_connections (
+        id TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
+        provider TEXT NOT NULL, status TEXT NOT NULL, flow_id TEXT,
+        authorization_json TEXT, credential_json TEXT, upstream_id TEXT,
+        email TEXT, next_poll_at INTEGER NOT NULL DEFAULT 0,
+        diagnostics_json TEXT, models_json TEXT, next_recheck_at INTEGER NOT NULL DEFAULT 0,
+        import_fingerprint TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS inferx_upstream_owner
+        ON inferx_connections(upstream_id) WHERE upstream_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS inferx_requests (
+        request_id TEXT PRIMARY KEY, request_hash TEXT NOT NULL,
+        owner_id TEXT NOT NULL, connection_id TEXT NOT NULL,
+        status TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
+        duration_ms INTEGER, ttft_ms REAL, generation_ms REAL,
+        metering_json TEXT, failure_code TEXT, supplier_status INTEGER,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS inferx_requests_owner
+        ON inferx_requests(owner_id, request_id);"
+
+priv struct StoreState {
+    db_path: str,
+    kiro_slot: str,
+    home_dir: str,
+    conn: kiro_sqlite.Connection,
+}
+
+/// Thread-safe handle to the shared SQLite database connection.
+pub struct Store {
+    priv inner: std.sync.Shared<std.sync.Mutex<StoreState>>,
+}
+
+/// Current UTC wall-clock time in fractional seconds since Unix epoch.
+pub fn now_f64() -> f64 needs { std.sys.Clock } {
+    kiro_core.now_f64()
+}
+
+/// Current UTC wall-clock time in whole seconds since Unix epoch.
+pub fn now_i64() -> i64 needs { std.sys.Clock } {
+    kiro_core.now_i64()
+}
+
+/// Expands a leading `~` using a pre-captured `home` directory (worker-safe, no `std.sys.Env`).
+pub fn expand_home_with(path: str, home: str) -> str {
+    if kiro_core.strip_prefix(path, "~") is .Some(rest) {
+        if !home.is_empty() {
+            return "$home$rest"
+        }
+    }
+    path.clone()
+}
+
+/// Expands a leading `~` using `HOME` or `USERPROFILE`.
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    expand_home_with(path, home)
+}
+
+/// Strips Windows verbatim prefix `\\?\` when present.
+priv fn store_strip_verbatim(p: str) -> str {
+    match kiro_core.strip_prefix(p, "\\\\?\\") {
+        .Some(rest) => rest,
+        .None => p.clone(),
+    }
+}
+
+/// Normalizes a filesystem path without filesystem I/O (expands `~` via `home` and collapses `.`/`..`).
+priv fn store_normalize_path_pure(raw: str, home: str) -> str {
+    let expanded = store_strip_verbatim(expand_home_with(raw, home))
+    if expanded.is_empty() {
+        return expanded
+    }
+    std.path.normalize(expanded)
+}
+
+/// Canonicalizes a filesystem path (resolving symlinks via `std.sys.Fs.resolve` when present,
+/// falling back to normalized absolute path via `std.sys.Fs.resolve(".")` + `std.path.join`).
+pub fn canonicalize_path(raw: str, home: str) -> str needs { std.sys.Fs } {
+    let expanded = store_strip_verbatim(expand_home_with(raw, home))
+    if expanded.is_empty() {
+        return expanded
+    }
+    let resolved: Option<str> = try { .Some(std.sys.Fs.resolve(expanded.clone())?) } catch { _ => .None }
+    if resolved is .Some(r) && !r.is_empty() {
+        return store_strip_verbatim(r)
+    }
+    if std.path.is_abs(expanded) {
+        return std.path.normalize(expanded)
+    }
+    let cwd: Option<str> = try { .Some(std.sys.Fs.resolve(".")?) } catch { _ => .None }
+    match cwd {
+        .Some(d) if !d.is_empty() => std.path.normalize(std.path.join(store_strip_verbatim(d), expanded)),
+        _ => std.path.normalize(expanded),
+    }
+}
+
+/// Derives the canonical account_id for an account source entry using a pre-captured `home` dir.
+/// Note: pure path normalization (no `std.sys.Fs`); use `account_id_for_entry_resolved` when
+/// symlink/cwd canonicalization is available.
+pub fn account_id_for_entry_with_home(entry: std.json.Value, home: str) -> str needs { kiro_crypto.Native } {
+    let kind = kiro_core.json_get_str(entry.clone(), "type") ?? ""
+    if kind == "internal" {
+        return match kiro_core.json_get(entry, "id") {
+            .Some(v) => json_value_to_plain(v),
+            .None => "",
+        }
+    }
+    if kind == "refresh_token" {
+        let token = match kiro_core.json_get(entry, "refresh_token") {
+            .Some(v) => json_value_to_plain(v),
+            .None => "",
+        }
+        let digest = try { kiro_crypto.sha256_hex(token)? } catch { _ => "0000000000000000" }
+        let prefix = if digest.len() >= 16u64 { digest[0u64..16u64].clone() } else { digest }
+        return "refresh_token_$prefix"
+    }
+    let raw = match kiro_core.json_get(entry, "path") {
+        .Some(v) => json_value_to_plain(v),
+        .None => "",
+    }
+    store_normalize_path_pure(raw, home)
+}
+
+/// Derives the canonical account_id for an account source entry, canonicalizing filesystem paths
+/// (resolving symlinks and relative paths) to match Rust `src/store.rs:account_id_for_entry`.
+pub fn account_id_for_entry_resolved(
+    entry: std.json.Value,
+    home: str,
+) -> str needs { kiro_crypto.Native, std.sys.Fs } {
+    let kind = kiro_core.json_get_str(entry.clone(), "type") ?? ""
+    if kind == "internal" || kind == "refresh_token" {
+        return account_id_for_entry_with_home(entry, home)
+    }
+    let raw = match kiro_core.json_get(entry, "path") {
+        .Some(v) => json_value_to_plain(v),
+        .None => "",
+    }
+    canonicalize_path(raw, home)
+}
+
+/// Derives the canonical account_id for an account source entry, matching `src/store.rs`.
+pub fn account_id_for_entry(entry: std.json.Value) -> str needs { kiro_crypto.Native, std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    account_id_for_entry_resolved(entry, home)
+}
+
+priv fn store_columns(conn: kiro_sqlite.Connection, table: str) -> Vec<str> needs { kiro_sqlite.Native } fails { kiro_sqlite.SqlError } {
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let rows = conn.query("PRAGMA table_info($table)", empty.view_of())?
+    let cols = Vec.new<str>()
+    for r in rows {
+        if r.get_str(1u64) is .Some(name) {
+            cols.push(name)
+        }
+    }
+    cols
+}
+
+priv fn store_add_col_if_missing(
+    conn: kiro_sqlite.Connection,
+    cols: Vec<str>,
+    table: str,
+    col: str,
+    ddl: str,
+) needs { kiro_sqlite.Native } fails { kiro_sqlite.SqlError } {
+    if !vec_contains_str(cols, col) {
+        conn.exec_batch("ALTER TABLE $table ADD COLUMN $col $ddl")?
+    }
+}
+
+priv fn store_merge_unnormalized_usage_models(conn: kiro_sqlite.Connection) needs { kiro_sqlite.Native } fails { kiro_sqlite.SqlError } {
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let rows = conn.query(
+        "SELECT key_id, model, prompt_tokens, completion_tokens, requests, generation_ms,
+                timed_completion_tokens, updated_at FROM key_model_usage",
+        empty.view_of(),
+    )?
+    for r in rows {
+        let key_id = r.get_str(0u64) ?? ""
+        let model = r.get_str(1u64) ?? ""
+        let p = r.get_i64(2u64) ?? 0i64
+        let c = r.get_i64(3u64) ?? 0i64
+        let req = r.get_i64(4u64) ?? 0i64
+        let gen = r.get_i64(5u64) ?? 0i64
+        let timed = r.get_i64(6u64) ?? 0i64
+        let updated = r.get_i64(7u64) ?? 0i64
+        let norm = kiro_core.normalize_model_name(model)
+        let canonical = if norm.is_empty() { model.clone() } else { norm }
+        if canonical == model {
+            continue
+        }
+        let ins: Vec<kiro_sqlite.SqlValue> = [
+            .Text(key_id.clone()),
+            .Text(canonical),
+            .Int(p),
+            .Int(c),
+            .Int(req),
+            .Int(gen),
+            .Int(timed),
+            .Int(updated),
+        ]
+        let _ = conn.execute(
+            "INSERT INTO key_model_usage(key_id, model, prompt_tokens, completion_tokens, requests, generation_ms, timed_completion_tokens, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(key_id, model) DO UPDATE SET
+                prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                completion_tokens = completion_tokens + excluded.completion_tokens,
+                requests = requests + excluded.requests,
+                generation_ms = generation_ms + excluded.generation_ms,
+                timed_completion_tokens = timed_completion_tokens + excluded.timed_completion_tokens,
+                updated_at = MAX(updated_at, excluded.updated_at)",
+            ins.view_of(),
+        )?
+        let del: Vec<kiro_sqlite.SqlValue> = [.Text(key_id), .Text(model)]
+        let _ = conn.execute(
+            "DELETE FROM key_model_usage WHERE key_id = ?1 AND model = ?2",
+            del.view_of(),
+        )?
+    }
+}
+
+priv fn store_initialize_schema(conn: kiro_sqlite.Connection) needs { kiro_sqlite.Native, std.sys.Clock } fails { kiro_sqlite.SqlError } {
+    conn.exec_batch("PRAGMA busy_timeout = 30000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?
+    conn.exec_batch("BEGIN")?
+    errdefer {
+        let _ = try { conn.exec_batch("ROLLBACK")? } catch { _ => () }
+    }
+
+    conn.exec_batch(INFERX_SCHEMA)?
+    let ic_cols = store_columns(conn, "inferx_connections")?
+    store_add_col_if_missing(conn, ic_cols.clone(), "inferx_connections", "import_fingerprint", "TEXT")?
+    store_add_col_if_missing(conn, ic_cols.clone(), "inferx_connections", "models_json", "TEXT")?
+    store_add_col_if_missing(conn, ic_cols.clone(), "inferx_connections", "diagnostics_json", "TEXT")?
+    store_add_col_if_missing(conn, ic_cols, "inferx_connections", "next_recheck_at", "INTEGER NOT NULL DEFAULT 0")?
+
+    let ir_cols = store_columns(conn, "inferx_requests")?
+    store_add_col_if_missing(conn, ir_cols.clone(), "inferx_requests", "metering_json", "TEXT")?
+    store_add_col_if_missing(conn, ir_cols.clone(), "inferx_requests", "failure_code", "TEXT")?
+    store_add_col_if_missing(conn, ir_cols, "inferx_requests", "supplier_status", "INTEGER")?
+
+    let now_ms_val: Vec<kiro_sqlite.SqlValue> = [.Int(now_i64() * 1000i64)]
+    let _ = conn.execute(
+        "UPDATE inferx_requests SET status='indeterminate', updated_at=?1 WHERE status='running'",
+        now_ms_val.view_of(),
+    )?
+
+    conn.exec_batch(
+        "CREATE TABLE IF NOT EXISTS account_sources (
+            account_id TEXT PRIMARY KEY,
+            position INTEGER NOT NULL,
+            config_json TEXT NOT NULL,
+            credential_json TEXT,
+            login_identity TEXT,
+            source_fingerprint TEXT
+        );
+        CREATE TABLE IF NOT EXISTS account_runtime (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            state_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY, completed_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS runtime_writer (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            slot TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS credential_refresh_leases (
+            account_id TEXT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            expires_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS request_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at INTEGER NOT NULL,
+            route TEXT NOT NULL,
+            model TEXT,
+            status_code INTEGER NOT NULL,
+            latency_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at);
+        CREATE TABLE IF NOT EXISTS request_metric_rollups (
+            route TEXT NOT NULL, model TEXT NOT NULL, status_code INTEGER NOT NULL,
+            requests INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(route, model, status_code)
+        );
+        CREATE TABLE IF NOT EXISTS request_latency_rollups (
+            route TEXT NOT NULL, model TEXT NOT NULL,
+            requests INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(route, model)
+        );
+        CREATE TABLE IF NOT EXISTS dashboard_migrations (name TEXT PRIMARY KEY);",
+    )?
+
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let mig_rows = conn.query(
+        "SELECT 1 FROM dashboard_migrations WHERE name = 'request_rollups_v1'",
+        empty.view_of(),
+    )?
+    if mig_rows.is_empty() {
+        conn.exec_batch(
+            "INSERT INTO request_metric_rollups(route, model, status_code, requests)
+             SELECT route, COALESCE(model, ''), status_code, COUNT(*)
+             FROM request_logs GROUP BY route, COALESCE(model, ''), status_code;
+             INSERT INTO request_latency_rollups(route, model, requests, latency_ms)
+             SELECT route, COALESCE(model, ''), COUNT(*), COALESCE(SUM(latency_ms), 0) FROM request_logs
+             WHERE status_code BETWEEN 200 AND 399 GROUP BY route, COALESCE(model, '');
+             INSERT INTO dashboard_migrations(name) VALUES ('request_rollups_v1');",
+        )?
+    }
+
+    conn.exec_batch(
+        "CREATE TRIGGER IF NOT EXISTS rollup_request_log AFTER INSERT ON request_logs BEGIN
+            INSERT INTO request_metric_rollups(route, model, status_code, requests)
+            VALUES (NEW.route, COALESCE(NEW.model, ''), NEW.status_code, 1)
+            ON CONFLICT(route, model, status_code) DO UPDATE SET requests = requests + 1;
+            INSERT INTO request_latency_rollups(route, model, requests, latency_ms)
+            SELECT NEW.route, COALESCE(NEW.model, ''), 1, NEW.latency_ms
+            WHERE NEW.status_code BETWEEN 200 AND 399
+            ON CONFLICT(route, model) DO UPDATE SET requests = requests + 1,
+                latency_ms = latency_ms + excluded.latency_ms;
+        END;
+        CREATE TABLE IF NOT EXISTS rate_observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT NOT NULL,
+            observed_at REAL NOT NULL,
+            rpm INTEGER NOT NULL,
+            rejected INTEGER NOT NULL,
+            outcome TEXT NOT NULL DEFAULT 'success'
+        );",
+    )?
+
+    let rate_cols = store_columns(conn, "rate_observations")?
+    if !vec_contains_str(rate_cols, "outcome") {
+        conn.exec_batch(
+            "ALTER TABLE rate_observations ADD COLUMN outcome TEXT NOT NULL DEFAULT 'success';
+             UPDATE rate_observations SET outcome = 'rate_limited' WHERE rejected = 1;",
+        )?
+    }
+
+    conn.exec_batch(
+        "CREATE INDEX IF NOT EXISTS idx_rate_observations_account ON rate_observations(account_id, observed_at);
+        CREATE INDEX IF NOT EXISTS idx_rate_observations_observed ON rate_observations(observed_at);
+        CREATE TABLE IF NOT EXISTS api_keys (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            key_prefix TEXT NOT NULL,
+            salt BLOB NOT NULL,
+            key_hash BLOB NOT NULL,
+            created_at INTEGER NOT NULL,
+            revoked_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_api_keys_prefix ON api_keys(key_prefix);
+        CREATE TABLE IF NOT EXISTS key_model_usage (
+            key_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            requests INTEGER NOT NULL DEFAULT 0,
+            generation_ms INTEGER NOT NULL DEFAULT 0,
+            timed_completion_tokens INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (key_id, model)
+        );",
+    )?
+
+    let key_cols = store_columns(conn, "api_keys")?
+    store_add_col_if_missing(conn, key_cols.clone(), "api_keys", "request_limit", "INTEGER")?
+    store_add_col_if_missing(conn, key_cols.clone(), "api_keys", "token_limit", "INTEGER")?
+    store_add_col_if_missing(conn, key_cols, "api_keys", "allowed_models", "TEXT")?
+
+    let kmu_cols = store_columns(conn, "key_model_usage")?
+    store_add_col_if_missing(conn, kmu_cols.clone(), "key_model_usage", "generation_ms", "INTEGER NOT NULL DEFAULT 0")?
+    store_add_col_if_missing(conn, kmu_cols, "key_model_usage", "timed_completion_tokens", "INTEGER NOT NULL DEFAULT 0")?
+
+    let log_cols = store_columns(conn, "request_logs")?
+    store_add_col_if_missing(conn, log_cols.clone(), "request_logs", "client_ip", "TEXT")?
+    store_add_col_if_missing(conn, log_cols.clone(), "request_logs", "user_agent", "TEXT")?
+    store_add_col_if_missing(conn, log_cols.clone(), "request_logs", "api_key_name", "TEXT")?
+    store_add_col_if_missing(conn, log_cols.clone(), "request_logs", "input_tokens", "INTEGER")?
+    store_add_col_if_missing(conn, log_cols.clone(), "request_logs", "output_tokens", "INTEGER")?
+    store_add_col_if_missing(conn, log_cols.clone(), "request_logs", "credits", "REAL")?
+    store_add_col_if_missing(conn, log_cols.clone(), "request_logs", "generation_ms", "INTEGER")?
+    store_add_col_if_missing(conn, log_cols.clone(), "request_logs", "ttft_ms", "INTEGER")?
+    store_add_col_if_missing(conn, log_cols.clone(), "request_logs", "effort", "TEXT")?
+    store_add_col_if_missing(conn, log_cols, "request_logs", "upstream_cut", "TEXT")?
+
+    conn.exec_batch(
+        "CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model, id);
+        CREATE TABLE IF NOT EXISTS account_model_usage (
+            key_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            requests INTEGER NOT NULL DEFAULT 0,
+            generation_ms INTEGER NOT NULL DEFAULT 0,
+            timed_completion_tokens INTEGER NOT NULL DEFAULT 0,
+            credits REAL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (key_id, account_id, model)
+        );
+        CREATE INDEX IF NOT EXISTS idx_account_model_usage_account ON account_model_usage(account_id, model);
+        CREATE TABLE IF NOT EXISTS account_usage (
+            account_id TEXT PRIMARY KEY,
+            login_identity TEXT,
+            email TEXT,
+            subscription_title TEXT,
+            subscription_type TEXT,
+            resource_type TEXT,
+            current_usage REAL,
+            usage_limit REAL,
+            usage_percent REAL,
+            unit TEXT,
+            next_date_reset TEXT,
+            days_until_reset REAL,
+            overage_status TEXT,
+            overage_used REAL,
+            updated_at INTEGER NOT NULL,
+            error TEXT
+        );",
+    )?
+
+    let amu_cols = store_columns(conn, "account_model_usage")?
+    store_add_col_if_missing(conn, amu_cols, "account_model_usage", "credits", "REAL")?
+
+    let au_cols = store_columns(conn, "account_usage")?
+    store_add_col_if_missing(conn, au_cols.clone(), "account_usage", "login_identity", "TEXT")?
+    store_add_col_if_missing(conn, au_cols.clone(), "account_usage", "overage_status", "TEXT")?
+    store_add_col_if_missing(conn, au_cols.clone(), "account_usage", "overage_used", "REAL")?
+    store_add_col_if_missing(conn, au_cols, "account_usage", "email", "TEXT")?
+
+    let as_cols = store_columns(conn, "account_sources")?
+    store_add_col_if_missing(conn, as_cols.clone(), "account_sources", "login_identity", "TEXT")?
+    store_add_col_if_missing(conn, as_cols.clone(), "account_sources", "source_fingerprint", "TEXT")?
+    store_add_col_if_missing(conn, as_cols, "account_sources", "tier", "TEXT")?
+
+    store_merge_unnormalized_usage_models(conn)?
+    conn.exec_batch("COMMIT")?
+}
+
+/// Opens (and initializes/migrates) the SQLite store at `path` (supports `":memory:"`).
+pub fn Store.open(path: str, kiro_slot: str = "", home_dir: str = "") -> Result<Store, str> needs { kiro_sqlite.Native, std.sys.Fs, std.sys.Clock } {
+    if path != ":memory:" {
+        let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { _ => .None }
+        if parent_opt is .Some(dir) && !dir.is_empty() && dir != "." {
+            let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        }
+    }
+    let conn_res: Result<kiro_sqlite.Connection, str> = try {
+        .Ok(kiro_sqlite.Connection.open(path)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    let conn = match move conn_res {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let init_res: Result<(), str> = try {
+        store_initialize_schema(conn)?
+        .Ok(())
+    } catch {
+        e => .Err(e.message)
+    }
+    match init_res {
+        .Ok(()) => {},
+        .Err(e) => {
+            kiro_sqlite.Connection.close(move conn)
+            return .Err(e)
+        },
+    }
+    let st = StoreState {
+        db_path: path.clone(),
+        kiro_slot: kiro_slot.clone(),
+        home_dir: home_dir.clone(),
+        conn: move conn,
+    }
+    .Ok(Store {
+        inner: std.sync.Shared.new_mutex<StoreState>(move st),
+    })
+}
+
+pub fn Store.share(s: Store) -> Store {
+    Store { inner: std.sync.Shared.share<std.sync.Mutex<StoreState>>(s.inner) }
+}
+
+pub fn Store.release(move s: Store) needs { kiro_sqlite.Native } {
+    let Store { inner } = move s
+    std.sync.Shared.release_mutex_with<StoreState>(move inner, |move st| {
+        let StoreState { db_path: _, kiro_slot: _, home_dir: _, conn } = move st
+        kiro_sqlite.Connection.close(move conn)
+    })
+}
+
+pub fn Store.db_path(s: Store) -> str {
+    std.sync.Shared.with_mutex<StoreState, str>(s.inner, |mut st| { st.db_path.clone() })
+}
+
+pub fn Store.kiro_slot(s: Store) -> str {
+    std.sync.Shared.with_mutex<StoreState, str>(s.inner, |mut st| { st.kiro_slot.clone() })
+}
+
+pub fn Store.home_dir(s: Store) -> str {
+    std.sync.Shared.with_mutex<StoreState, str>(s.inner, |mut st| { st.home_dir.clone() })
+}
+
+pub fn Store.exec_batch(s: Store, sql: str) -> Result<(), str> needs { kiro_sqlite.Native } {
+    std.sync.Shared.with_mutex<StoreState, Result<(), str>>(s.inner, |mut st| {
+        try {
+            st.conn.exec_batch(sql)?
+            .Ok(())
+        } catch {
+            e => .Err(e.message)
+        }
+    })
+}
+
+pub fn Store.execute(s: Store, sql: str, params: [kiro_sqlite.SqlValue]) -> Result<i64, str> needs { kiro_sqlite.Native } {
+    std.sync.Shared.with_mutex<StoreState, Result<i64, str>>(s.inner, |mut st| {
+        try {
+            .Ok(st.conn.execute(sql, params)?)
+        } catch {
+            e => .Err(e.message)
+        }
+    })
+}
+
+pub fn Store.query(s: Store, sql: str, params: [kiro_sqlite.SqlValue]) -> Result<Vec<kiro_sqlite.SqlRow>, str> needs { kiro_sqlite.Native } {
+    std.sync.Shared.with_mutex<StoreState, Result<Vec<kiro_sqlite.SqlRow>, str>>(s.inner, |mut st| {
+        try {
+            .Ok(st.conn.query(sql, params)?)
+        } catch {
+            e => .Err(e.message)
+        }
+    })
+}
+
+/// Runs `body` inside an exclusive SQLite transaction (`BEGIN` / `COMMIT` / `ROLLBACK`).
+priv fn store_tx_begin(conn: kiro_sqlite.Connection) -> Result<(), str> needs { kiro_sqlite.Native } {
+    try {
+        conn.exec_batch("BEGIN")?
+        .Ok(())
+    } catch {
+        e => .Err(e.message)
+    }
+}
+
+priv fn store_tx_commit(conn: kiro_sqlite.Connection) -> Result<(), str> needs { kiro_sqlite.Native } {
+    try {
+        conn.exec_batch("COMMIT")?
+        .Ok(())
+    } catch {
+        e => {
+            let _ = try { conn.exec_batch("ROLLBACK")? } catch { _ => () }
+            .Err(e.message)
+        },
+    }
+}
+
+priv fn store_tx_rollback(conn: kiro_sqlite.Connection) needs { kiro_sqlite.Native } {
+    let _ = try { conn.exec_batch("ROLLBACK")? } catch { _ => () }
+}
+
+// ----- Runtime writer (blue/green) ----------------------------------------------------------
+
+priv fn store_active_writer(conn: kiro_sqlite.Connection) -> Result<Option<str>, str> needs { kiro_sqlite.Native } {
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    try {
+        let rows = conn.query("SELECT slot FROM runtime_writer WHERE id = 1", empty.view_of())?
+        if rows.is_empty() {
+            .Ok(.None)
+        } else {
+            .Ok(rows[0u64].get_str(0u64))
+        }
+    } catch {
+        e => .Err(e.message)
+    }
+}
+
+priv fn store_require_runtime_writer(conn: kiro_sqlite.Connection, kiro_slot: str) -> Result<(), str> needs { kiro_sqlite.Native } {
+    if kiro_slot.is_empty() {
+        return .Ok(())
+    }
+    match store_active_writer(conn) {
+        .Ok(.Some(active)) if active == kiro_slot => .Ok(()),
+        .Ok(_) => .Err("gateway store write rejected: slot '$kiro_slot' is not the active writer"),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn set_runtime_writer(store: Store, slot: str) -> Result<(), str> needs { kiro_sqlite.Native } {
+    let params: Vec<kiro_sqlite.SqlValue> = [.Text(slot.clone())]
+    match store.execute(
+        "INSERT INTO runtime_writer(id, slot) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET slot=excluded.slot",
+        params.view_of(),
+    ) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn can_write_runtime_state(store: Store) -> bool needs { kiro_sqlite.Native } {
+    let slot = store.kiro_slot()
+    if slot.is_empty() {
+        return true
+    }
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    match store.query("SELECT slot FROM runtime_writer WHERE id = 1", empty.view_of()) {
+        .Ok(rows) if !rows.is_empty() => rows[0u64].get_str(0u64) == .Some(slot),
+        _ => false,
+    }
+}
+
+// ----- Settings -----------------------------------------------------------------------------
+
+pub fn load_setting(store: Store, key: str) -> Option<std.json.Value> needs { kiro_sqlite.Native } {
+    let params: Vec<kiro_sqlite.SqlValue> = [.Text(key.clone())]
+    let rows = match store.query("SELECT value_json FROM settings WHERE key = ?1", params.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    let raw = match rows[0u64].get_str(0u64) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    try { .Some(std.json.Value.parse(raw)?) } catch { _ => .None }
+}
+
+pub fn save_setting(store: Store, key: str, value: std.json.Value) -> Result<(), str> needs { kiro_sqlite.Native } {
+    let payload = value.encode()
+    let params: Vec<kiro_sqlite.SqlValue> = [.Text(key.clone()), .Text(payload)]
+    match store.execute(
+        "INSERT INTO settings(key, value_json) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        params.view_of(),
+    ) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn delete_setting(store: Store, key: str) -> Result<(), str> needs { kiro_sqlite.Native } {
+    let params: Vec<kiro_sqlite.SqlValue> = [.Text(key.clone())]
+    match store.execute("DELETE FROM settings WHERE key = ?1", params.view_of()) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+// ----- Account sources & credentials --------------------------------------------------------
+
+pub fn load_account_sources(store: Store) -> Vec<std.json.Value> needs { kiro_sqlite.Native } {
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let rows = match store.query("SELECT config_json, tier FROM account_sources ORDER BY position", empty.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => return [],
+    }
+    let out = Vec.new<std.json.Value>()
+    for r in rows {
+        let cfg_raw = match r.get_str(0u64) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(cfg_raw)?) } catch { _ => .None }
+        let entry = match parsed {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if kiro_core.json_get_bool(entry.clone(), "_kiroLbExpanded") == .Some(true) {
+            continue
+        }
+        if r.get_str(1u64) is .Some(tier) {
+            kiro_core.json_obj_set(mut entry, "tier", kiro_core.json_str(tier))
+        }
+        out.push(move entry)
+    }
+    out
+}
+
+priv struct ExistingSourceRow {
+    credential_json: Option<str>,
+    login_identity: Option<str>,
+    source_fingerprint: Option<str>,
+    config_json: str,
+    position: i64,
+    tier: Option<str>,
+}
+
+priv fn store_path_under_dir(path: str, dir: str) -> bool {
+    if path.is_empty() || dir.is_empty() { return false }
+    if path == dir { return true }
+    let prefix = if kiro_core.strip_suffix(dir, "/").is_some() { dir.clone() } else { "$dir/" }
+    kiro_core.strip_prefix(path, prefix).is_some()
+}
+
+pub fn replace_account_sources(
+    store: Store,
+    entries: [std.json.Value],
+    ungated: bool = false,
+) -> Result<(), str> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Fs } {
+    let home = store.home_dir()
+    let ids = Vec.with_capacity<str>(entries.len())
+    let expanded_dirs = Vec.new<str>()
+    for i in 0u64..entries.len() {
+        let entry = entries[i].clone()
+        ids.push(account_id_for_entry_resolved(entry.clone(), home))
+        let kind = kiro_core.json_get_str(entry.clone(), "type") ?? ""
+        if kind == "json" || kind == "sqlite" {
+            if kiro_core.json_get_str(entry, "path") is .Some(raw_p) && !raw_p.is_empty() {
+                let p = canonicalize_path(raw_p, home)
+                let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(p.clone())?) } catch { _ => .None }
+                if st_opt is .Some(st) && st.kind == std.sys.FileKind.Dir {
+                    expanded_dirs.push(p)
+                }
+            }
+        }
+    }
+    let prev_rows_res = std.sync.Shared.with_mutex<StoreState, Result<Vec<(str, ExistingSourceRow)>, str>>(store.inner, |mut st| {
+        if store_tx_begin(st.conn) is .Err(e) { return .Err(e.clone()) }
+        let conn = st.conn
+        let slot = st.kiro_slot.clone()
+        if !ungated {
+            match store_require_runtime_writer(conn, slot) {
+                .Ok(()) => {},
+                .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+            }
+        }
+        let empty: Vec<kiro_sqlite.SqlValue> = []
+        let prev_res: Result<Vec<kiro_sqlite.SqlRow>, str> = try {
+            Result.Ok<Vec<kiro_sqlite.SqlRow>, str>(conn.query(
+                "SELECT account_id, credential_json, login_identity, source_fingerprint, config_json, position, tier FROM account_sources",
+                empty.view_of(),
+            )?)
+        } catch {
+            e => Result.Err<Vec<kiro_sqlite.SqlRow>, str>(e.message)
+        }
+        let prev_rows = match prev_res {
+            .Ok(r) => r,
+            .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+        }
+        let existing = std.Map.new<str, ExistingSourceRow>()
+        let prev_list = Vec.with_capacity<(str, ExistingSourceRow)>(prev_rows.len())
+        for r in prev_rows {
+            if r.get_str(0u64) is .Some(aid) {
+                let row = ExistingSourceRow {
+                    credential_json: r.get_str(1u64),
+                    login_identity: r.get_str(2u64),
+                    source_fingerprint: r.get_str(3u64),
+                    config_json: r.get_str(4u64) ?? "{}",
+                    position: r.get_i64(5u64) ?? 0i64,
+                    tier: r.get_str(6u64),
+                }
+                existing.insert(aid.clone(), row.clone())
+                prev_list.push((aid, move row))
+            }
+        }
+        let del_res: Result<i64, str> = try {
+            .Ok(conn.execute("DELETE FROM account_sources", empty.view_of())?)
+        } catch {
+            e => .Err(e.message)
+        }
+        if del_res is .Err(e) {
+            store_tx_rollback(conn)
+            return .Err(e.clone())
+        }
+        let inserted = Vec.new<str>()
+        for pos in 0u64..entries.len() {
+            let entry = entries[pos].clone()
+            let account_id = ids[pos].clone()
+            inserted.push(account_id.clone())
+            let kind = kiro_core.json_get_str(entry.clone(), "type") ?? ""
+            let entry_cred: Option<str> = if kind == "internal" {
+                match kiro_core.json_get(entry.clone(), "credential") {
+                    .Some(cv) if !cv.is_null() => .Some(cv.encode()),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+            let cred_json: Option<str> = .None
+            let login_id: Option<str> = .None
+            let src_fp: Option<str> = .None
+            let prev_tier: Option<str> = .None
+            if existing.index_of_opt(account_id) is .Some(idx) {
+                let row = existing.values_view()[idx].clone()
+                cred_json = row.credential_json
+                login_id = row.login_identity
+                src_fp = row.source_fingerprint
+                prev_tier = row.tier
+            }
+            if cred_json is .None {
+                cred_json = entry_cred
+            }
+            let tier: Option<str> = match kiro_core.json_get_str(entry.clone(), "tier") {
+                .Some(t) if !t.is_empty() => .Some(t),
+                _ => prev_tier,
+            }
+            let stored = entry.clone()
+            kiro_core.json_obj_remove(mut stored, "credential")
+            kiro_core.json_obj_remove(mut stored, "tier")
+            let p_cred: kiro_sqlite.SqlValue = match cred_json { .Some(s) => .Text(s), .None => .Null }
+            let p_login: kiro_sqlite.SqlValue = match login_id { .Some(s) => .Text(s), .None => .Null }
+            let p_fp: kiro_sqlite.SqlValue = match src_fp { .Some(s) => .Text(s), .None => .Null }
+            let p_tier: kiro_sqlite.SqlValue = match tier { .Some(s) => .Text(s), .None => .Null }
+            let params: Vec<kiro_sqlite.SqlValue> = [
+                .Text(account_id),
+                .Int(pos.to_i64()),
+                .Text(stored.encode()),
+                move p_cred,
+                move p_login,
+                move p_fp,
+                move p_tier,
+            ]
+            let ins_res: Result<i64, str> = try {
+                .Ok(conn.execute(
+                    "INSERT INTO account_sources(account_id, position, config_json, credential_json, login_identity, source_fingerprint, tier)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params.view_of(),
+                )?)
+            } catch {
+                e => .Err(e.message)
+            }
+            if ins_res is .Err(e) {
+                store_tx_rollback(conn)
+                return .Err(e.clone())
+            }
+        }
+        // Preserve `_kiroLbExpanded` rows whose file still exists under an active directory entry.
+        for item in prev_list {
+            let aid = item.0.clone()
+            let row = item.1.clone()
+            if vec_contains_str(inserted.clone(), aid) { continue }
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(row.config_json.clone())?) } catch { _ => .None }
+            let is_expanded = match parsed {
+                .Some(v) => kiro_core.json_get_bool(v, "_kiroLbExpanded") == .Some(true),
+                .None => false,
+            }
+            if !is_expanded { continue }
+            let under_dir = false
+            for d in expanded_dirs {
+                if store_path_under_dir(aid, d) { under_dir = true; break }
+            }
+            if !under_dir { continue }
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(aid.clone())?) } catch { _ => .None }
+            let is_file = match st_opt {
+                .Some(s) => s.kind == std.sys.FileKind.File,
+                .None => false,
+            }
+            if !is_file { continue }
+            let p_cred: kiro_sqlite.SqlValue = match row.credential_json { .Some(s) => .Text(s), .None => .Null }
+            let p_login: kiro_sqlite.SqlValue = match row.login_identity { .Some(s) => .Text(s), .None => .Null }
+            let p_fp: kiro_sqlite.SqlValue = match row.source_fingerprint { .Some(s) => .Text(s), .None => .Null }
+            let p_tier: kiro_sqlite.SqlValue = match row.tier { .Some(s) => .Text(s), .None => .Null }
+            let params: Vec<kiro_sqlite.SqlValue> = [
+                .Text(aid),
+                .Int(row.position),
+                .Text(row.config_json),
+                move p_cred,
+                move p_login,
+                move p_fp,
+                move p_tier,
+            ]
+            let ins_res: Result<i64, str> = try {
+                .Ok(conn.execute(
+                    "INSERT INTO account_sources(account_id, position, config_json, credential_json, login_identity, source_fingerprint, tier)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params.view_of(),
+                )?)
+            } catch {
+                e => .Err(e.message)
+            }
+            if ins_res is .Err(e) {
+                store_tx_rollback(conn)
+                return .Err(e.clone())
+            }
+        }
+        match store_tx_commit(conn) {
+            .Ok(()) => .Ok(Vec.new<(str, ExistingSourceRow)>()),
+            .Err(e) => .Err(e),
+        }
+    })
+    match prev_rows_res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn load_internal_credential(store: Store, account_id: str) -> Option<std.json.Value> needs { kiro_sqlite.Native } {
+    let params: Vec<kiro_sqlite.SqlValue> = [.Text(account_id.clone())]
+    let rows = match store.query(
+        "SELECT credential_json FROM account_sources WHERE account_id = ?1",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if rows.is_empty() { return .None }
+    let raw = match rows[0u64].get_str(0u64) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    try { .Some(std.json.Value.parse(raw)?) } catch { _ => .None }
+}
+
+pub fn load_internal_credential_for_login(
+    store: Store,
+    account_id: str,
+    login_id: str,
+) -> Option<std.json.Value> needs { kiro_sqlite.Native } {
+    let params: Vec<kiro_sqlite.SqlValue> = [.Text(account_id.clone()), .Text(login_id.clone())]
+    let rows = match store.query(
+        "SELECT credential_json FROM account_sources WHERE account_id = ?1 AND login_identity = ?2",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if rows.is_empty() { return .None }
+    let raw = match rows[0u64].get_str(0u64) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    try { .Some(std.json.Value.parse(raw)?) } catch { _ => .None }
+}
+
+pub fn save_internal_credential(
+    store: Store,
+    account_id: str,
+    document: std.json.Value,
+) -> Result<(), str> needs { kiro_sqlite.Native } {
+    let payload = document.encode()
+    std.sync.Shared.with_mutex<StoreState, Result<(), str>>(store.inner, |mut st| {
+        if store_tx_begin(st.conn) is .Err(e) { return .Err(e.clone()) }
+        let conn = st.conn
+        let slot = st.kiro_slot.clone()
+        match store_require_runtime_writer(conn, slot) {
+            .Ok(()) => {},
+            .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+        }
+        let params: Vec<kiro_sqlite.SqlValue> = [.Text(payload.clone()), .Text(account_id.clone())]
+        let upd_res: Result<i64, str> = try {
+            Result.Ok<i64, str>(conn.execute(
+                "UPDATE account_sources SET credential_json = ?1 WHERE account_id = ?2 AND credential_json IS NOT NULL",
+                params.view_of(),
+            )?)
+        } catch {
+            e => Result.Err<i64, str>(e.message)
+        }
+        let updated = match upd_res {
+            .Ok(n) => n,
+            .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+        }
+        if updated == 0i64 {
+            store_tx_rollback(conn)
+            return .Err("no internal credential row updated for $account_id")
+        }
+        store_tx_commit(conn)
+    })
+}
+
+pub fn save_credential_for_login(
+    store: Store,
+    account_id: str,
+    login_id: str,
+    document: std.json.Value,
+    expected_fp: Option<str>,
+    next_fp: Option<str>,
+) -> Result<(), str> needs { kiro_sqlite.Native, kiro_crypto.Native } {
+    let payload = document.encode()
+    std.sync.Shared.with_mutex<StoreState, Result<(), str>>(store.inner, |mut st| {
+        if store_tx_begin(st.conn) is .Err(e) { return .Err(e.clone()) }
+        let conn = st.conn
+        let slot = st.kiro_slot.clone()
+        match store_require_runtime_writer(conn, slot) {
+            .Ok(()) => {},
+            .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+        }
+        if expected_fp is .Some(expected) {
+            let q: Vec<kiro_sqlite.SqlValue> = [.Text(account_id.clone()), .Text(login_id.clone())]
+            let q_res: Result<Vec<kiro_sqlite.SqlRow>, str> = try {
+                Result.Ok<Vec<kiro_sqlite.SqlRow>, str>(conn.query(
+                    "SELECT credential_json FROM account_sources WHERE account_id = ?1 AND login_identity = ?2",
+                    q.view_of(),
+                )?)
+            } catch {
+                e => Result.Err<Vec<kiro_sqlite.SqlRow>, str>(e.message)
+            }
+            let rows = match q_res {
+                .Ok(r) => r,
+                .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+            }
+            let cur_fp: Option<str> = if !rows.is_empty() {
+                match rows[0u64].get_str(0u64) {
+                    .Some(raw) => {
+                        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { _ => .None }
+                        match parsed {
+                            .Some(doc) => match kiro_core.json_get_str(doc, "refreshToken") {
+                                .Some(rt) => try { .Some("source:${kiro_crypto.sha256_hex(rt)?}") } catch { _ => .None },
+                                .None => .None,
+                            },
+                            .None => .None,
+                        }
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            if cur_fp != .Some(expected.clone()) {
+                store_tx_rollback(conn)
+                return .Err("credential fingerprint mismatch for $account_id")
+            }
+        }
+        let p_next: kiro_sqlite.SqlValue = match next_fp {
+            .Some(fp) => .Text(fp.clone()),
+            .None => .Null,
+        }
+        let params: Vec<kiro_sqlite.SqlValue> = [
+            .Text(payload.clone()),
+            move p_next,
+            .Text(account_id.clone()),
+            .Text(login_id.clone()),
+        ]
+        let upd_res: Result<i64, str> = try {
+            Result.Ok<i64, str>(conn.execute(
+                "UPDATE account_sources SET credential_json = ?1,
+                        source_fingerprint = COALESCE(?2, source_fingerprint)
+                 WHERE account_id = ?3 AND login_identity = ?4",
+                params.view_of(),
+            )?)
+        } catch {
+            e => Result.Err<i64, str>(e.message)
+        }
+        let updated = match upd_res {
+            .Ok(n) => n,
+            .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+        }
+        if updated == 0i64 {
+            store_tx_rollback(conn)
+            return .Err("no credential row matched login identity for $account_id")
+        }
+        store_tx_commit(conn)
+    })
+}
+
+/// Returns true if `identity` is the legacy colliding `login:<64-hex>` profile ARN format (#86).
+pub fn is_legacy_profile_identity(identity: str) -> bool {
+    if kiro_core.strip_prefix(identity, "login:") is .Some(h) {
+        if h.len() != 64u64 { return false }
+        for i in 0u64..64u64 {
+            if !kiro_core.is_ascii_hexdigit(h.byte(i)) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Binds a credential source to a durable login lineage identity.
+pub fn bind_login_identity(
+    store: Store,
+    account_id: str,
+    stable_identity: Option<str>,
+    source_fingerprint: Option<str>,
+) -> Option<str> needs { kiro_sqlite.Native, kiro_crypto.Native } {
+    let fallback_lineage = try { "lineage:${kiro_crypto.uuid_v4_simple()?}" } catch { _ => "lineage:fallback" }
+    let res = std.sync.Shared.with_mutex<StoreState, Result<Option<str>, str>>(store.inner, |mut st| {
+        if store_tx_begin(st.conn) is .Err(e) { return .Err(e.clone()) }
+        let conn = st.conn
+        let slot = st.kiro_slot.clone()
+        let q: Vec<kiro_sqlite.SqlValue> = [.Text(account_id.clone())]
+        let q_res: Result<Vec<kiro_sqlite.SqlRow>, str> = try {
+            Result.Ok<Vec<kiro_sqlite.SqlRow>, str>(conn.query(
+                "SELECT login_identity, source_fingerprint FROM account_sources WHERE account_id = ?1",
+                q.view_of(),
+            )?)
+        } catch {
+            e => Result.Err<Vec<kiro_sqlite.SqlRow>, str>(e.message)
+        }
+        let rows = match q_res {
+            .Ok(r) => r,
+            .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+        }
+        let writable = store_require_runtime_writer(conn, slot).is_ok()
+        let has_row = !rows.is_empty()
+        let cur_identity: Option<str> = if has_row { rows[0u64].get_str(0u64) } else { .None }
+        let cur_fp: Option<str> = if has_row { rows[0u64].get_str(1u64) } else { .None }
+        if !has_row {
+            if !writable {
+                let _ = store_tx_commit(conn)
+                return .Ok(.None)
+            }
+            let ins_p: Vec<kiro_sqlite.SqlValue> = [.Text(account_id.clone())]
+            let ins_r: Result<(), str> = try {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO account_sources(account_id, position, config_json)
+                     VALUES (?1, -1, '{\"_kiroLbExpanded\":true}')",
+                    ins_p.view_of(),
+                )?
+                .Ok(())
+            } catch {
+                e => .Err(e.message)
+            }
+            if ins_r is .Err(e) {
+                store_tx_rollback(conn)
+                return .Err(e.clone())
+            }
+        }
+        if !writable {
+            let matches = match stable_identity {
+                .Some(st_id) => cur_identity == .Some(st_id.clone()),
+                .None => source_fingerprint.is_some() && cur_fp == source_fingerprint,
+            }
+            let _ = store_tx_commit(conn)
+            return .Ok(if matches { cur_identity } else { .None })
+        }
+        let clean_identity: Option<str> = match cur_identity {
+            .Some(id) if !is_legacy_profile_identity(id) => .Some(id.clone()),
+            _ => .None,
+        }
+        let selected: str = match stable_identity {
+            .Some(st_id) => st_id.clone(),
+            .None => if source_fingerprint.is_some() && cur_fp == source_fingerprint {
+                clean_identity ?? fallback_lineage.clone()
+            } else if source_fingerprint.is_some() {
+                fallback_lineage.clone()
+            } else {
+                let _ = store_tx_commit(conn)
+                return .Ok(.None)
+            },
+        }
+        let p_fp: kiro_sqlite.SqlValue = match source_fingerprint {
+            .Some(fp) => .Text(fp.clone()),
+            .None => .Null,
+        }
+        let upd_p: Vec<kiro_sqlite.SqlValue> = [
+            .Text(selected.clone()),
+            move p_fp,
+            .Text(account_id.clone()),
+        ]
+        let upd_r: Result<(), str> = try {
+            let _ = conn.execute(
+                "UPDATE account_sources SET login_identity = ?1, source_fingerprint = ?2 WHERE account_id = ?3",
+                upd_p.view_of(),
+            )?
+            .Ok(())
+        } catch {
+            e => .Err(e.message)
+        }
+        if upd_r is .Err(e) {
+            store_tx_rollback(conn)
+            return .Err(e.clone())
+        }
+        match store_tx_commit(conn) {
+            .Ok(()) => .Ok(.Some(selected)),
+            .Err(e) => .Err(e),
+        }
+    })
+    match res {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+}
+
+pub fn login_identity(store: Store, account_id: str) -> Option<str> needs { kiro_sqlite.Native } {
+    let params: Vec<kiro_sqlite.SqlValue> = [.Text(account_id.clone())]
+    match store.query("SELECT login_identity FROM account_sources WHERE account_id = ?1", params.view_of()) {
+        .Ok(rows) if !rows.is_empty() => rows[0u64].get_str(0u64),
+        _ => .None,
+    }
+}
+
+pub fn try_acquire_refresh_lease(
+    store: Store,
+    account_id: str,
+    lease_seconds: f64,
+) -> Option<str> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let owner = try { kiro_crypto.uuid_v4_simple()? } catch { _ => return .None }
+    let now = now_f64()
+    let slot = store.kiro_slot()
+    let params: Vec<kiro_sqlite.SqlValue> = [
+        .Text(account_id.clone()),
+        .Text(owner.clone()),
+        .Real(now + lease_seconds),
+        .Text(slot),
+        .Real(now),
+    ]
+    match store.execute(
+        "INSERT INTO credential_refresh_leases(account_id, owner, expires_at)
+         SELECT ?1, ?2, ?3
+         WHERE ?4 = '' OR EXISTS (SELECT 1 FROM runtime_writer WHERE id = 1 AND slot = ?4)
+         ON CONFLICT(account_id) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at
+         WHERE credential_refresh_leases.expires_at <= ?5",
+        params.view_of(),
+    ) {
+        .Ok(n) if n > 0i64 => .Some(owner),
+        _ => .None,
+    }
+}
+
+pub fn release_refresh_lease(store: Store, account_id: str, owner: str) needs { kiro_sqlite.Native } {
+    let params: Vec<kiro_sqlite.SqlValue> = [.Text(account_id.clone()), .Text(owner.clone())]
+    let _ = store.execute(
+        "DELETE FROM credential_refresh_leases WHERE account_id = ?1 AND owner = ?2",
+        params.view_of(),
+    )
+}
+
+// ----- Runtime state ------------------------------------------------------------------------
+
+pub fn load_runtime_state(store: Store) -> Option<std.json.Value> needs { kiro_sqlite.Native } {
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let rows = match store.query("SELECT state_json FROM account_runtime WHERE id = 1", empty.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if rows.is_empty() { return .None }
+    let raw = match rows[0u64].get_str(0u64) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    try { .Some(std.json.Value.parse(raw)?) } catch { _ => .None }
+}
+
+pub fn save_runtime_state(store: Store, state: std.json.Value, ungated: bool = false) -> bool needs { kiro_sqlite.Native } {
+    let slot = store.kiro_slot()
+    let ungated_i: i64 = if ungated { 1i64 } else { 0i64 }
+    let params: Vec<kiro_sqlite.SqlValue> = [
+        .Text(state.encode()),
+        .Int(ungated_i),
+        .Text(slot),
+    ]
+    match store.execute(
+        "INSERT INTO account_runtime(id, state_json)
+         SELECT 1, ?1
+         WHERE ?2 != 0 OR ?3 = '' OR EXISTS (SELECT 1 FROM runtime_writer WHERE id = 1 AND slot = ?3)
+         ON CONFLICT(id) DO UPDATE SET state_json=excluded.state_json",
+        params.view_of(),
+    ) {
+        .Ok(n) => n > 0i64,
+        .Err(_) => false,
+    }
+}
+
+// ----- Quota & subscription readers (re-seeded from account_usage, never runtime_state) ----
+
+priv fn store_quota_fresh_after(now: f64, interval: i64) -> Option<i64> {
+    if interval <= 0i64 { return .None }
+    let base = if interval > 60i64 { interval } else { 60i64 }
+    .Some(now.to_i64() - std.i64.saturating_mul(base, 2i64))
+}
+
+priv fn store_quota_reset_value(row: kiro_sqlite.SqlRow, col: u64) -> Option<f64> {
+    let v: Option<f64> = match row.cols.get_view(col) {
+        .Some(sv) => match sv {
+            .Real(f) => .Some(f),
+            .Int(i) => .Some(i.to_f64()),
+            .Text(s) => kiro_core.parse_f64(s),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    match v {
+        .Some(f) if std.f64.is_finite(f) && f > 0.0 => .Some(f),
+        _ => .None,
+    }
+}
+
+pub fn load_subscription_types(store: Store) -> std.Map<str, str> needs { kiro_sqlite.Native } {
+    let out = std.Map.new<str, str>()
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let rows = match store.query(
+        "SELECT u.account_id, u.subscription_type FROM account_usage u
+         JOIN account_sources s ON s.account_id = u.account_id AND s.login_identity = u.login_identity
+         WHERE u.subscription_type IS NOT NULL",
+        empty.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return out,
+    }
+    for r in rows {
+        if r.get_str(0u64) is .Some(aid) {
+            if r.get_str(1u64) is .Some(st) {
+                out.insert(aid, st)
+            }
+        }
+    }
+    out
+}
+
+pub fn load_quota_observed_at(store: Store, now: f64, refresh_interval: i64) -> std.Map<str, f64> needs { kiro_sqlite.Native } {
+    let out = std.Map.new<str, f64>()
+    let fresh_after = match store_quota_fresh_after(now, refresh_interval) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    let params: Vec<kiro_sqlite.SqlValue> = [.Int(fresh_after)]
+    let rows = match store.query(
+        "SELECT u.account_id, u.updated_at FROM account_usage u
+         JOIN account_sources s ON s.account_id = u.account_id AND s.login_identity = u.login_identity
+         WHERE u.error IS NULL AND u.updated_at >= ?1",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return out,
+    }
+    for r in rows {
+        if r.get_str(0u64) is .Some(aid) {
+            if r.get_i64(1u64) is .Some(ts) {
+                out.insert(aid, ts.to_f64())
+            }
+        }
+    }
+    out
+}
+
+pub fn load_quota_headroom(store: Store, now: f64, refresh_interval: i64) -> std.Map<str, f64> needs { kiro_sqlite.Native } {
+    let out = std.Map.new<str, f64>()
+    let fresh_after = match store_quota_fresh_after(now, refresh_interval) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    let params: Vec<kiro_sqlite.SqlValue> = [.Int(fresh_after)]
+    let rows = match store.query(
+        "SELECT u.account_id, u.current_usage, u.usage_limit, u.next_date_reset FROM account_usage u
+         JOIN account_sources s ON s.account_id = u.account_id AND s.login_identity = u.login_identity
+         WHERE u.error IS NULL AND u.updated_at >= ?1
+           AND u.current_usage IS NOT NULL AND u.usage_limit > 0",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return out,
+    }
+    for r in rows {
+        let aid = match r.get_str(0u64) { .Some(a) => a, .None => continue }
+        if store_quota_reset_value(r, 3u64) is .Some(reset) && reset <= now {
+            continue
+        }
+        if r.get_f64(1u64) is .Some(cur) {
+            if r.get_f64(2u64) is .Some(lim) && lim > 0.0 {
+                let h = std.f64.clamp(1.0 - cur / lim, 0.0, 1.0)
+                out.insert(aid, h)
+            }
+        }
+    }
+    out
+}
+
+pub fn load_quota_period(
+    store: Store,
+    now: f64,
+    refresh_interval: i64,
+) -> std.Map<str, (Option<f64>, Option<bool>)> needs { kiro_sqlite.Native } {
+    let out = std.Map.new<str, (Option<f64>, Option<bool>)>()
+    let fresh_after = match store_quota_fresh_after(now, refresh_interval) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    let params: Vec<kiro_sqlite.SqlValue> = [.Int(fresh_after)]
+    let rows = match store.query(
+        "SELECT u.account_id, u.next_date_reset, u.overage_status FROM account_usage u
+         JOIN account_sources s ON s.account_id = u.account_id AND s.login_identity = u.login_identity
+         WHERE u.error IS NULL AND u.updated_at >= ?1",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return out,
+    }
+    for r in rows {
+        let aid = match r.get_str(0u64) { .Some(a) => a, .None => continue }
+        let reset_at = store_quota_reset_value(r, 1u64)
+        if reset_at is .Some(ts) && ts <= now {
+            continue
+        }
+        let overage: Option<bool> = match r.get_str(2u64) {
+            .Some(raw) => {
+                let u = kiro_core.to_ascii_upper(kiro_core.str_trim(raw))
+                if u == "ENABLED" { .Some(true) }
+                else if u == "DISABLED" { .Some(false) }
+                else { .None }
+            },
+            .None => .None,
+        }
+        if reset_at.is_none() && overage.is_none() {
+            continue
+        }
+        out.insert(aid, (reset_at, overage))
+    }
+    out
+}

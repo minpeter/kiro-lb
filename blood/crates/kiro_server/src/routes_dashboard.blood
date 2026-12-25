@@ -1,0 +1,2330 @@
+/// Control-plane `/api/dashboard/*`, `/_internal/handoff/*`, and `/_internal/accounts/*`
+/// routes (`src/routes_dashboard.rs`).
+/// Uses audited OpenSSL HMAC-SHA256 cookies + scrypt keys via `kiro_crypto`, enforces pre-body
+/// Sec-Fetch-Site / Origin CSRF checks (rejecting both `cross-site` and `same-site`) and
+/// `Content-Type: application/json` on mutations, and NEVER sends `Access-Control-Allow-Origin: *`.
+namespace kiro_server
+
+pub const DASHBOARD_COOKIE_NAME: str = "kiro_lb_session"
+pub const DASHBOARD_SESSION_TTL_SECS: i64 = 43_200i64
+
+// ----- Session Cookie Signing & Verification (OpenSSL HMAC-SHA256) --------------------------
+
+priv fn sign_dashboard_expiry(password: str, expires: i64) -> Result<str, str> needs { kiro_crypto.Native } {
+    let key_bytes = Vec.with_capacity<u8>(password.len())
+    for i in 0u64..password.len() {
+        key_bytes.push(password.byte(i))
+    }
+    let exp_str = "$expires"
+    let data_bytes = Vec.with_capacity<u8>(exp_str.len())
+    for i in 0u64..exp_str.len() {
+        data_bytes.push(exp_str.byte(i))
+    }
+    let mac = try {
+        kiro_crypto.hmac_sha256(key_bytes.view_of(), data_bytes.view_of())?
+    } catch {
+        e => return .Err(e.message)
+    }
+    let sig = kiro_crypto.base64url_encode_nopad(mac.view_of())
+    .Ok("$expires.$sig")
+}
+
+/// Mints a Rust-compatible `{expires}.{base64url_nopad(HMAC-SHA256(password, "{expires}"))}` cookie.
+pub fn mint_dashboard_cookie(cfg: kiro_core.Config, now_s: i64) -> Result<str, str> needs { kiro_crypto.Native } {
+    if cfg.dashboard_password.is_empty() {
+        return .Err("DASHBOARD_PASSWORD is not configured")
+    }
+    sign_dashboard_expiry(cfg.dashboard_password, now_s + DASHBOARD_SESSION_TTL_SECS)
+}
+
+pub fn verify_dashboard_cookie(cfg: kiro_core.Config, cookie_val: str, now_s: i64) -> bool needs { kiro_crypto.Native } {
+    if cfg.dashboard_password.is_empty() {
+        return false
+    }
+    let (raw_exp, supplied) = match kiro_core.str_split_once_byte(cookie_val, '.') {
+        .Some((a, b)) => (a, b),
+        .None => return false,
+    }
+    let expiry = match kiro_core.parse_i64(raw_exp) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if expiry <= now_s {
+        return false
+    }
+    let expected_token = match sign_dashboard_expiry(cfg.dashboard_password, expiry) {
+        .Ok(t) => t,
+        .Err(_) => return false,
+    }
+    let expected_sig = match kiro_core.str_split_once_byte(expected_token, '.') {
+        .Some((_, s)) => s,
+        .None => return false,
+    }
+    kiro_crypto.ct_eq_str(supplied, expected_sig)
+}
+
+priv fn secure_cookie_attr(cfg: kiro_core.Config, req: http.Request) -> str {
+    if cfg.dashboard_secure_cookie is .Some(v) {
+        return if v { "; Secure" } else { "" }
+    }
+    if req.header("x-forwarded-proto") is .Some(xfp) {
+        let first = match kiro_core.str_split_once_byte(xfp, ',') {
+            .Some((a, _)) => kiro_core.str_trim(a),
+            .None => kiro_core.str_trim(xfp),
+        }
+        if first == "https" {
+            return "; Secure"
+        }
+    }
+    ""
+}
+
+pub fn is_cross_site_headers(
+    sec_fetch_site: Option<str>,
+    origin: Option<str>,
+    host: Option<str>,
+    x_forwarded_host: Option<str>,
+) -> bool {
+    if sec_fetch_site is .Some(sfs) {
+        let low = kiro_core.to_ascii_lower(kiro_core.str_trim(sfs))
+        return low == "cross-site" || low == "same-site"
+    }
+    let orig = match origin {
+        .Some(o) if !kiro_core.str_trim(o).is_empty() => kiro_core.str_trim(o),
+        _ => return false,
+    }
+    let h_raw = match host {
+        .Some(h) if !kiro_core.str_trim(h).is_empty() => kiro_core.str_trim(h),
+        _ => return false,
+    }
+    let eff_host = match x_forwarded_host {
+        .Some(xfh) if !kiro_core.str_trim(xfh).is_empty() => kiro_core.str_trim(xfh),
+        _ => h_raw,
+    }
+    let orig_host = match kiro_core.find_substr(orig, "://") {
+        .Some(idx) => orig[(idx + 3u64)..orig.len()].clone(),
+        .None => orig,
+    }
+    orig_host != eff_host
+}
+
+priv fn is_cross_site_request(req: http.Request) -> bool {
+    is_cross_site_headers(
+        req.header("sec-fetch-site"),
+        req.header("origin"),
+        req.header("host"),
+        req.header("x-forwarded-host"),
+    )
+}
+
+/// Pre-body security guard for `/api/dashboard/*` invoked from `Exchange.check_head`.
+/// Checks Sec-Fetch-Site/Origin (rejecting both `cross-site` and `same-site`), requires
+/// `application/json` on POST/PUT/PATCH, and verifies session cookie when `DASHBOARD_AUTH=true`.
+pub fn dashboard_guard(
+    app: AppState,
+    req: http.Request,
+    allow_unauthenticated: bool,
+) -> http.ExchangeHeadVerdict needs { kiro_crypto.Native, std.sys.Clock } {
+    if is_cross_site_request(req) {
+        return http.ExchangeHeadVerdict.Reply(detail_response(403u16, "Cross-site dashboard request rejected"))
+    }
+    if !allow_unauthenticated && app.cfg.dashboard_auth {
+        let cookie = match cookie_value(req, DASHBOARD_COOKIE_NAME) {
+            .Some(c) => c,
+            .None => return http.ExchangeHeadVerdict.Reply(detail_response(401u16, "Dashboard authentication required")),
+        }
+        if !verify_dashboard_cookie(app.cfg.clone(), cookie, kiro_pool.now_i64()) {
+            return http.ExchangeHeadVerdict.Reply(detail_response(401u16, "Dashboard authentication required"))
+        }
+    }
+    let m = req.method()
+    if m == http.Method.Post || m == http.Method.Put || m == http.Method.Patch {
+        if !is_json_content_type(req) {
+            return http.ExchangeHeadVerdict.Reply(detail_response(415u16, "Content-Type must be application/json"))
+        }
+    }
+    http.ExchangeHeadVerdict.Proceed
+}
+
+// ----- Auth Endpoints -----------------------------------------------------------------------
+
+pub fn handle_dash_login(app: AppState, req: http.Request) -> http.Response needs { kiro_crypto.Native, std.sys.Clock } {
+    if !app.cfg.dashboard_auth {
+        let obj = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(true))
+        kiro_core.json_obj_set(mut obj, "authRequired", kiro_core.json_bool(false))
+        return json_response(200u16, obj)
+    }
+    let expected = app.cfg.dashboard_password.clone()
+    if expected.is_empty() {
+        return detail_response(503u16, "DASHBOARD_PASSWORD is not configured")
+    }
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let password = match kiro_core.json_get(body, "password") {
+        .Some(.Str { value }) => value.clone(),
+        .Some(.Null) | .None => "",
+        .Some(other) => other.encode(),
+    }
+    if !kiro_crypto.ct_eq_str(password, expected) {
+        return detail_response(401u16, "Invalid password")
+    }
+    let token = match mint_dashboard_cookie(app.cfg.clone(), kiro_pool.now_i64()) {
+        .Ok(t) => t,
+        .Err(e) => return detail_response(500u16, e),
+    }
+    let secure = secure_cookie_attr(app.cfg.clone(), req)
+    let set_cookie = "$DASHBOARD_COOKIE_NAME=$token; HttpOnly; Max-Age=$DASHBOARD_SESSION_TTL_SECS; Path=/; SameSite=strict$secure"
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(true))
+    json_response(200u16, obj).with_header("Set-Cookie", set_cookie)
+}
+
+pub fn handle_dash_logout(app: AppState, req: http.Request) -> http.Response {
+    let secure = secure_cookie_attr(app.cfg.clone(), req)
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(true))
+    json_response(200u16, obj).with_header(
+        "Set-Cookie",
+        "$DASHBOARD_COOKIE_NAME=\"\"; expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Max-Age=0; Path=/; SameSite=strict$secure",
+    )
+}
+
+// ----- API Keys Endpoints (Byte-compatible scrypt N=16384, r=8, p=1) ------------------------
+
+priv fn first_n_ascii_or_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    s[0u64..max_bytes].clone()
+}
+
+pub fn handle_dash_list_keys(app: AppState) -> http.Response needs { kiro_sqlite.Native } {
+    let keys = Vec.new<std.json.Value>()
+    let legacy = app.cfg.proxy_api_key.clone()
+    if !legacy.is_empty() {
+        let root_entry = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut root_entry, "id", kiro_core.json_str(kiro_pool.ROOT_KEY_ID))
+        kiro_core.json_obj_set(mut root_entry, "name", kiro_core.json_str("Root key (environment)"))
+        kiro_core.json_obj_set(mut root_entry, "prefix", kiro_core.json_str("${first_n_ascii_or_bytes(legacy, 4u64)}…"))
+        kiro_core.json_obj_set(mut root_entry, "createdAt", kiro_core.json_null())
+        kiro_core.json_obj_set(mut root_entry, "revokedAt", kiro_core.json_null())
+        kiro_core.json_obj_set(mut root_entry, "readOnly", kiro_core.json_bool(true))
+        keys.push(move root_entry)
+    }
+    let db_keys = kiro_pool.list_data_api_keys(app.store)
+    for i in 0u64..db_keys.len() {
+        let k = db_keys[i].clone()
+        kiro_core.json_obj_set(mut k, "readOnly", kiro_core.json_bool(false))
+        keys.push(move k)
+    }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "apiKeys", kiro_core.json_list(move keys))
+    json_response(200u16, obj)
+}
+
+pub fn handle_dash_keys_usage(app: AppState) -> http.Response needs { kiro_sqlite.Native, std.sys.Clock } {
+    let _ = app.usage.flush(app.store)
+    let usage = kiro_pool.key_model_usage(app.store)
+    let usage_obj = kiro_core.json_empty_obj()
+    let uk = usage.keys()
+    for k in uk {
+        if usage.index_of_opt(k) is .Some(idx) {
+            kiro_core.json_obj_set(mut usage_obj, k, kiro_core.json_list(usage.values_view()[idx].clone()))
+        }
+    }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "usage", move usage_obj)
+    json_response(200u16, root)
+}
+
+pub fn handle_dash_accounts_usage(app: AppState) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let _ = app.usage.flush(app.store)
+    let usage = kiro_pool.account_model_usage(app.store)
+    let emails = kiro_pool.account_emails(app.store)
+    let grouped = kiro_core.json_empty_obj()
+    for i in 0u64..usage.len() {
+        let (id, models) = (usage[i].0.clone(), usage[i].1.clone())
+        let label = if id == kiro_pool.UNKNOWN_ACCOUNT_ID {
+            id.clone()
+        } else {
+            kiro_pool.account_label(id.clone())
+        }
+        let total: i64 = 0i64
+        let reqs: i64 = 0i64
+        for j in 0u64..models.len() {
+            total += kiro_core.json_get_i64(models[j].clone(), "totalTokens") ?? 0i64
+            reqs += kiro_core.json_get_i64(models[j].clone(), "requests") ?? 0i64
+        }
+        let entry = kiro_core.json_empty_obj()
+        if emails.index_of_opt(id) is .Some(ei) {
+            kiro_core.json_obj_set(mut entry, "email", kiro_core.json_str(emails.values_view()[ei].clone()))
+        } else {
+            kiro_core.json_obj_set(mut entry, "email", kiro_core.json_null())
+        }
+        kiro_core.json_obj_set(mut entry, "models", kiro_core.json_list(move models))
+        kiro_core.json_obj_set(mut entry, "totalTokens", kiro_core.json_i64(total))
+        kiro_core.json_obj_set(mut entry, "requests", kiro_core.json_i64(reqs))
+        kiro_core.json_obj_set(mut grouped, label, move entry)
+    }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "usage", move grouped)
+    json_response(200u16, root)
+}
+
+pub fn handle_dash_create_key(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if !(body is .Object { .. }) {
+        return detail_response(400u16, "Expected a JSON object")
+    }
+    let name = match kiro_core.json_get(body.clone(), "name") {
+        .None => "",
+        .Some(nv) if nv.is_null() => "",
+        .Some(nv) => match nv.as_str() {
+            .Some(s) => s,
+            .None => return detail_response(400u16, "name must be a string"),
+        },
+    }
+    let req_limit: Option<i64> = match kiro_core.json_get(body.clone(), "requestLimit") {
+        .Some(v) => match kiro_pool.parse_limit("requestLimit", v) {
+            .Ok(l) => l,
+            .Err(e) => return detail_response(400u16, e),
+        },
+        .None => .None,
+    }
+    let tok_limit: Option<i64> = match kiro_core.json_get(body.clone(), "tokenLimit") {
+        .Some(v) => match kiro_pool.parse_limit("tokenLimit", v) {
+            .Ok(l) => l,
+            .Err(e) => return detail_response(400u16, e),
+        },
+        .None => .None,
+    }
+    let allowed: Option<Vec<str>> = match kiro_core.json_get(body, "allowedModels") {
+        .Some(v) => match kiro_pool.parse_allowed_models(v) {
+            .Ok(m) => m,
+            .Err(e) => return detail_response(400u16, e),
+        },
+        .None => .None,
+    }
+    let limits = kiro_pool.KeyLimits { requests: req_limit, tokens: tok_limit }
+    match kiro_pool.create_data_api_key(app.store, app.api_keys, name, limits, allowed) {
+        .Ok((raw_key, meta)) => {
+            let resp_obj = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut resp_obj, "apiKey", kiro_core.json_str(raw_key))
+            kiro_core.json_obj_set(mut resp_obj, "metadata", move meta)
+            json_response(200u16, resp_obj)
+        },
+        .Err(_) => detail_response(500u16, "Could not create API key"),
+    }
+}
+
+pub fn handle_dash_patch_key(app: AppState, req: http.Request, key_id: str) -> http.Response needs { kiro_sqlite.Native } {
+    if key_id == kiro_pool.ROOT_KEY_ID {
+        return detail_response(400u16, "The environment root key is read-only")
+    }
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if !(body is .Object { .. }) {
+        return detail_response(400u16, "Expected a JSON object")
+    }
+    let patch = kiro_pool.KeyPatch {}
+    let has_any = false
+    let trimmed_name: Option<str> = .None
+    if kiro_core.json_get(body.clone(), "name") is .Some(nv) {
+        has_any = true
+        let s = match nv.as_str() {
+            .Some(v) => v,
+            .None => return detail_response(400u16, "name must be a string"),
+        }
+        let trimmed = kiro_core.str_trim(s)
+        if trimmed.is_empty() {
+            return detail_response(400u16, "name cannot be empty")
+        }
+        if trimmed.len() > 80u64 {
+            return detail_response(400u16, "name must be 80 characters or fewer")
+        }
+        trimmed_name = .Some(trimmed.clone())
+        patch.name = .Some(trimmed)
+    }
+    if kiro_core.json_get(body.clone(), "requestLimit") is .Some(rv) {
+        has_any = true
+        match kiro_pool.parse_limit("requestLimit", rv) {
+            .Ok(lim) => { patch.requests = .Some(lim) },
+            .Err(e) => return detail_response(400u16, e),
+        }
+    }
+    if kiro_core.json_get(body.clone(), "tokenLimit") is .Some(tv) {
+        has_any = true
+        match kiro_pool.parse_limit("tokenLimit", tv) {
+            .Ok(lim) => { patch.tokens = .Some(lim) },
+            .Err(e) => return detail_response(400u16, e),
+        }
+    }
+    if kiro_core.json_get(body, "allowedModels") is .Some(mv) {
+        has_any = true
+        match kiro_pool.parse_allowed_models(mv) {
+            .Ok(ms) => { patch.models = .Some(ms) },
+            .Err(e) => return detail_response(400u16, e),
+        }
+    }
+    if !has_any {
+        return detail_response(400u16, "Provide at least one field to update")
+    }
+    match kiro_pool.update_data_api_key(app.store, app.api_keys, key_id, patch) {
+        .Ok(true) => {
+            let obj = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(true))
+            kiro_core.json_obj_set(mut obj, "name", json_opt_str(trimmed_name))
+            json_response(200u16, obj)
+        },
+        .Ok(false) => detail_response(404u16, "API key not found"),
+        .Err(_) => detail_response(500u16, "Could not update API key"),
+    }
+}
+
+pub fn handle_dash_delete_key(app: AppState, key_id: str) -> http.Response needs { kiro_sqlite.Native } {
+    if key_id == kiro_pool.ROOT_KEY_ID {
+        return detail_response(400u16, "The environment root key is read-only")
+    }
+    if kiro_pool.delete_data_api_key(app.store, app.api_keys, key_id) {
+        let obj = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(true))
+        json_response(200u16, obj)
+    } else {
+        detail_response(404u16, "API key not found")
+    }
+}
+
+// ----- Overview -----------------------------------------------------------------------------
+
+pub fn handle_dash_overview(app: AppState) -> http.Response needs { kiro_sqlite.Native, std.sys.Clock } {
+    let _ = app.usage.flush(app.store)
+    let (requests_24h, successes_24h, avg_latency_ms) = kiro_pool.overview_24h_stats(app.store)
+    let total_accounts = app.pool.count()
+    let init_accounts = app.pool.initialized_count()
+    let model_cnt = app.pool.all_available_models().len()
+    let effective_models = if model_cnt == 0u64 { kiro_core.fallback_models().len() } else { model_cnt }
+    let uptime = (kiro_pool.now_f64() - app.started_at).to_i64()
+
+    let proxy_obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut proxy_obj, "status", kiro_core.json_str("healthy"))
+    kiro_core.json_obj_set(mut proxy_obj, "uptimeSeconds", kiro_core.json_i64(uptime))
+
+    let accts_obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut accts_obj, "total", kiro_core.json_u64(total_accounts))
+    kiro_core.json_obj_set(mut accts_obj, "initialized", kiro_core.json_u64(init_accounts))
+
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "proxy", move proxy_obj)
+    kiro_core.json_obj_set(mut obj, "version", app.updates.info_json())
+    kiro_core.json_obj_set(mut obj, "update", app.updates.installation_json())
+    kiro_core.json_obj_set(mut obj, "tokenHubDashboardUrl", json_opt_str(app.cfg.tokenhub_dashboard_url.clone()))
+    kiro_core.json_obj_set(mut obj, "requests24h", kiro_core.json_i64(requests_24h))
+    kiro_core.json_obj_set(mut obj, "successes24h", kiro_core.json_i64(successes_24h))
+    kiro_core.json_obj_set(mut obj, "averageLatencyMs", kiro_core.json_i64(avg_latency_ms))
+    kiro_core.json_obj_set(mut obj, "accounts", move accts_obj)
+    kiro_core.json_obj_set(mut obj, "models", kiro_core.json_u64(effective_models))
+    json_response(200u16, obj)
+}
+
+// ----- Accounts, Usage Refresh, Enable/Disable, Registration --------------------------------
+
+priv fn is_entry_enabled(entry: std.json.Value) -> bool {
+    kiro_core.json_get_bool(entry, "enabled") ?? true
+}
+
+priv fn is_direct_child_of_dir(account_id: str, canon_dir: str) -> bool {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(account_id)?)
+    } catch {
+        _ => .None
+    }
+    parent_opt == .Some(canon_dir.clone())
+}
+
+priv fn is_account_deletable(
+    app: AppState,
+    id: str,
+    entries: [std.json.Value],
+) -> bool needs { kiro_crypto.Native, std.sys.Fs } {
+    if app.pool.count() <= 1u64 {
+        return false
+    }
+    let home = app.store.home_dir()
+    let direct: i32 = 0i32
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone()
+        let kind = kiro_core.json_get_str(e.clone(), "type") ?? ""
+        if kind == "refresh_token" || kind == "internal" {
+            if kiro_pool.account_id_for_entry_with_home(e, home) == id {
+                direct += 1i32
+            }
+        } else if kind == "json" || kind == "sqlite" {
+            let raw_path = kiro_core.json_get_str(e.clone(), "path") ?? ""
+            let p = kiro_pool.canonicalize_path(raw_path, home)
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(p.clone())?) } catch { _ => .None }
+            let is_dir = match st_opt {
+                .Some(st) => st.kind == std.sys.FileKind.Dir,
+                .None => false,
+            }
+            if is_dir {
+                if is_direct_child_of_dir(id.clone(), p) {
+                    return false
+                }
+            } else if kiro_pool.account_id_for_entry_resolved(e, home) == id
+                || kiro_pool.account_id_for_entry_with_home(e, home) == id
+            {
+                direct += 1i32
+            }
+        }
+    }
+    direct == 1i32
+}
+
+pub fn handle_dash_accounts(app: AppState) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let entries = kiro_pool.load_account_sources(app.store)
+    let snapshots = match kiro_pool.load_runtime_state(app.store) {
+        .Some(doc) => kiro_core.json_get(doc, "accounts") ?? kiro_core.json_empty_obj(),
+        .None => kiro_core.json_empty_obj(),
+    }
+    let sessions = app.pool.session_counts()
+    let now = kiro_pool.now_f64()
+    let ids = app.pool.account_ids()
+    let views = Vec.new<std.json.Value>()
+
+    for aid in ids {
+        let h_opt = app.pool.get(aid.clone())
+        if move h_opt is .Some(h) {
+            let has_auth = h.auth.is_some()
+            h.release()
+            if app.pool.account_state(aid.clone()) is .Some(st) {
+                let (routing, eligible) = kiro_pool.routing_state(st.clone(), has_auth, now, app.cfg.clone())
+                let sess_count: i64 = match sessions.index_of_opt(aid.clone()) {
+                    .Some(si) => sessions.values_view()[si],
+                    .None => 0i64,
+                }
+                let cool: i64 = if st.last_failure_time > 0.0 && st.last_failure_time > now {
+                    (st.last_failure_time - now).to_i64()
+                } else {
+                    0i64
+                }
+                let o = kiro_core.json_empty_obj()
+                kiro_core.json_obj_set(mut o, "id", kiro_core.json_str(kiro_pool.account_label(aid.clone())))
+                kiro_core.json_obj_set(mut o, "deletable", kiro_core.json_bool(is_account_deletable(app, aid.clone(), entries.view_of())))
+                kiro_core.json_obj_set(mut o, "initialized", kiro_core.json_bool(has_auth))
+                kiro_core.json_obj_set(mut o, "routingState", kiro_core.json_str(routing))
+                kiro_core.json_obj_set(mut o, "eligibleInSeconds", kiro_core.json_i64(eligible))
+                kiro_core.json_obj_set(mut o, "failures", kiro_core.json_i64(st.failures))
+                if st.aws_login_issue_at > 0.0 {
+                    kiro_core.json_obj_set(mut o, "awsLoginIssueAt", kiro_core.json_f64(st.aws_login_issue_at))
+                } else {
+                    kiro_core.json_obj_set(mut o, "awsLoginIssueAt", kiro_core.json_null())
+                }
+                match st.aws_login_diagnostic {
+                    .Some(d) => kiro_core.json_obj_set(mut o, "awsLoginDiagnostic", d.as_json()),
+                    .None => kiro_core.json_obj_set(mut o, "awsLoginDiagnostic", kiro_core.json_null()),
+                }
+                kiro_core.json_obj_set(mut o, "cooldownSeconds", kiro_core.json_i64(cool))
+                kiro_core.json_obj_set(mut o, "modelsCachedAt", kiro_core.json_i64(st.models_cached_at.to_i64()))
+                kiro_core.json_obj_set(mut o, "requests", kiro_core.json_i64(st.stats.total))
+                kiro_core.json_obj_set(mut o, "successfulRequests", kiro_core.json_i64(st.stats.success))
+                kiro_core.json_obj_set(mut o, "failedRequests", kiro_core.json_i64(st.stats.failed))
+                match st.quota_headroom {
+                    .Some(h_val) => kiro_core.json_obj_set(mut o, "quotaHeadroom", kiro_core.json_f64(h_val)),
+                    .None => kiro_core.json_obj_set(mut o, "quotaHeadroom", kiro_core.json_null()),
+                }
+                if st.quota_resets_at > 0.0 {
+                    kiro_core.json_obj_set(mut o, "quotaResetsAt", kiro_core.json_f64(st.quota_resets_at))
+                } else {
+                    kiro_core.json_obj_set(mut o, "quotaResetsAt", kiro_core.json_null())
+                }
+                match st.quota_overage_enabled {
+                    .Some(ov) => kiro_core.json_obj_set(mut o, "quotaOverageEnabled", kiro_core.json_bool(ov)),
+                    .None => kiro_core.json_obj_set(mut o, "quotaOverageEnabled", kiro_core.json_null()),
+                }
+                kiro_core.json_obj_set(mut o, "sessions", kiro_core.json_i64(sess_count))
+                kiro_core.json_obj_set(mut o, "usage", kiro_pool.cached_usage(app.store, aid.clone()))
+                kiro_core.json_obj_set(mut o, "enabled", kiro_core.json_bool(true))
+                kiro_core.json_obj_set(mut o, "tier", json_opt_str(st.tier))
+                views.push(move o)
+            }
+        }
+    }
+
+    // Append disabled accounts from account_sources that are not live in the pool.
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone()
+        if is_entry_enabled(e.clone()) { continue }
+        let id = kiro_pool.account_id_for_entry_with_home(e, app.store.home_dir())
+        let is_live = false
+        for aid in ids {
+            if aid == id { is_live = true; break }
+        }
+        if is_live { continue }
+        let snap = kiro_core.json_get(snapshots.clone(), id.clone()) ?? kiro_core.json_empty_obj()
+        let stats = kiro_core.json_get(snap.clone(), "stats") ?? kiro_core.json_empty_obj()
+        let diag = kiro_core.json_get(snap.clone(), "aws_login_diagnostic") ?? kiro_core.json_null()
+        let issue_at = match kiro_core.json_get_f64(snap.clone(), "aws_login_issue_at") {
+            .Some(v) if v > 0.0 && diag is .Object { .. } => kiro_core.json_f64(v),
+            _ => kiro_core.json_null(),
+        }
+        let o = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut o, "id", kiro_core.json_str(kiro_pool.account_label(id.clone())))
+        kiro_core.json_obj_set(mut o, "initialized", kiro_core.json_bool(false))
+        kiro_core.json_obj_set(mut o, "routingState", kiro_core.json_str("disabled"))
+        kiro_core.json_obj_set(mut o, "eligibleInSeconds", kiro_core.json_i64(0i64))
+        kiro_core.json_obj_set(mut o, "awsLoginIssueAt", move issue_at)
+        kiro_core.json_obj_set(mut o, "awsLoginDiagnostic", move diag)
+        kiro_core.json_obj_set(mut o, "requests", kiro_core.json_i64(kiro_core.json_get_i64(stats.clone(), "total_requests") ?? 0i64))
+        kiro_core.json_obj_set(mut o, "successfulRequests", kiro_core.json_i64(kiro_core.json_get_i64(stats.clone(), "successful_requests") ?? 0i64))
+        kiro_core.json_obj_set(mut o, "failedRequests", kiro_core.json_i64(kiro_core.json_get_i64(stats, "failed_requests") ?? 0i64))
+        kiro_core.json_obj_set(mut o, "failures", kiro_core.json_i64(kiro_core.json_get_i64(snap.clone(), "failures") ?? 0i64))
+        kiro_core.json_obj_set(mut o, "cooldownSeconds", kiro_core.json_i64(0i64))
+        kiro_core.json_obj_set(mut o, "deletable", kiro_core.json_bool(true))
+        kiro_core.json_obj_set(mut o, "enabled", kiro_core.json_bool(false))
+        kiro_core.json_obj_set(mut o, "sessions", kiro_core.json_i64(kiro_core.json_get_i64(snap, "sessions") ?? 0i64))
+        kiro_core.json_obj_set(mut o, "usage", kiro_pool.cached_usage(app.store, id))
+        views.push(move o)
+    }
+
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "accounts", kiro_core.json_list(move views))
+    json_response(200u16, root)
+}
+
+priv fn apply_usage_weight(
+    app: AppState,
+    id: str,
+    login_identity_val: str,
+    u: std.json.Value,
+) needs { std.sys.Clock } {
+    let headroom: Option<f64> = match (
+        kiro_core.json_get_f64(u.clone(), "currentUsage"),
+        kiro_core.json_get_f64(u.clone(), "usageLimit"),
+    ) {
+        (.Some(c), .Some(l)) if l > 0.0 => {
+            let h = 1.0 - (c / l)
+            let clamped = if h < 0.0 { 0.0 } else if h > 1.0 { 1.0 } else { h }
+            .Some(clamped)
+        },
+        _ => .None,
+    }
+    let reset: Option<f64> = match kiro_core.json_get(u.clone(), "nextDateReset") {
+        .Some(nv) if nv.is_number() => match nv.as_f64() {
+            .Some(v) if v > 0.0 => .Some(v),
+            _ => .None,
+        },
+        .Some(.Str { value }) => match kiro_core.parse_f64(kiro_core.str_trim(value)) {
+            .Some(v) if v > 0.0 => .Some(v),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    let overage: Option<bool> = match kiro_core.json_get_str(u, "overageStatus") {
+        .Some(s) => {
+            let up = kiro_core.to_ascii_upper(kiro_core.str_trim(s))
+            if up == "ENABLED" { .Some(true) }
+            else if up == "DISABLED" { .Some(false) }
+            else { .None }
+        },
+        .None => .None,
+    }
+    app.pool.set_quota(id, login_identity_val, headroom, reset, overage)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Collapses ASCII whitespace and truncates on UTF-8 character boundaries (`src/routes_dashboard.rs:summarize_usage_error`).
+pub fn summarize_usage_error(e: str) -> str {
+    let collapsed = Vec.with_capacity<u8>(e.len())
+    let in_ws = true
+    for i in 0u64..e.len() {
+        let b = e.byte(i)
+        if is_ascii_ws(b) {
+            if !in_ws {
+                collapsed.push(' ')
+                in_ws = true
+            }
+        } else {
+            collapsed.push(b)
+            in_ws = false
+        }
+    }
+    let trimmed_len = collapsed.len()
+    while trimmed_len > 0u64 && collapsed[trimmed_len - 1u64] == ' ' {
+        trimmed_len -= 1u64
+    }
+    if trimmed_len == 0u64 {
+        return "usage query failed"
+    }
+    let clean_vec = Vec.with_capacity<u8>(trimmed_len)
+    for i in 0u64..trimmed_len {
+        clean_vec.push(collapsed[i])
+    }
+    let clean = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move clean_vec))
+
+    // Walk UTF-8 lead bytes (not continuation 0b10xxxxxx) to count scalar values safely.
+    let chars: u64 = 0u64
+    let cut_byte: u64 = clean.len()
+    for i in 0u64..clean.len() {
+        if (clean.byte(i) & 0xc0u8) != 0x80u8 {
+            if chars == 119u64 {
+                cut_byte = i
+            }
+            chars += 1u64
+        }
+    }
+    if chars <= 120u64 {
+        return clean
+    }
+    let end = cut_byte
+    while end > 0u64 && is_ascii_ws(clean.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    "${clean[0u64..end]}…"
+}
+
+/// Formats an upstream usage fetch error identically to `src/routes_dashboard.rs:640-648`.
+pub fn format_usage_error(e: str) -> str {
+    if kiro_core.str_contains(e.clone(), "management host answered") {
+        let parts = kiro_core.str_split_byte(kiro_core.str_trim(e), ' ')
+        let code = if !parts.is_empty() { parts[parts.len() - 1u64].clone() } else { "" }
+        return "upstream returned HTTP $code for the usage query"
+    }
+    summarize_usage_error(e)
+}
+
+pub fn refresh_account_usage(
+    app: AppState,
+    account_id: str,
+) -> std.json.Value needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let now = kiro_pool.now_i64()
+    let h_opt = app.pool.get(account_id.clone())
+    let h = match move h_opt {
+        .Some(v) => move v,
+        .None => {
+            let o = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut o, "updatedAt", kiro_core.json_i64(now))
+            kiro_core.json_obj_set(mut o, "error", kiro_core.json_str("account is not initialized"))
+            return o
+        },
+    }
+    let auth = match ensure_account_auth(app, h) {
+        .Ok(a) => move a,
+        .Err(_) => {
+            h.release()
+            let o = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut o, "updatedAt", kiro_core.json_i64(now))
+            kiro_core.json_obj_set(mut o, "error", kiro_core.json_str("account is not initialized"))
+            return o
+        },
+    }
+    h.release()
+    let login_id = match auth.login_identity() {
+        .Some(lid) => lid,
+        .None => {
+            auth.release()
+            let o = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut o, "updatedAt", kiro_core.json_i64(now))
+            kiro_core.json_obj_set(mut o, "error", kiro_core.json_str("account login identity is unavailable"))
+            return o
+        },
+    }
+    let stored_arn: Option<str> = match kiro_pool.load_internal_credential(app.store, account_id.clone()) {
+        .Some(doc) => match kiro_core.json_get_str(doc, "profileArn") {
+            .Some(s) if !kiro_core.str_trim(s).is_empty() => .Some(kiro_core.str_trim(s)),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let st_opt = Option.Some<kiro_pool.Store>(app.store.share())
+    let res = kiro_pool.fetch_account_usage(
+        auth,
+        app.http_pool,
+        stored_arn,
+        app.cfg.management_base_override.clone(),
+        st_opt,
+        app.cfg.token_refresh_threshold,
+    )
+    let still_current = auth.is_current_login(st_opt)
+    if move st_opt is .Some(sr) { sr.release() }
+    auth.release()
+    match res {
+        .Ok(u) if still_current => {
+            let saved = kiro_pool.save_account_usage(app.store, account_id.clone(), login_id.clone(), u.clone())
+            if !saved {
+                let o = kiro_core.json_empty_obj()
+                kiro_core.json_obj_set(mut o, "updatedAt", kiro_core.json_i64(now))
+                kiro_core.json_obj_set(mut o, "error", kiro_core.json_str("discarded usage for a replaced login"))
+                return o
+            }
+            apply_usage_weight(app, account_id.clone(), login_id.clone(), u.clone())
+            app.pool.set_subscription_type(
+                account_id,
+                login_id,
+                kiro_core.json_get_str(u.clone(), "subscriptionType"),
+            )
+            kiro_core.json_obj_set(mut u, "updatedAt", kiro_core.json_i64(now))
+            kiro_core.json_obj_set(mut u, "error", kiro_core.json_null())
+            u
+        },
+        .Ok(_) => {
+            let o = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut o, "updatedAt", kiro_core.json_i64(now))
+            kiro_core.json_obj_set(mut o, "error", kiro_core.json_str("discarded usage for a replaced login"))
+            o
+        },
+        .Err(err_msg) => {
+            let msg = format_usage_error(err_msg)
+            let _ = kiro_pool.save_account_usage_error(app.store, account_id.clone(), login_id.clone(), msg.clone())
+            app.pool.set_quota(account_id, login_id, .None, .None, .None)
+            let o = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut o, "updatedAt", kiro_core.json_i64(now))
+            kiro_core.json_obj_set(mut o, "error", kiro_core.json_str(msg))
+            o
+        },
+    }
+}
+
+pub fn refresh_all_usage(app: AppState) -> Vec<std.json.Value> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let ids = app.pool.account_ids()
+    let out = Vec.with_capacity<std.json.Value>(ids.len())
+    for aid in ids {
+        let needs_init = match app.pool.get(aid.clone()) {
+            .Some(h) => {
+                let none_auth = h.auth.is_none()
+                h.release()
+                none_auth
+            },
+            .None => false,
+        }
+        if needs_init {
+            let px_opt = Option.Some<kiro_pool.ProxyChain>(app.proxies.share())
+            let _ = app.pool.initialize_account(
+                app.store,
+                app.http_pool,
+                aid.clone(),
+                app.cfg.token_refresh_threshold,
+                app.cfg.management_base_override.clone(),
+                px_opt,
+            )
+            if move px_opt is .Some(px) { px.release() }
+        }
+        out.push(refresh_account_usage(app, aid))
+    }
+    out
+}
+
+pub fn handle_dash_refresh_usage(app: AppState) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let rows = refresh_all_usage(app)
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "accounts", kiro_core.json_list(move rows))
+    json_response(200u16, obj)
+}
+
+priv fn is_12_hex(s: str) -> bool {
+    if s.len() != 12u64 { return false }
+    for i in 0u64..12u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn resolve_direct_account(
+    app: AppState,
+    entries: [std.json.Value],
+    label: str,
+) -> Result<(str, u64), (u16, str)> needs { kiro_crypto.Native, std.sys.Fs } {
+    if !is_12_hex(label.clone()) {
+        return .Err((404u16, "Unknown account label"))
+    }
+    let home = app.store.home_dir()
+    let direct = std.Map.new<str, Vec<u64>>()
+    let dirs = Vec.new<str>()
+    let candidates = Vec.new<str>()
+    let pool_ids = app.pool.account_ids()
+    for pid in pool_ids { candidates.push(pid.clone()) }
+
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone()
+        let kind = kiro_core.json_get_str(e.clone(), "type") ?? ""
+        if kind == "refresh_token" || kind == "internal" {
+            let aid = kiro_pool.account_id_for_entry_with_home(e, home)
+            let idxs = match direct.remove(aid.clone()) {
+                .Some(v) => move v,
+                .None => Vec.new<u64>(),
+            }
+            idxs.push(i)
+            direct.insert(aid.clone(), move idxs)
+            candidates.push(aid)
+        } else if kind == "json" || kind == "sqlite" {
+            let raw_path = kiro_core.json_get_str(e.clone(), "path") ?? ""
+            let p = kiro_pool.canonicalize_path(raw_path, home)
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(p.clone())?) } catch { _ => .None }
+            let is_dir = match st_opt {
+                .Some(st) => st.kind == std.sys.FileKind.Dir,
+                .None => false,
+            }
+            if is_dir {
+                dirs.push(p)
+            } else {
+                let aid = kiro_pool.account_id_for_entry_resolved(e, home)
+                let idxs = match direct.remove(aid.clone()) {
+                    .Some(v) => move v,
+                    .None => Vec.new<u64>(),
+                }
+                idxs.push(i)
+                direct.insert(aid.clone(), move idxs)
+                candidates.push(aid)
+            }
+        }
+    }
+
+    let matching = Vec.new<str>()
+    for cid in candidates {
+        if kiro_pool.account_label(cid.clone()) == label {
+            let dup = false
+            for m in matching {
+                if m == cid { dup = true; break }
+            }
+            if !dup { matching.push(cid.clone()) }
+        }
+    }
+    if matching.len() != 1u64 {
+        return .Err((404u16, "Unknown account label"))
+    }
+    let id = matching[0u64].clone()
+    for d in dirs {
+        if is_direct_child_of_dir(id.clone(), d) {
+            return .Err((409u16, "Directory-backed accounts cannot be changed individually"))
+        }
+    }
+    match direct.index_of_opt(id.clone()) {
+        .Some(di) => {
+            let idxs = direct.values_view()[di]
+            if idxs.len() == 1u64 {
+                .Ok((id, idxs[0u64]))
+            } else if idxs.len() > 1u64 {
+                .Err((409u16, "Account has multiple direct credentials entries"))
+            } else {
+                .Err((404u16, "Unknown account label"))
+            }
+        },
+        .None => .Err((404u16, "Unknown account label")),
+    }
+}
+
+pub fn build_account_entry(payload: std.json.Value, home: str = "") -> Result<std.json.Value, str> needs { kiro_crypto.Native, std.sys.Fs } {
+    if !(payload is .Object { .. }) {
+        return .Err("Expected a JSON object")
+    }
+    let source = kiro_core.str_trim(kiro_core.json_get_str(payload.clone(), "type") ?? "")
+    let entry = if source == "internal" {
+        let id = kiro_core.str_trim(kiro_core.json_get_str(payload.clone(), "id") ?? "")
+        let cred_opt = kiro_core.json_get(payload.clone(), "credential")
+        let has_rt = match cred_opt.clone() {
+            .Some(c) => match kiro_core.json_get_str(c, "refreshToken") {
+                .Some(rt) => !rt.is_empty(),
+                .None => false,
+            },
+            .None => false,
+        }
+        if id.is_empty() || !has_rt {
+            return .Err("internal credentials are incomplete")
+        }
+        let o = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut o, "type", kiro_core.json_str("internal"))
+        kiro_core.json_obj_set(mut o, "id", kiro_core.json_str(id))
+        kiro_core.json_obj_set(mut o, "credential", cred_opt ?? kiro_core.json_empty_obj())
+        move o
+    } else if source == "refresh_token" {
+        let token = kiro_core.str_trim(kiro_core.json_get_str(payload.clone(), "refreshToken") ?? "")
+        if token.len() < 20u64 {
+            return .Err("refreshToken is required")
+        }
+        let digest = try { kiro_crypto.sha256_hex(token.clone())? } catch { e => return .Err(e.message) }
+        let short_hash = if digest.len() >= 16u64 { digest[0u64..16u64].clone() } else { digest }
+        let cred = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut cred, "refreshToken", kiro_core.json_str(token))
+        let o = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut o, "type", kiro_core.json_str("internal"))
+        kiro_core.json_obj_set(mut o, "id", kiro_core.json_str("refresh_token_$short_hash"))
+        kiro_core.json_obj_set(mut o, "credential", move cred)
+        move o
+    } else if source == "sqlite" || source == "json" {
+        let raw = kiro_core.str_trim(kiro_core.json_get_str(payload.clone(), "path") ?? "")
+        if raw.is_empty() {
+            return .Err("path is required")
+        }
+        let expanded = kiro_pool.expand_home_with(raw, home)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(expanded.clone())?) } catch { _ => .None }
+        let is_file = match st_opt {
+            .Some(st) => st.kind == std.sys.FileKind.File,
+            .None => false,
+        }
+        if !is_file {
+            let lbl = if source == "sqlite" { "SQLite" } else { "JSON" }
+            return .Err("$lbl credential file does not exist in the server filesystem")
+        }
+        let o = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut o, "type", kiro_core.json_str(source))
+        kiro_core.json_obj_set(mut o, "path", kiro_core.json_str(expanded))
+        move o
+    } else {
+        return .Err("type must be one of: internal, json, refresh_token, sqlite")
+    }
+
+    // Validate optional region / apiRegion / profileArn.
+    let pairs: [(str, str); 3] = [
+        ("profileArn", "profile_arn"),
+        ("region", "region"),
+        ("apiRegion", "api_region"),
+    ]
+    for pi in 0u64..3u64 {
+        let (field, key) = pairs[pi]
+        if kiro_core.json_get(payload.clone(), field.clone()) is .Some(val) && !val.is_null() {
+            let s = match val.as_str() {
+                .Some(st) => kiro_core.str_trim(st),
+                .None => return .Err("invalid $field: expected a string"),
+            }
+            if !s.is_empty() {
+                if field == "region" || field == "apiRegion" {
+                    if !kiro_core.validate_region(s.clone()) {
+                        return .Err("invalid $field: expected a lowercase AWS region such as us-east-1 or us-gov-west-1")
+                    }
+                } else {
+                    let arn_parts = kiro_core.str_split_byte(s.clone(), ':')
+                    if arn_parts.len() > 3u64 && !arn_parts[3u64].is_empty() {
+                        if !kiro_core.validate_region(arn_parts[3u64].clone()) {
+                            return .Err("invalid profile ARN region: expected a lowercase AWS region such as us-east-1 or us-gov-west-1")
+                        }
+                    }
+                }
+                kiro_core.json_obj_set(mut entry, key, kiro_core.json_str(s))
+            }
+        }
+    }
+
+    // Validate optional tier.
+    if kiro_core.json_get(payload.clone(), "tier") is .Some(tv) && !tv.is_null() {
+        let tier = match tv.as_str() {
+            .Some(s) => kiro_core.str_trim(s),
+            .None => return .Err("invalid tier: expected a string"),
+        }
+        if tier.is_empty() || tier.len() > 32u64 {
+            return .Err("invalid tier: expected a printable token of at most 32 characters")
+        }
+        for ti in 0u64..tier.len() {
+            let b = tier.byte(ti)
+            if b < 0x20u8 || b == 0x7fu8 {
+                return .Err("invalid tier: expected a printable token of at most 32 characters")
+            }
+        }
+        kiro_core.json_obj_set(mut entry, "tier", kiro_core.json_str(tier))
+    }
+
+    // Validate embedded credential region/profileArn.
+    if kiro_core.json_get(entry.clone(), "credential") is .Some(cred) {
+        if kiro_core.json_get(cred.clone(), "region") is .Some(rv) && !rv.is_null() {
+            let rs = match rv.as_str() {
+                .Some(s) => s,
+                .None => return .Err("invalid credential region: expected a string containing a lowercase AWS region"),
+            }
+            if !kiro_core.validate_region(rs) {
+                return .Err("invalid credential region: expected a lowercase AWS region")
+            }
+        }
+        if kiro_core.json_get(cred, "profileArn") is .Some(pv) && !pv.is_null() {
+            let ps = match pv.as_str() {
+                .Some(s) => s,
+                .None => return .Err("invalid profile ARN: expected a string"),
+            }
+            let parts = kiro_core.str_split_byte(ps, ':')
+            if parts.len() > 2u64 && parts[2u64] == "codewhisperer" {
+                if parts.len() <= 3u64 || parts[3u64].is_empty() {
+                    return .Err("invalid profile ARN region: expected a lowercase AWS region such as us-east-1 or us-gov-west-1")
+                }
+            }
+            if parts.len() > 3u64 && !parts[3u64].is_empty() {
+                if !kiro_core.validate_region(parts[3u64].clone()) {
+                    return .Err("invalid profile ARN region: expected a lowercase AWS region such as us-east-1 or us-gov-west-1")
+                }
+            }
+        }
+    }
+    .Ok(move entry)
+}
+
+priv fn register_account_from_body_locked(
+    app: AppState,
+    body: std.json.Value,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    if !(body is .Object { .. }) {
+        return detail_response(400u16, "Expected a JSON object")
+    }
+    let home = app.store.home_dir()
+    let requested = kiro_core.json_get_str(body.clone(), "type") ?? ""
+    // Support both Rust's strict typed payload and legacy Blood convenience payload (omitted type with credential/id).
+    let entry = if requested.is_empty() && (kiro_core.json_get(body.clone(), "credential").is_some() || kiro_core.json_get(body.clone(), "refreshToken").is_some()) {
+        let id = kiro_core.json_get_str(body.clone(), "id")
+            ?? (try { "acct-${kiro_crypto.uuid_v4_simple()?}" } catch { _ => "acct-blood" })
+        let cred = kiro_core.json_get(body.clone(), "credential") ?? body.clone()
+        let o = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut o, "type", kiro_core.json_str("internal"))
+        kiro_core.json_obj_set(mut o, "id", kiro_core.json_str(id))
+        kiro_core.json_obj_set(mut o, "credential", move cred)
+        move o
+    } else {
+        match build_account_entry(body.clone(), home) {
+            .Ok(e) => move e,
+            .Err(msg) => return detail_response(400u16, msg),
+        }
+    }
+
+    let id = kiro_pool.account_id_for_entry_resolved(entry.clone(), home)
+    if app.pool.get(id.clone()) is .Some(existing) {
+        existing.release()
+        return detail_response(400u16, "This credential source is already registered")
+    }
+    let entries = kiro_pool.load_account_sources(app.store)
+    for i in 0u64..entries.len() {
+        if kiro_pool.account_id_for_entry_resolved(entries[i].clone(), home) == id {
+            return detail_response(400u16, "This credential source is already registered")
+        }
+    }
+
+    // Validate auth construction upfront for json/sqlite/internal.
+    let kind = kiro_core.json_get_str(entry.clone(), "type") ?? "internal"
+    let aws_region = kiro_core.json_get_str(entry.clone(), "region") ?? kiro_core.REGION
+    if kind == "sqlite" || kind == "json" {
+        let src = if kind == "sqlite" {
+            kiro_pool.AuthSource.Sqlite { path: id.clone() }
+        } else {
+            kiro_pool.AuthSource.File { path: id.clone() }
+        }
+        match kiro_pool.KiroAuth.from_source(app.store, src, aws_region) {
+            .Ok(a) => a.release(),
+            .Err(e) => return detail_response(400u16, e.describe()),
+        }
+    } else {
+        let cred_doc = kiro_core.json_get(entry.clone(), "credential") ?? kiro_core.json_empty_obj()
+        match kiro_pool.KiroAuth.from_document(id.clone(), cred_doc) {
+            .Ok(a) => a.release(),
+            .Err(e) => return detail_response(400u16, e.describe()),
+        }
+    }
+
+    // Persist to account_sources, reload into pool, and run real initialization.
+    let entry_to_store = entry.clone()
+    if kiro_core.json_get(body.clone(), "models") is .Some(ms) {
+        kiro_core.json_obj_set(mut entry_to_store, "models", move ms)
+    }
+    entries.push(entry_to_store)
+    if kiro_pool.replace_account_sources(app.store, entries.view_of(), false) is .Err(e) {
+        return detail_response(500u16, "Account registration failed: $e")
+    }
+
+    app.pool.load_credentials(app.store)
+    let px_opt = Option.Some<kiro_pool.ProxyChain>(app.proxies.share())
+    let initialized = app.pool.initialize_account(
+        app.store,
+        app.http_pool,
+        id.clone(),
+        app.cfg.token_refresh_threshold,
+        app.cfg.management_base_override.clone(),
+        px_opt,
+    )
+    if move px_opt is .Some(px) { px.release() }
+    if !initialized {
+        if kiro_core.json_get(body, "models") is .Some(.List { items }) {
+            let m_entries = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                let item = items.get(i).clone()
+                if item.as_str() is .Some(ms) {
+                    let mo = kiro_core.json_empty_obj()
+                    kiro_core.json_obj_set(mut mo, "modelId", kiro_core.json_str(ms))
+                    m_entries.push(move mo)
+                } else {
+                    m_entries.push(move item)
+                }
+            }
+            let _ = app.pool.update_account_models(id.clone(), m_entries)
+        }
+    }
+    let _ = app.pool.save_state(app.store)
+    if initialized {
+        let _ = refresh_account_usage(app, id.clone())
+    }
+    let resp = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut resp, "accountId", kiro_core.json_str(kiro_pool.account_label(id.clone())))
+    kiro_core.json_obj_set(mut resp, "id", kiro_core.json_str(id))
+    kiro_core.json_obj_set(mut resp, "type", kiro_core.json_str(if requested.is_empty() { kind } else { requested }))
+    kiro_core.json_obj_set(mut resp, "initialized", kiro_core.json_bool(initialized))
+    json_response(200u16, resp)
+}
+
+priv fn register_account_from_body(
+    app: AppState,
+    body: std.json.Value,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    std.sync.Shared.with_mutex<i64, http.Response>(app.mutation_lock, |mut _guard| {
+        register_account_from_body_locked(app, body)
+    })
+}
+
+pub fn handle_dash_add_account(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    register_account_from_body(app, body)
+}
+
+priv fn delete_account_locked(
+    app: AppState,
+    raw_label: str,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let label = percent_decode(raw_label)
+    let entries = kiro_pool.load_account_sources(app.store)
+    let (id, idx) = match resolve_direct_account(app, entries.view_of(), label) {
+        .Ok(v) => v,
+        .Err((st, msg)) => return detail_response(st, msg),
+    }
+    let remaining = Vec.new<std.json.Value>()
+    for i in 0u64..entries.len() {
+        if i != idx {
+            remaining.push(entries[i].clone())
+        }
+    }
+    let live_ids = app.pool.account_ids()
+    let is_live = false
+    for lid in live_ids {
+        if lid == id { is_live = true; break }
+    }
+    if remaining.is_empty() || (is_live && live_ids.len() <= 1u64) {
+        return detail_response(409u16, "Cannot remove the last account")
+    }
+    app.pool.remove_account(id.clone())
+    let doc = app.pool.state_document_for_sources(app.store, remaining.view_of())
+    if kiro_pool.replace_account_sources(app.store, remaining.view_of(), false) is .Err(e) {
+        app.pool.reload_durable_state(app.store)
+        return detail_response(500u16, "Could not remove the account: $e")
+    }
+    if !kiro_pool.save_runtime_state(app.store, doc, false) {
+        app.pool.reload_durable_state(app.store)
+        return detail_response(500u16, "Could not remove the account: slot is not active writer")
+    }
+    let _ = kiro_pool.delete_account_telemetry(app.store, id)
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(true))
+    json_response(200u16, obj)
+}
+
+pub fn handle_dash_delete_account(
+    app: AppState,
+    raw_label: str,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    std.sync.Shared.with_mutex<i64, http.Response>(app.mutation_lock, |mut _guard| {
+        delete_account_locked(app, raw_label)
+    })
+}
+
+priv fn set_account_enabled_locked(
+    app: AppState,
+    enabled: bool,
+    raw_label: str,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let label = percent_decode(raw_label)
+    let entries = kiro_pool.load_account_sources(app.store)
+    let (id, idx) = match resolve_direct_account(app, entries.view_of(), label) {
+        .Ok(v) => v,
+        .Err((st, msg)) => return detail_response(st, msg),
+    }
+    if is_entry_enabled(entries[idx].clone()) == enabled {
+        let o = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut o, "accountId", kiro_core.json_str(id))
+        kiro_core.json_obj_set(mut o, "enabled", kiro_core.json_bool(enabled))
+        kiro_core.json_obj_set(mut o, "changed", kiro_core.json_bool(false))
+        return json_response(200u16, o)
+    }
+    if !enabled {
+        let other_enabled = false
+        for i in 0u64..entries.len() {
+            if i != idx && is_entry_enabled(entries[i].clone()) {
+                other_enabled = true
+                break
+            }
+        }
+        if !other_enabled {
+            return detail_response(409u16, "Cannot disable the last enabled account")
+        }
+    }
+    let updated = Vec.with_capacity<std.json.Value>(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone()
+        if i == idx {
+            kiro_core.json_obj_set(mut e, "enabled", kiro_core.json_bool(enabled))
+        }
+        updated.push(move e)
+    }
+    if !enabled {
+        app.set_data_plane_paused(true)
+        app.wait_for_data_plane_drain()
+    }
+    let resp = set_account_enabled_apply(app, id, enabled, updated.view_of())
+    if !enabled {
+        app.set_data_plane_paused(false)
+    }
+    resp
+}
+
+priv fn set_account_enabled_apply(
+    app: AppState,
+    id: str,
+    enabled: bool,
+    updated: [std.json.Value],
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let doc = if enabled {
+        app.pool.state_document()
+    } else {
+        let cur_doc = app.pool.state_document()
+        let sessions = app.pool.session_counts()
+        let sc: i64 = match sessions.index_of_opt(id.clone()) {
+            .Some(si) => sessions.values_view()[si],
+            .None => 0i64,
+        }
+        if kiro_core.json_get(cur_doc.clone(), "accounts") is .Some(accts_v) {
+            if kiro_core.json_get(accts_v.clone(), id.clone()) is .Some(snap_v) {
+                kiro_core.json_obj_set(mut snap_v, "sessions", kiro_core.json_i64(sc))
+                kiro_core.json_obj_set(mut accts_v, id.clone(), move snap_v)
+                kiro_core.json_obj_set(mut cur_doc, "accounts", move accts_v)
+            }
+        }
+        if !kiro_pool.save_runtime_state(app.store, cur_doc, false) {
+            return detail_response(500u16, "Could not preserve the account state")
+        }
+        app.pool.remove_account(id.clone())
+        app.pool.state_document_for_sources(app.store, updated)
+    }
+    if kiro_pool.replace_account_sources(app.store, updated, false) is .Err(e) {
+        app.pool.reload_durable_state(app.store)
+        hydrate_account_auths(app)
+        return detail_response(500u16, "Could not change the account: $e")
+    }
+    if !kiro_pool.save_runtime_state(app.store, doc, false) {
+        app.pool.reload_durable_state(app.store)
+        hydrate_account_auths(app)
+        return detail_response(500u16, "Could not change the account: slot is not active writer")
+    }
+    if enabled {
+        app.pool.load_credentials(app.store)
+        app.pool.restore_account_state(app.store, id.clone())
+        hydrate_account_auths(app)
+    }
+    let o = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut o, "accountId", kiro_core.json_str(id))
+    kiro_core.json_obj_set(mut o, "enabled", kiro_core.json_bool(enabled))
+    kiro_core.json_obj_set(mut o, "changed", kiro_core.json_bool(true))
+    json_response(200u16, o)
+}
+
+pub fn handle_dash_set_enabled(
+    app: AppState,
+    req: http.Request,
+    raw_label: str,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let enabled = match kiro_core.json_get_bool(body, "enabled") {
+        .Some(b) => b,
+        .None => return detail_response(400u16, "Expected {\"enabled\": true|false}"),
+    }
+    std.sync.Shared.with_mutex<i64, http.Response>(app.mutation_lock, |mut _guard| {
+        set_account_enabled_locked(app, enabled, raw_label)
+    })
+}
+
+// ----- Request Rate, Logs, Data, Model Costs, Prompt Filter ---------------------------------
+
+pub fn handle_dash_request_rate(app: AppState, req: http.Request) -> http.Response needs { kiro_crypto.Native, std.sys.Clock } {
+    let q = request_query_str(req)
+    let bucket_raw = match query_param(q.clone(), "bucket") {
+        .Some(s) => kiro_core.parse_i64(s) ?? 15i64,
+        .None => 15i64,
+    }
+    let bucket = if bucket_raw < 5i64 { 5i64 } else if bucket_raw > 300i64 { 300i64 } else { bucket_raw }
+    let window_raw = match query_param(q, "window") {
+        .Some(s) => kiro_core.parse_i64(s) ?? 900i64,
+        .None => 900i64,
+    }
+    let max_win = 6i64 * 60i64 * 60i64
+    let window = if window_raw < bucket { bucket } else if window_raw > max_win { max_win } else { window_raw }
+    json_response(200u16, app.pool.request_rate_series(window, bucket))
+}
+
+pub fn handle_dash_request_logs(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native } {
+    let q = request_query_str(req)
+    let limit = match query_param(q.clone(), "limit") {
+        .Some(s) => kiro_core.parse_i64(s) ?? 25i64,
+        .None => 25i64,
+    }
+    let offset = match query_param(q.clone(), "offset") {
+        .Some(s) => kiro_core.parse_i64(s) ?? 0i64,
+        .None => 0i64,
+    }
+    let model_filter: Option<str> = match query_param(q.clone(), "model") {
+        .Some(m) if !m.is_empty() => .Some(m),
+        _ => .None,
+    }
+    let oldest_first = match query_param(q, "order") {
+        .Some(o) => o == "oldest",
+        .None => false,
+    }
+    match kiro_pool.query_request_logs_page(app.store, limit, offset, model_filter, oldest_first) {
+        .Ok(page) => json_response(200u16, page),
+        .Err(_) => detail_response(500u16, "Could not read the request log"),
+    }
+}
+
+pub fn handle_dash_request_log_detail(app: AppState, raw_id: str) -> http.Response needs { kiro_sqlite.Native } {
+    let id = match kiro_core.parse_i64(percent_decode(raw_id)) {
+        .Some(v) => v,
+        .None => return detail_response(400u16, "Invalid request log id"),
+    }
+    match kiro_pool.request_log_detail(app.store, id) {
+        .Some(v) => json_response(200u16, v),
+        .None => detail_response(404u16, "Unknown request log"),
+    }
+}
+
+pub fn handle_dash_data_overview(app: AppState) -> http.Response needs { kiro_sqlite.Native, std.sys.Fs } {
+    let (logs, oldest) = kiro_pool.data_overview_counts(app.store)
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(app.store.db_path())?) } catch { _ => .None }
+    let db_bytes: u64 = match st_opt {
+        .Some(st) => st.len,
+        .None => 0u64,
+    }
+    let o = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut o, "requestLogs", kiro_core.json_i64(logs))
+    match oldest {
+        .Some(ts) => kiro_core.json_obj_set(mut o, "oldestLogAt", kiro_core.json_i64(ts)),
+        .None => kiro_core.json_obj_set(mut o, "oldestLogAt", kiro_core.json_null()),
+    }
+    kiro_core.json_obj_set(mut o, "retentionDays", kiro_core.json_i64(app.cfg.request_log_retention_days))
+    kiro_core.json_obj_set(mut o, "databaseBytes", kiro_core.json_u64(db_bytes))
+    json_response(200u16, o)
+}
+
+pub fn handle_dash_data_clear(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let scope = kiro_core.json_get_str(body, "scope") ?? ""
+    if scope != "logs" && scope != "usage" {
+        return detail_response(400u16, "scope must be \"logs\" or \"usage\"")
+    }
+    let affected = match kiro_pool.clear_data_scope(app.store, scope.clone()) {
+        .Ok(n) => n,
+        .Err(e) => return detail_response(500u16, e),
+    }
+    let o = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut o, "scope", kiro_core.json_str(scope))
+    kiro_core.json_obj_set(mut o, "affected", kiro_core.json_i64(affected))
+    json_response(200u16, o)
+}
+
+pub fn handle_dash_model_costs() -> http.Response {
+    let o = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut o, "baseline", kiro_core.json_str(kiro_core.BASELINE_MODEL))
+    kiro_core.json_obj_set(mut o, "models", kiro_core.json_list(kiro_core.model_costs_table()))
+    kiro_core.json_obj_set(mut o, "note", kiro_core.json_str("Relative to auto (1.0x). Actual credit use varies per request."))
+    json_response(200u16, o)
+}
+
+priv fn prompt_filter_view(app: AppState) -> std.json.Value {
+    let flags = app.settings.prompt_flags()
+    let o = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut o, "shortenTools", kiro_core.json_bool(flags.shorten_tools))
+    kiro_core.json_obj_set(mut o, "writeHint", kiro_core.json_bool(flags.write_hint))
+    kiro_core.json_obj_set(mut o, "shortenThreshold", kiro_core.json_u64(app.cfg.shorten_tool_threshold))
+    kiro_core.json_obj_set(
+        mut o,
+        "shortenNote",
+        kiro_core.json_str("Tool descriptions longer than the threshold keep their first paragraph and the lines naming a required parameter. No tool is removed and no schema is changed."),
+    )
+    let stats = app.prompt_filter.last_stats_json()
+    if stats is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0u64..n {
+            kiro_core.json_obj_set(mut o, keys.get(i).clone(), values.get(i).clone())
+        }
+    }
+    o
+}
+
+pub fn handle_dash_prompt_filter_get(app: AppState) -> http.Response {
+    json_response(200u16, prompt_filter_view(app))
+}
+
+pub fn handle_dash_prompt_filter_put(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let has_s = kiro_core.json_get(body.clone(), "shortenTools").is_some()
+    let has_w = kiro_core.json_get(body.clone(), "writeHint").is_some()
+    if !has_s && !has_w {
+        return detail_response(400u16, "Expected {\"shortenTools\": true|false, \"writeHint\": true|false}")
+    }
+    if kiro_core.json_get(body.clone(), "shortenTools") is .Some(v) {
+        let b = match v.as_bool() {
+            .Some(bv) => bv,
+            .None => return detail_response(400u16, "shortenTools must be a boolean"),
+        }
+        if app.settings.set_prompt_flag(app.store, "shorten_claude_tools", b) is .Err(e) {
+            return detail_response(500u16, "Could not persist the setting: $e")
+        }
+    }
+    if kiro_core.json_get(body, "writeHint") is .Some(v) {
+        let b = match v.as_bool() {
+            .Some(bv) => bv,
+            .None => return detail_response(400u16, "writeHint must be a boolean"),
+        }
+        if app.settings.set_prompt_flag(app.store, "claude_write_hint", b) is .Err(e) {
+            return detail_response(500u16, "Could not persist the setting: $e")
+        }
+    }
+    json_response(200u16, prompt_filter_view(app))
+}
+
+// ----- Endpoints, Probes, Tunables, Proxies, Concurrency, Models ----------------------------
+
+priv fn probe_region_for(app: AppState) -> str {
+    let h_opt = app.pool.first_initialized()
+    match move h_opt {
+        .Some(h) => {
+            let r = match h.auth {
+                .Some(a) => a.api_region(),
+                .None => "us-east-1",
+            }
+            h.release()
+            r
+        },
+        .None => "us-east-1",
+    }
+}
+
+pub fn handle_dash_endpoints_get(app: AppState) -> http.Response needs { std.sys.Clock } {
+    let aws_region = probe_region_for(app)
+    let ep_cfg = app.settings.endpoint_settings()
+    let now_ns = kiro_core.mono_ns()
+    let eps = kiro_pool.all_endpoints()
+    let avail = Vec.with_capacity<std.json.Value>(eps.len())
+    let cooldowns = kiro_core.json_empty_obj()
+    for ep in eps {
+        let u = match ep.url(aws_region.clone(), .None) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let o = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut o, "key", kiro_core.json_str(ep.key.clone()))
+        kiro_core.json_obj_set(mut o, "name", kiro_core.json_str(ep.name.clone()))
+        kiro_core.json_obj_set(mut o, "url", kiro_core.json_str(u))
+        avail.push(move o)
+        let rem = app.endpoints.cooldown_remaining(ep.key.clone(), now_ns)
+        let rem_i = (rem + 0.5).to_i64()
+        kiro_core.json_obj_set(mut cooldowns, ep.key.clone(), kiro_core.json_i64(rem_i))
+    }
+    let lat_map = app.endpoints.latency_snapshot()
+    let lat_val: std.json.Value = match lat_map.index_of_opt(aws_region.clone()) {
+        .Some(li) => lat_map.values_view()[li].as_json(),
+        .None => kiro_core.json_null(),
+    }
+    let range_list: Vec<std.json.Value> = [
+        kiro_core.json_i64(kiro_pool.PROBE_INTERVAL_MIN),
+        kiro_core.json_i64(kiro_pool.PROBE_INTERVAL_MAX),
+    ]
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "available", kiro_core.json_list(move avail))
+    kiro_core.json_obj_set(mut root, "settings", ep_cfg.as_json())
+    kiro_core.json_obj_set(mut root, "pingRepsMax", kiro_core.json_i64(kiro_pool.PING_REPS_MAX))
+    kiro_core.json_obj_set(mut root, "pingRepsDefault", kiro_core.json_i64(kiro_pool.PING_REPS_DEFAULT))
+    kiro_core.json_obj_set(mut root, "latency", move lat_val)
+    kiro_core.json_obj_set(mut root, "region", kiro_core.json_str(aws_region))
+    kiro_core.json_obj_set(mut root, "cooldowns", move cooldowns)
+    kiro_core.json_obj_set(mut root, "probeIntervalRange", kiro_core.json_list(move range_list))
+    json_response(200u16, root)
+}
+
+pub fn handle_dash_endpoints_put(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if !(body is .Object { .. }) {
+        return detail_response(400u16, "Expected a JSON object")
+    }
+    let active = app.settings.endpoint_settings()
+    let active_json = active.as_json()
+    let rotation = kiro_core.json_get(body.clone(), "rotation") ?? (kiro_core.json_get(active_json.clone(), "rotation") ?? kiro_core.json_bool(active.rotation))
+    let order = kiro_core.json_get(body.clone(), "order") ?? (kiro_core.json_get(active_json.clone(), "order") ?? kiro_core.json_empty_list())
+    let cooldown = kiro_core.json_get(body.clone(), "cooldownSeconds") ?? kiro_core.json_f64(active.cooldown_seconds)
+    let strategy = kiro_core.json_get(body.clone(), "strategy") ?? kiro_core.json_str(active.strategy)
+    let probe_model = kiro_core.json_get(body.clone(), "probeModel") ?? kiro_core.json_str(active.probe_model)
+    let interval = kiro_core.json_get(body, "probeIntervalMinutes") ?? kiro_core.json_i64(active.probe_interval_minutes)
+    // Separate validation (400) from SQLite persistence failures (500).
+    let base_ep = match kiro_pool.validate_endpoints(rotation.clone(), order.clone(), cooldown.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return detail_response(400u16, e),
+    }
+    if kiro_pool.validate_endpoint_extras(base_ep, strategy.clone(), probe_model.clone(), interval.clone()) is .Err(e) {
+        return detail_response(400u16, e)
+    }
+    match app.settings.update_endpoints(app.store, rotation, order, cooldown, strategy, probe_model, interval) {
+        .Ok(s) => {
+            let root = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut root, "settings", s.as_json())
+            json_response(200u16, root)
+        },
+        .Err(e) => detail_response(500u16, "Could not persist endpoint settings: $e"),
+    }
+}
+
+pub fn handle_dash_endpoints_test(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(_) => kiro_core.json_empty_obj(),
+    }
+    let model = kiro_core.json_get_str(body.clone(), "model")
+    let only = kiro_core.json_get_str(body, "only")
+    let proxy_url: Option<str> = {
+        let po = app.proxies.attempt_order(kiro_core.mono_ns())
+        if !po.is_empty() { .Some(po[0u64].clone()) } else { .None }
+    }
+    match kiro_pool.test_endpoint(
+        app.probe_lock,
+        app.pool,
+        app.http_pool,
+        app.settings,
+        app.store,
+        model,
+        only,
+        proxy_url,
+        app.cfg.upstream_base_override.clone(),
+    ) {
+        .Ok(v) => json_response(200u16, v),
+        .Err(pe) => detail_response(pe.status, pe.message),
+    }
+}
+
+pub fn handle_dash_endpoints_ping(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(_) => kiro_core.json_empty_obj(),
+    }
+    let reps: i64 = match kiro_core.json_get(body.clone(), "reps") {
+        .None => kiro_pool.PING_REPS_DEFAULT,
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n,
+            .None => match v.as_str() {
+                .Some(s) => match kiro_core.parse_i64(s) {
+                    .Some(n) => n,
+                    .None => return detail_response(400u16, "reps must be an integer"),
+                },
+                .None => return detail_response(400u16, "reps must be an integer"),
+            },
+        },
+    }
+    let model = kiro_core.json_get_str(body.clone(), "model")
+    let only = kiro_core.json_get_str(body, "only")
+    let proxy_url: Option<str> = {
+        let po = app.proxies.attempt_order(kiro_core.mono_ns())
+        if !po.is_empty() { .Some(po[0u64].clone()) } else { .None }
+    }
+    match kiro_pool.ping_endpoints(
+        app.probe_lock,
+        app.pool,
+        app.http_pool,
+        app.endpoints,
+        app.settings,
+        app.store,
+        reps,
+        model,
+        only,
+        proxy_url,
+        app.cfg.upstream_base_override.clone(),
+    ) {
+        .Ok(v) => json_response(200u16, v),
+        .Err(pe) => detail_response(pe.status, pe.message),
+    }
+}
+
+pub fn handle_dash_tunables_get(app: AppState) -> http.Response {
+    json_response(200u16, app.settings.tunables_snapshot())
+}
+
+priv fn parse_tunable_key(raw: str) -> Option<kiro_pool.TunableKey> {
+    if raw == "token_refresh_seconds" || raw == "tokenRefreshSeconds" { return .Some(kiro_pool.TunableKey.TokenRefreshSeconds) }
+    if raw == "load_balancing" || raw == "loadBalancing" { return .Some(kiro_pool.TunableKey.LoadBalancing) }
+    if raw == "max_concurrency" || raw == "maxConcurrency" { return .Some(kiro_pool.TunableKey.MaxConcurrency) }
+    if raw == "max_account_concurrency" || raw == "maxAccountConcurrency" { return .Some(kiro_pool.TunableKey.MaxAccountConcurrency) }
+    if raw == "queue_timeout_seconds" || raw == "queueTimeoutSeconds" { return .Some(kiro_pool.TunableKey.QueueTimeoutSeconds) }
+    .None
+}
+
+priv fn is_concurrency_tunable(tk: kiro_pool.TunableKey) -> bool {
+    tk == kiro_pool.TunableKey.MaxConcurrency
+        || tk == kiro_pool.TunableKey.MaxAccountConcurrency
+        || tk == kiro_pool.TunableKey.QueueTimeoutSeconds
+}
+
+priv fn sync_concurrency_gate(app: AppState) {
+    let t = app.settings.tunables()
+    app.concurrency.reconfigure(
+        t.max_concurrency.to_u64(),
+        t.max_account_concurrency.to_u64(),
+        t.queue_timeout_seconds,
+    )
+}
+
+pub fn handle_dash_tunables_put(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if !(body is .Object { .. }) {
+        return detail_response(400u16, "Expected a JSON object")
+    }
+    // Support legacy single-key `{key, value}` format as well as Rust's multi-field object.
+    if kiro_core.json_get_str(body.clone(), "key") is .Some(key_str) && kiro_core.json_get(body.clone(), "value").is_some() {
+        let tk = match parse_tunable_key(key_str) {
+            .Some(k) => k,
+            .None => return detail_response(400u16, "Unknown tunable key"),
+        }
+        let val = kiro_core.json_get(body, "value") ?? kiro_core.json_null()
+        if kiro_pool.coerce_tunable(tk, val.clone()) is .Err(e) {
+            return detail_response(400u16, e)
+        }
+        return match app.settings.set_tunable(app.store, tk, val) {
+            .Ok(()) => {
+                if is_concurrency_tunable(tk) {
+                    sync_concurrency_gate(app)
+                }
+                json_response(200u16, app.settings.tunables_snapshot())
+            },
+            .Err(e) => detail_response(500u16, "Could not persist the setting: $e"),
+        }
+    }
+    // Validate all supplied fields upfront (400) before persisting any (500 on SQLite error).
+    let keys = kiro_pool.all_tunable_keys()
+    let pending = Vec.new<(kiro_pool.TunableKey, std.json.Value)>()
+    for tk in keys {
+        if kiro_core.json_get(body.clone(), tk.api_key()) is .Some(val) {
+            if kiro_pool.coerce_tunable(tk, val.clone()) is .Err(e) {
+                return detail_response(400u16, e)
+            }
+            pending.push((tk, move val))
+        }
+    }
+    let conc_changed = false
+    for i in 0u64..pending.len() {
+        let tk = pending[i].0
+        let val = pending[i].1.clone()
+        if app.settings.set_tunable(app.store, tk, val) is .Err(e) {
+            return detail_response(500u16, "Could not persist the setting: $e")
+        }
+        if is_concurrency_tunable(tk) {
+            conc_changed = true
+        }
+    }
+    if conc_changed {
+        sync_concurrency_gate(app)
+    }
+    json_response(200u16, app.settings.tunables_snapshot())
+}
+
+pub fn handle_dash_proxies_get(app: AppState) -> http.Response needs { std.sys.Clock } {
+    let schemes = kiro_pool.proxy_schemes()
+    let s_json = Vec.with_capacity<std.json.Value>(schemes.len())
+    for sc in schemes { s_json.push(kiro_core.json_str(sc)) }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "proxies", kiro_core.json_list(app.proxies.status_json(kiro_core.mono_ns())))
+    kiro_core.json_obj_set(mut root, "schemes", kiro_core.json_list(move s_json))
+    kiro_core.json_obj_set(mut root, "cooldownSeconds", kiro_core.json_f64(60.0))
+    json_response(200u16, root)
+}
+
+pub fn handle_dash_proxies_put(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, std.sys.Clock } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let list = match kiro_core.json_get(body, "proxies") {
+        .Some(v) => v,
+        .None => return detail_response(400u16, "Expected {\"proxies\": [\"socks5://host:1080\", ...]}"),
+    }
+    if kiro_pool.validate_proxies(list.clone()) is .Err(e) {
+        return detail_response(400u16, e)
+    }
+    match app.proxies.set_proxies(app.store, list) {
+        .Ok(_) => {
+            let root = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut root, "proxies", kiro_core.json_list(app.proxies.status_json(kiro_core.mono_ns())))
+            json_response(200u16, root)
+        },
+        .Err(e) => detail_response(500u16, "Could not persist proxies: $e"),
+    }
+}
+
+pub fn handle_dash_concurrency_get(app: AppState) -> http.Response {
+    let t = app.settings.tunables()
+    json_response(
+        200u16,
+        app.concurrency.status_json(
+            t.max_concurrency.to_u64(),
+            t.max_account_concurrency.to_u64(),
+            t.queue_timeout_seconds,
+        ),
+    )
+}
+
+pub fn handle_dash_models_get(app: AppState) -> http.Response {
+    let models = app.pool.all_available_models()
+    if models.is_empty() {
+        let fbs = kiro_core.fallback_models()
+        for fb in fbs {
+            models.push(fb.model_id.clone())
+        }
+    }
+    let rows = Vec.with_capacity<std.json.Value>(models.len())
+    for m in models {
+        let o = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut o, "id", kiro_core.json_str(m.clone()))
+        kiro_core.json_obj_set(mut o, "listedAs", kiro_core.json_str(kiro_core.public_model_id(m.clone())))
+        kiro_core.json_obj_set(mut o, "key", kiro_core.json_str(kiro_core.listing_key(m.clone())))
+        kiro_core.json_obj_set(mut o, "listed", kiro_core.json_bool(app.settings.is_listed(m)))
+        rows.push(move o)
+    }
+    let unlisted = app.settings.unlisted_models()
+    let hidden_json = Vec.with_capacity<std.json.Value>(unlisted.len())
+    for h in unlisted { hidden_json.push(kiro_core.json_str(h)) }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "models", kiro_core.json_list(move rows))
+    kiro_core.json_obj_set(mut root, "hidden", kiro_core.json_list(move hidden_json))
+    json_response(200u16, root)
+}
+
+pub fn handle_dash_models_put(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let hidden = match kiro_core.json_get(body, "hidden") {
+        .Some(v) => v,
+        .None => return detail_response(400u16, "Expected {\"hidden\": [model ids]}"),
+    }
+    // Validate upfront (400) so SQLite persistence errors return 500.
+    match hidden.clone() {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items.get(i).as_str() {
+                    .Some(s) if !kiro_core.str_trim(s).is_empty() => {},
+                    _ => return detail_response(400u16, "hidden must be a list of model ids"),
+                }
+            }
+        },
+        _ => return detail_response(400u16, "hidden must be a list of model ids"),
+    }
+    match app.settings.set_unlisted_models(app.store, hidden) {
+        .Ok(v) => {
+            let list = Vec.with_capacity<std.json.Value>(v.len())
+            for s in v { list.push(kiro_core.json_str(s)) }
+            let root = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut root, "hidden", kiro_core.json_list(move list))
+            json_response(200u16, root)
+        },
+        .Err(e) => detail_response(500u16, "Could not persist hidden models: $e"),
+    }
+}
+
+priv struct ModelRefreshBatch {
+    queue: Vec<str>,
+    cursor: u64,
+    refreshed: i64,
+    failed: Vec<str>,
+}
+
+priv fn model_refresh_worker(
+    move app: AppState,
+    move batch: std.sync.Shared<std.sync.Mutex<ModelRefreshBatch>>,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let next_aid: Option<str> = std.sync.Shared.with_mutex<ModelRefreshBatch, Option<str>>(batch, |mut b| {
+            if b.cursor < b.queue.len() {
+                let id = b.queue[b.cursor].clone()
+                b.cursor += 1u64
+                .Some(id)
+            } else {
+                .None
+            }
+        })
+        let aid = match next_aid {
+            .Some(id) => id,
+            .None => break,
+        }
+        let ok = app.pool.force_refresh_models(
+            app.store,
+            app.http_pool,
+            aid.clone(),
+            app.cfg.token_refresh_threshold,
+            app.cfg.management_base_override.clone(),
+        )
+        let lbl = if ok { "" } else { kiro_pool.account_label(aid) }
+        std.sync.Shared.with_mutex<ModelRefreshBatch, ()>(batch, |mut b| {
+            if ok {
+                b.refreshed += 1i64
+            } else {
+                b.failed.push(lbl)
+            }
+        })
+    }
+    std.sync.Shared.release_mutex<ModelRefreshBatch>(move batch)
+    app.release()
+}
+
+pub fn handle_dash_models_refresh(app: AppState) -> http.Response needs {
+    std.tasks.Tasks,
+    kiro_sqlite.Native,
+    kiro_crypto.Native,
+    std.sys.Clock,
+    std.sys.Fs,
+} {
+    let ids = app.pool.account_ids()
+    let init_ids = Vec.new<str>()
+    for aid in ids {
+        let h_opt = app.pool.get(aid.clone())
+        let has_auth = match move h_opt {
+            .Some(h) => {
+                let ha = h.auth.is_some()
+                h.release()
+                ha
+            },
+            .None => false,
+        }
+        if has_auth {
+            init_ids.push(aid.clone())
+        }
+    }
+    let refreshed: i64 = 0i64
+    let failed = Vec.new<std.json.Value>()
+    if !init_ids.is_empty() {
+        let workers = std.num.min<u64>(8u64, init_ids.len())
+        let batch = std.sync.Shared.new_mutex<ModelRefreshBatch>(ModelRefreshBatch {
+            queue: move init_ids,
+            cursor: 0u64,
+            refreshed: 0i64,
+            failed: Vec.new<str>(),
+        })
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+                Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..workers {
+                let t = fork {
+                    model_refresh_worker(
+                        app.share(),
+                        std.sync.Shared.share<std.sync.Mutex<ModelRefreshBatch>>(batch),
+                    )
+                }
+                tasks.push_linear(move t)
+            }
+            tasks.drain_with(|move t| {
+                t.join_ok()
+            })
+        }
+        let (r_cnt, fail_lbls) = std.sync.Shared.with_mutex<ModelRefreshBatch, (i64, Vec<str>)>(batch, |mut b| {
+            (b.refreshed, b.failed.clone())
+        })
+        std.sync.Shared.release_mutex<ModelRefreshBatch>(move batch)
+        refreshed = r_cnt
+        for lbl in fail_lbls {
+            failed.push(kiro_core.json_str(lbl))
+        }
+    }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "refreshed", kiro_core.json_i64(refreshed))
+    kiro_core.json_obj_set(mut root, "failed", kiro_core.json_list(move failed))
+    kiro_core.json_obj_set(mut root, "models", kiro_core.json_u64(app.pool.all_available_models().len()))
+    json_response(200u16, root)
+}
+
+// ----- Blue/Green Handoff (`/_internal/handoff/*`) ------------------------------------------
+
+priv fn authorize_handoff(app: AppState, req: http.Request) -> Option<http.Response> needs { kiro_crypto.Native } {
+    let expected = app.cfg.handoff_secret.clone()
+    let raw_host = kiro_core.str_trim(req.header("host") ?? "")
+    let host = if kiro_core.strip_prefix(raw_host, "[").is_some() {
+        let inner = raw_host[1u64..raw_host.len()].clone()
+        match kiro_core.str_split_once_byte(inner, ']') {
+            .Some((h, _)) => h,
+            .None => inner,
+        }
+    } else {
+        match kiro_core.str_split_once_byte(raw_host, ':') {
+            .Some((h, _)) => h,
+            .None => raw_host,
+        }
+    }
+    let loopback = host == "127.0.0.1" || host == "localhost" || host == "::1"
+    let supplied = req.header("x-handoff-secret") ?? ""
+    if expected.is_empty() || !loopback || !kiro_crypto.ct_eq_str(supplied, expected) {
+        return .Some(detail_response(403u16, "handoff control is direct-slot only"))
+    }
+    .None
+}
+
+pub fn handle_handoff_quiesce(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    if authorize_handoff(app, req) is .Some(r) { return r }
+    app.set_quiesced(true)
+    app.wait_for_inflight_drain()
+    let _ = app.usage.flush(app.store)
+    if !app.pool.save_state(app.store) {
+        return detail_response(500u16, "Runtime state write skipped: this process is not the active writer")
+    }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "ready", kiro_core.json_bool(true))
+    kiro_core.json_obj_set(mut obj, "state", kiro_core.json_str("quiesced"))
+    json_response(200u16, obj)
+}
+
+pub fn hydrate_account_auths(
+    app: AppState,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let ids = app.pool.account_ids()
+    for aid in ids {
+        let h_opt = app.pool.get(aid.clone())
+        if move h_opt is .Some(h) {
+            if h.auth is .None {
+                let kind = kiro_core.json_get_str(h.config.clone(), "type") ?? "internal"
+                let src = if kind == "sqlite" {
+                    kiro_pool.AuthSource.Sqlite { path: h.id.clone() }
+                } else if kind == "json" {
+                    kiro_pool.AuthSource.File { path: h.id.clone() }
+                } else {
+                    kiro_pool.AuthSource.Internal { id: h.id.clone() }
+                }
+                if kiro_pool.KiroAuth.from_source(app.store, src, kiro_core.REGION) is .Ok(a) {
+                    let _ = app.pool.set_account_auth(h.id.clone(), move a)
+                }
+            }
+            h.release()
+        }
+    }
+}
+
+pub fn handle_handoff_activate(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    if authorize_handoff(app, req) is .Some(r) { return r }
+    if !kiro_pool.can_write_runtime_state(app.store) {
+        return detail_response(409u16, "slot does not own runtime state")
+    }
+    app.pool.reload_durable_state(app.store)
+    hydrate_account_auths(app)
+    app.set_quiesced(false)
+    app.trigger_activation_warmup()
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "ready", kiro_core.json_bool(true))
+    kiro_core.json_obj_set(mut obj, "state", kiro_core.json_str("active"))
+    json_response(200u16, obj)
+}
+
+pub fn handle_handoff_ready(app: AppState, req: http.Request) -> http.Response needs { kiro_crypto.Native } {
+    if authorize_handoff(app, req) is .Some(r) { return r }
+    if app.is_quiesced() || app.pool.count() == 0u64 {
+        return detail_response(503u16, "slot is not active")
+    }
+    if !app.pool.catalog_ready() {
+        return detail_response(503u16, "slot is active but no account has initialized yet")
+    }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "ready", kiro_core.json_bool(true))
+    kiro_core.json_obj_set(mut obj, "state", kiro_core.json_str("active"))
+    json_response(200u16, obj)
+}
+
+// ----- Internal Account Factory (`/_internal/accounts/*`) -----------------------------------
+
+priv fn authorize_registration(app: AppState, req: http.Request) -> Option<http.Response> needs { kiro_crypto.Native } {
+    let expected = app.cfg.handoff_secret.clone()
+    let supplied = req.header("x-handoff-secret") ?? ""
+    if expected.is_empty() || !kiro_crypto.ct_eq_str(supplied, expected) {
+        return .Some(detail_response(403u16, "account registration requires the handoff secret"))
+    }
+    .None
+}
+
+pub fn handle_internal_register_account(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    if authorize_registration(app, req) is .Some(r) { return r }
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    register_account_from_body(app, body)
+}
+
+pub fn handle_internal_account_quota(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native } {
+    if authorize_registration(app, req) is .Some(r) { return r }
+    let ids = app.pool.account_ids()
+    let out = Vec.new<std.json.Value>()
+    for aid in ids {
+        let u = kiro_pool.cached_usage(app.store, aid)
+        let email = match kiro_core.json_get_str(u.clone(), "email") {
+            .Some(e) if !e.is_empty() => e,
+            _ => continue,
+        }
+        if kiro_core.json_get(u.clone(), "error") is .Some(ev) && !ev.is_null() {
+            continue
+        }
+        let used = match kiro_core.json_get_f64(u.clone(), "currentUsage") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let limit = match kiro_core.json_get_f64(u.clone(), "usageLimit") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let observed = match kiro_core.json_get_i64(u.clone(), "updatedAt") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let resets_at: std.json.Value = match kiro_core.json_get(u.clone(), "nextDateReset") {
+            .Some(nv) if nv.is_number() => match nv.as_f64() {
+                .Some(f) => kiro_core.json_f64(f),
+                .None => kiro_core.json_null(),
+            },
+            .Some(.Str { value }) => match kiro_core.parse_f64(value) {
+                .Some(f) => kiro_core.json_f64(f),
+                .None => kiro_core.json_null(),
+            },
+            _ => kiro_core.json_null(),
+        }
+        let o = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut o, "email", kiro_core.json_str(email))
+        kiro_core.json_obj_set(mut o, "used", kiro_core.json_f64(used))
+        kiro_core.json_obj_set(mut o, "limit", kiro_core.json_f64(limit))
+        kiro_core.json_obj_set(mut o, "unit", kiro_core.json_get(u, "unit") ?? kiro_core.json_null())
+        kiro_core.json_obj_set(mut o, "resetsAt", move resets_at)
+        kiro_core.json_obj_set(mut o, "observedAt", kiro_core.json_i64(observed))
+        out.push(move o)
+    }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "accounts", kiro_core.json_list(move out))
+    json_response(200u16, root)
+}
+
+pub fn diagnostic_email_valid(email: str) -> bool {
+    if email.is_empty() || kiro_core.strip_prefix(email, ".").is_some() || kiro_core.str_contains(email, "..") {
+        return false
+    }
+    let (local, domain) = match kiro_core.str_split_once_byte(email, '@') {
+        .Some((l, d)) => (l, d),
+        .None => return false,
+    }
+    if local.is_empty() || domain.is_empty() || kiro_core.str_contains(domain, "@") {
+        return false
+    }
+    if local.byte(local.len() - 1u64) == '.' { return false }
+    for i in 0u64..local.len() {
+        let b = local.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '\'' || b == '+' || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    let labels = kiro_core.str_split_byte(domain, '.')
+    if labels.len() < 2u64 { return false }
+    for li in 0u64..labels.len() {
+        let lbl = labels[li]
+        if lbl.is_empty() { return false }
+        let first = lbl.byte(0u64)
+        let is_alnum0 = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+        if !is_alnum0 { return false }
+        for ci in 0u64..lbl.len() {
+            let b = lbl.byte(ci)
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok { return false }
+        }
+    }
+    let tld = labels[labels.len() - 1u64]
+    if tld.len() < 2u64 { return false }
+    for ti in 0u64..tld.len() {
+        let b = tld.byte(ti)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn handle_internal_login_diagnostics_get(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    if authorize_registration(app, req) is .Some(r) { return r }
+    if app.is_quiesced() {
+        return detail_response(503u16, "Gateway is quiesced for handoff")
+    }
+    let now = kiro_pool.now_f64()
+    let ids = app.pool.account_ids()
+    let out = Vec.new<std.json.Value>()
+    for aid in ids {
+        if out.len() >= 50u64 { break }
+        if kiro_core.strip_prefix(aid, "tokenhub-").is_none() { continue }
+        let st = match app.pool.account_state(aid.clone()) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let needs_diag = st.auth_dead_until > now || st.suspended_until > now || st.aws_login_issue_at > 0.0
+        if !needs_diag { continue }
+        let checked_at = match st.aws_login_diagnostic {
+            .Some(d) => d.checked_at,
+            .None => 0.0,
+        }
+        let delay = match st.aws_login_diagnostic {
+            .Some(d) if d.result == kiro_pool.AwsLoginResult.Inconclusive => 3600.0,
+            _ => 21_600.0,
+        }
+        if checked_at > 0.0 && checked_at + delay > now { continue }
+        let ident = match st.login_identity {
+            .Some(id_str) => id_str,
+            .None => continue,
+        }
+        if kiro_pool.login_identity(app.store, aid.clone()) != .Some(ident.clone()) { continue }
+        let usage = kiro_pool.cached_usage(app.store, aid.clone())
+        let email = kiro_core.str_trim(kiro_core.json_get_str(usage, "email") ?? "")
+        if !diagnostic_email_valid(email.clone()) { continue }
+        let o = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut o, "id", kiro_core.json_str(aid))
+        kiro_core.json_obj_set(mut o, "email", kiro_core.json_str(email))
+        kiro_core.json_obj_set(mut o, "loginIdentity", kiro_core.json_str(ident))
+        kiro_core.json_obj_set(mut o, "previousCheckedAt", kiro_core.json_f64(checked_at))
+        out.push(move o)
+    }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "accounts", kiro_core.json_list(move out))
+    json_response(200u16, root)
+}
+
+pub fn handle_internal_login_diagnostics_post(app: AppState, req: http.Request) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    if authorize_registration(app, req) is .Some(r) { return r }
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    // Enforce serde(deny_unknown_fields) parity with `src/routes_dashboard.rs`.
+    match body.clone() {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i).clone()
+                if k != "id" && k != "loginIdentity" && k != "previousCheckedAt" && k != "result" {
+                    return detail_response(400u16, "Expected an account-bound AWS login diagnostic result")
+                }
+            }
+        },
+        _ => return detail_response(400u16, "Expected an account-bound AWS login diagnostic result"),
+    }
+    let id = match kiro_core.json_get_str(body.clone(), "id") {
+        .Some(s) => s,
+        .None => return detail_response(400u16, "Expected an account-bound AWS login diagnostic result"),
+    }
+    let login_id = match kiro_core.json_get_str(body.clone(), "loginIdentity") {
+        .Some(s) => s,
+        .None => return detail_response(400u16, "Expected an account-bound AWS login diagnostic result"),
+    }
+    let prev_checked = match kiro_core.json_get_f64(body.clone(), "previousCheckedAt") {
+        .Some(v) => v,
+        .None => return detail_response(400u16, "Expected an account-bound AWS login diagnostic result"),
+    }
+    let result_raw = match kiro_core.json_get_str(body, "result") {
+        .Some(s) => s,
+        .None => return detail_response(400u16, "Expected an account-bound AWS login diagnostic result"),
+    }
+    let result = match kiro_pool.parse_aws_login_result(result_raw) {
+        .Some(r) => r,
+        .None => return detail_response(400u16, "Expected an account-bound AWS login diagnostic result"),
+    }
+    if kiro_core.strip_prefix(id, "tokenhub-").is_none() || prev_checked < 0.0 {
+        return detail_response(400u16, "Invalid login diagnostic binding")
+    }
+    if kiro_pool.login_identity(app.store, id.clone()) != .Some(login_id.clone()) {
+        return detail_response(409u16, "Account login changed during diagnosis")
+    }
+    let (prev_issue_at, prev_diag) = match app.pool.apply_login_diagnostic(id.clone(), login_id, prev_checked, result) {
+        .Ok(prev) => prev,
+        .Err(msg) => return detail_response(409u16, msg),
+    }
+    if !app.pool.save_state(app.store) {
+        app.pool.rollback_login_diagnostic(id, prev_issue_at, prev_diag)
+        return detail_response(500u16, "Could not save the AWS login diagnostic")
+    }
+    let o = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut o, "ok", kiro_core.json_bool(true))
+    json_response(200u16, o)
+}
+
+// ----- Unit Tests ---------------------------------------------------------------------------
+
+test "dashboard cookie rust parity" {
+    provide { std.sys.Host, kiro_crypto.Native } {
+        let cfg = kiro_core.Config.from_env()
+        cfg.dashboard_password = "super-secret-password"
+        let now_s = 1_700_000_000i64
+        let tok = match mint_dashboard_cookie(cfg.clone(), now_s) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; "" },
+        }
+        // Format: `{expires}.{base64url_nopad}`
+        let (exp_part, sig_part) = match kiro_core.str_split_once_byte(tok.clone(), '.') {
+            .Some((a, b)) => (a, b),
+            .None => { assert false; ("", "") },
+        }
+        assert exp_part == "${now_s + DASHBOARD_SESSION_TTL_SECS}"
+        assert sig_part.len() == 43u64
+        assert verify_dashboard_cookie(cfg.clone(), tok.clone(), now_s)
+        assert !verify_dashboard_cookie(cfg.clone(), tok.clone(), now_s + DASHBOARD_SESSION_TTL_SECS)
+        let wrong_cfg = cfg.clone()
+        wrong_cfg.dashboard_password = "wrong-password"
+        assert !verify_dashboard_cookie(wrong_cfg, tok, now_s)
+    }
+}
+
+test "dashboard sec-fetch-site rejects cross and same site" {
+    assert is_cross_site_headers(.Some("cross-site"), .None, .None, .None)
+    assert is_cross_site_headers(.Some("same-site"), .None, .None, .None)
+    assert !is_cross_site_headers(.Some("same-origin"), .None, .None, .None)
+    assert !is_cross_site_headers(.Some("none"), .None, .None, .None)
+    assert is_cross_site_headers(.None, .Some("https://evil.example"), .Some("127.0.0.1:8000"), .None)
+    assert !is_cross_site_headers(.None, .Some("https://dash.internal"), .Some("127.0.0.1:8000"), .Some("dash.internal"))
+}
+
+test "diagnostic email validation" {
+    assert diagnostic_email_valid("user+tag@example.com")
+    assert !diagnostic_email_valid(".leading@example.com")
+    assert !diagnostic_email_valid("bad..dots@example.com")
+    assert !diagnostic_email_valid("missing-tld@localhost")
+}
+
+test "usage error formatting and UTF-8 safe truncation" {
+    assert format_usage_error("management host answered 502") == "upstream returned HTTP 502 for the usage query"
+    assert summarize_usage_error("   \n\t  ") == "usage query failed"
+    assert summarize_usage_error("bad\n\t  gateway   error") == "bad gateway error"
+    // Multi-byte UTF-8 characters (Korean Hangul, 3 bytes each) must truncate on char boundaries.
+    let long_ko = "가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하"
+    let trunc = summarize_usage_error(long_ko)
+    assert kiro_core.strip_suffix(trunc, "…").is_some()
+}

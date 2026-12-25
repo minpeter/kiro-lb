@@ -1,0 +1,463 @@
+/// Generation endpoints, latency-based ordering, affinity, and cooldown backoff (`src/upstream/endpoints.rs`).
+///
+/// Mirrors Kiro CLI 3.6.2 classic engine identity: `aws-sdk-rust` user agents, `origin: KIRO_CLI`,
+/// `AmazonCodeWhispererStreamingService.GenerateAssistantResponse`, and zero IDE markers.
+/// Nothing is ever removed from the attempt order: a cooldown only moves an endpoint to the back.
+namespace kiro_pool
+
+pub const ENDPOINT_FASTEST: str = "fastest"
+pub const ENDPOINT_ORDERED: str = "ordered"
+pub const ENDPOINT_LEAD_MARGIN: f64 = 0.85
+pub const ENDPOINT_MAX_BACKOFF_SECONDS: f64 = 600.0
+pub const ENDPOINT_LATENCY_SETTING: str = "endpoint_latency"
+
+pub struct KiroEndpoint {
+    pub key: str,
+    pub name: str,
+    pub url_template: str,
+    pub amz_target: Option<str>,
+    pub content_type: str,
+    pub api_label: Option<str>,
+}
+
+pub fn all_endpoints() -> Vec<KiroEndpoint> {
+    let out = Vec.new<KiroEndpoint>()
+    out.push(KiroEndpoint {
+        key: "runtime",
+        name: "Kiro Runtime",
+        url_template: "https://runtime.{region}.kiro.dev/",
+        amz_target: .Some(kiro_core.GENERATE_TARGET),
+        content_type: "application/x-amz-json-1.0",
+        api_label: .Some(kiro_core.RUNTIME_API),
+    })
+    out.push(KiroEndpoint {
+        key: "codewhisperer",
+        name: "CodeWhisperer",
+        url_template: "https://codewhisperer.{region}.amazonaws.com/generateAssistantResponse",
+        amz_target: .Some(kiro_core.GENERATE_TARGET),
+        content_type: "application/x-amz-json-1.0",
+        api_label: .None,
+    })
+    out.push(KiroEndpoint {
+        key: "amazonq",
+        name: "AmazonQ",
+        url_template: "https://q.{region}.amazonaws.com/generateAssistantResponse",
+        amz_target: .Some("AmazonQDeveloperStreamingService.SendMessage"),
+        content_type: "application/x-amz-json-1.0",
+        api_label: .None,
+    })
+    out
+}
+
+pub fn endpoint_by_key(key: str) -> Option<KiroEndpoint> {
+    for ep in all_endpoints() {
+        if ep.key == key {
+            return .Some(ep.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves the generation URL for `ep` in `aws_region`, honoring an optional `override_base` (for tests).
+pub fn KiroEndpoint.url(
+    ep: KiroEndpoint,
+    aws_region: str,
+    override_base: Option<str> = .None,
+) -> Result<str, str> {
+    if override_base is .Some(base) && !base.is_empty() {
+        return .Ok(base.clone())
+    }
+    if !kiro_core.validate_region(aws_region) {
+        return .Err("invalid region: $aws_region")
+    }
+    .Ok(kiro_core.str_replace_all(ep.url_template, "{region}", aws_region))
+}
+
+/// Returns endpoint-specific header overrides matching Kiro CLI 3.6.2 (no IDE attribution).
+pub fn KiroEndpoint.header_overrides(ep: KiroEndpoint) -> Vec<kiro_core.HeaderPair> {
+    let out = Vec.new<kiro_core.HeaderPair>()
+    out.push(kiro_core.HeaderPair { name: "Content-Type", value: ep.content_type.clone() })
+    if ep.amz_target is .Some(t) {
+        out.push(kiro_core.HeaderPair { name: "x-amz-target", value: t.clone() })
+    }
+    if ep.api_label is .Some(label) {
+        out.push(kiro_core.HeaderPair { name: "User-Agent", value: kiro_core.cli_user_agent(label) })
+        out.push(kiro_core.HeaderPair { name: "x-amz-user-agent", value: kiro_core.cli_short_user_agent(label) })
+    }
+    out
+}
+
+pub struct RegionLatency {
+    pub medians: std.Map<str, f64>,
+    pub leader: Option<str> = .None,
+    pub measured_at: f64 = 0.0,
+    pub model: Option<str> = .None,
+}
+
+pub fn RegionLatency.empty() -> RegionLatency {
+    RegionLatency {
+        medians: std.Map.new<str, f64>(),
+        leader: .None,
+        measured_at: 0.0,
+        model: .None,
+    }
+}
+
+pub fn RegionLatency.as_json(r: RegionLatency) -> std.json.Value {
+    let meds = kiro_core.json_empty_obj()
+    let ks = r.medians.keys_view()
+    let vs = r.medians.values_view()
+    for i in 0u64..ks.len() {
+        kiro_core.json_obj_set(mut meds, ks[i], kiro_core.json_f64(vs[i]))
+    }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "medians", move meds)
+    match r.leader {
+        .Some(l) => kiro_core.json_obj_set(mut obj, "leader", kiro_core.json_str(l)),
+        .None => kiro_core.json_obj_set(mut obj, "leader", kiro_core.json_null()),
+    }
+    kiro_core.json_obj_set(mut obj, "measured_at", kiro_core.json_f64(r.measured_at))
+    match r.model {
+        .Some(m) => kiro_core.json_obj_set(mut obj, "model", kiro_core.json_str(m)),
+        .None => kiro_core.json_obj_set(mut obj, "model", kiro_core.json_null()),
+    }
+    obj
+}
+
+priv fn ep_parse_region_latency(v: std.json.Value) -> RegionLatency {
+    let out = RegionLatency.empty()
+    if kiro_core.json_get(v.clone(), "medians") is .Some(mv) {
+        if mv is .Object { keys, values } {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                if values.get(i).as_f64() is .Some(ms) && std.f64.is_finite(ms) {
+                    out.medians.insert(keys.get(i).clone(), ms)
+                }
+            }
+        }
+    }
+    out.leader = kiro_core.json_get_str(v.clone(), "leader")
+    out.measured_at = kiro_core.json_get_f64(v.clone(), "measured_at") ?? 0.0
+    out.model = kiro_core.json_get_str(v, "model")
+    out
+}
+
+priv struct EndpointRouterState {
+    affinity: std.Map<str, str>,
+    cooldown_until_ns: std.Map<str, u64>,
+    failure_streak: std.Map<str, u32>,
+    latency: std.Map<str, RegionLatency>,
+    generations: u64,
+}
+
+/// Thread-safe endpoint rotation, affinity, backoff cooldown, and latency tracker.
+pub struct EndpointRouter {
+    priv inner: std.sync.Shared<std.sync.Mutex<EndpointRouterState>>,
+}
+
+pub fn EndpointRouter.new() -> EndpointRouter {
+    let st = EndpointRouterState {
+        affinity: std.Map.new<str, str>(),
+        cooldown_until_ns: std.Map.new<str, u64>(),
+        failure_streak: std.Map.new<str, u32>(),
+        latency: std.Map.new<str, RegionLatency>(),
+        generations: 0u64,
+    }
+    EndpointRouter {
+        inner: std.sync.Shared.new_mutex<EndpointRouterState>(move st),
+    }
+}
+
+pub fn EndpointRouter.share(r: EndpointRouter) -> EndpointRouter {
+    EndpointRouter {
+        inner: std.sync.Shared.share<std.sync.Mutex<EndpointRouterState>>(r.inner),
+    }
+}
+
+pub fn EndpointRouter.release(move r: EndpointRouter) {
+    let EndpointRouter { inner } = move r
+    std.sync.Shared.release_mutex<EndpointRouterState>(move inner)
+}
+
+pub fn EndpointRouter.note_generation(r: EndpointRouter) {
+    std.sync.Shared.with_mutex<EndpointRouterState, ()>(r.inner, |mut st| {
+        st.generations += 1u64
+    })
+}
+
+pub fn EndpointRouter.generations(r: EndpointRouter) -> u64 {
+    std.sync.Shared.with_mutex<EndpointRouterState, u64>(r.inner, |mut st| { st.generations })
+}
+
+pub fn EndpointRouter.load_latency(r: EndpointRouter, store: Store) needs { kiro_sqlite.Native } {
+    let loaded = std.Map.new<str, RegionLatency>()
+    if load_setting(store, ENDPOINT_LATENCY_SETTING) is .Some(v) {
+        if v is .Object { keys, values } {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                loaded.insert(keys.get(i).clone(), ep_parse_region_latency(values.get(i).clone()))
+            }
+        }
+    }
+    std.sync.Shared.with_mutex<EndpointRouterState, ()>(r.inner, |mut st| {
+        st.latency = move loaded
+    })
+}
+
+pub fn EndpointRouter.latency_snapshot(r: EndpointRouter) -> std.Map<str, RegionLatency> {
+    std.sync.Shared.with_mutex<EndpointRouterState, std.Map<str, RegionLatency>>(r.inner, |mut st| {
+        st.latency.clone()
+    })
+}
+
+pub fn EndpointRouter.record_latency(
+    r: EndpointRouter,
+    store: Store,
+    aws_region: str,
+    model: str,
+    medians: [(str, f64)],
+) needs { kiro_sqlite.Native, std.sys.Clock } {
+    if medians.is_empty() {
+        return
+    }
+    let now = now_f64()
+    let snap = std.sync.Shared.with_mutex<EndpointRouterState, std.Map<str, RegionLatency>>(r.inner, |mut st| {
+        let rl: RegionLatency = match st.latency.index_of_opt(aws_region) {
+            .Some(idx) => st.latency.values_view()[idx].clone(),
+            .None => RegionLatency.empty(),
+        }
+        let next_meds = std.Map.new<str, f64>()
+        let best_key: Option<str> = .None
+        let best_ms: f64 = 1e300
+        for i in 0u64..medians.len() {
+            let k = medians[i].0.clone()
+            let ms = medians[i].1
+            next_meds.insert(k.clone(), ms)
+            if best_key is .None || ms < best_ms {
+                best_key = .Some(k)
+                best_ms = ms
+            }
+        }
+        rl.medians = move next_meds
+        rl.measured_at = now
+        rl.model = .Some(model.clone())
+        let next_leader: Option<str> = match (rl.leader.clone(), best_key) {
+            (_, .None) => .None,
+            (.Some(prev_l), .Some(bk)) => match rl.medians.index_of_opt(prev_l) {
+                .Some(idx) => {
+                    let lm = rl.medians.values_view()[idx]
+                    if best_ms >= lm * ENDPOINT_LEAD_MARGIN { .Some(prev_l) } else { .Some(bk) }
+                },
+                .None => .Some(bk),
+            },
+            (.None, .Some(bk)) => .Some(bk),
+        }
+        rl.leader = next_leader
+        st.latency.insert(aws_region.clone(), move rl)
+        st.latency.clone()
+    })
+    let root = kiro_core.json_empty_obj()
+    let ks = snap.keys_view()
+    let vs = snap.values_view()
+    for i in 0u64..ks.len() {
+        kiro_core.json_obj_set(mut root, ks[i], vs[i].as_json())
+    }
+    let _ = save_setting(store, ENDPOINT_LATENCY_SETTING, root)
+}
+
+/// Orders `order` by lowest measured median latency for `aws_region`, keeping the hysteresis `leader` first.
+pub fn EndpointRouter.fastest_order(
+    r: EndpointRouter,
+    aws_region: str,
+    order: [str],
+) -> Vec<str> {
+    let rl: RegionLatency = std.sync.Shared.with_mutex<EndpointRouterState, RegionLatency>(r.inner, |mut st| {
+        match st.latency.index_of_opt(aws_region) {
+            .Some(idx) => st.latency.values_view()[idx].clone(),
+            .None => RegionLatency.empty(),
+        }
+    })
+    let ranked = Vec.with_capacity<str>(order.len())
+    for i in 0u64..order.len() {
+        ranked.push(order[i].clone())
+    }
+    // Insertion sort by median latency (unknown -> 1e300).
+    let i: u64 = 1u64
+    while i < ranked.len() {
+        let cur = ranked[i].clone()
+        let cur_ms: f64 = match rl.medians.index_of_opt(cur) {
+            .Some(idx) => rl.medians.values_view()[idx],
+            .None => 1e300,
+        }
+        let j = i
+        while j > 0u64 {
+            let prev = ranked[j - 1u64]
+            let prev_ms: f64 = match rl.medians.index_of_opt(prev) {
+                .Some(idx) => rl.medians.values_view()[idx],
+                .None => 1e300,
+            }
+            if prev_ms <= cur_ms { break }
+            ranked[j] = prev.clone()
+            j -= 1u64
+        }
+        ranked[j] = cur
+        i += 1u64
+    }
+    if rl.leader is .Some(l) && vec_contains_str(ranked.clone(), l) {
+        let promoted = Vec.with_capacity<str>(ranked.len())
+        promoted.push(l.clone())
+        for x in ranked {
+            if x != l { promoted.push(x.clone()) }
+        }
+        return promoted
+    }
+    ranked
+}
+
+pub fn selected_endpoints(order: [str]) -> Vec<KiroEndpoint> {
+    let out = Vec.new<KiroEndpoint>()
+    let seen = Vec.new<str>()
+    for i in 0u64..order.len() {
+        let k = kiro_core.str_trim(order[i])
+        if endpoint_by_key(k) is .Some(ep) && !vec_contains_str(seen.clone(), ep.key) {
+            seen.push(ep.key.clone())
+            out.push(ep)
+        }
+    }
+    if out.is_empty() { all_endpoints() } else { out }
+}
+
+priv fn ep_affinity_key(account: str, model: str) -> str {
+    "$account\x1f$model"
+}
+
+pub fn EndpointRouter.is_cooling(r: EndpointRouter, key: str, now_ns: u64) -> bool {
+    std.sync.Shared.with_mutex<EndpointRouterState, bool>(r.inner, |mut st| {
+        match st.cooldown_until_ns.index_of_opt(key) {
+            .Some(idx) => {
+                let until = st.cooldown_until_ns.values_view()[idx]
+                if until <= now_ns {
+                    st.cooldown_until_ns.remove(key)
+                    false
+                } else {
+                    true
+                }
+            },
+            .None => false,
+        }
+    })
+}
+
+pub fn EndpointRouter.cooldown_remaining(r: EndpointRouter, key: str, now_ns: u64) -> f64 {
+    std.sync.Shared.with_mutex<EndpointRouterState, f64>(r.inner, |mut st| {
+        match st.cooldown_until_ns.index_of_opt(key) {
+            .Some(idx) => {
+                let until = st.cooldown_until_ns.values_view()[idx]
+                if until > now_ns { (until - now_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+            },
+            .None => 0.0,
+        }
+    })
+}
+
+pub fn EndpointRouter.record_failure(
+    r: EndpointRouter,
+    key: str,
+    cooldown_seconds: f64,
+    now_ns: u64,
+) {
+    if cooldown_seconds <= 0.0 { return }
+    let delta_ns = (cooldown_seconds * 1_000_000_000.0).to_u64()
+    std.sync.Shared.with_mutex<EndpointRouterState, ()>(r.inner, |mut st| {
+        st.cooldown_until_ns.insert(key.clone(), now_ns + delta_ns)
+    })
+}
+
+/// Exponential backoff on repeated failures, capped at `ENDPOINT_MAX_BACKOFF_SECONDS` (600s).
+pub fn EndpointRouter.record_failure_backoff(
+    r: EndpointRouter,
+    key: str,
+    base_seconds: f64,
+    now_ns: u64,
+) -> f64 {
+    if base_seconds <= 0.0 { return 0.0 }
+    std.sync.Shared.with_mutex<EndpointRouterState, f64>(r.inner, |mut st| {
+        let prev: u32 = match st.failure_streak.index_of_opt(key) {
+            .Some(idx) => st.failure_streak.values_view()[idx],
+            .None => 0u32,
+        }
+        let streak = prev + 1u32
+        st.failure_streak.insert(key.clone(), streak)
+        let exp = (streak - 1u32).to_f64()
+        let secs = std.f64.min(base_seconds * std.f64.pow(2.0, exp), ENDPOINT_MAX_BACKOFF_SECONDS)
+        let delta_ns = (secs * 1_000_000_000.0).to_u64()
+        st.cooldown_until_ns.insert(key.clone(), now_ns + delta_ns)
+        secs
+    })
+}
+
+pub fn EndpointRouter.record_success(r: EndpointRouter, account: str, model: str, key: str) {
+    let ak = ep_affinity_key(account, model)
+    std.sync.Shared.with_mutex<EndpointRouterState, ()>(r.inner, |mut st| {
+        st.affinity.insert(ak, key.clone())
+        let _ = st.cooldown_until_ns.remove(key)
+        let _ = st.failure_streak.remove(key)
+    })
+}
+
+/// Returns endpoints in attempt order: affinity first (if ready), then remaining ready, then cooling.
+pub fn EndpointRouter.attempt_order(
+    r: EndpointRouter,
+    affinity: Option<(str, str)>,
+    order: [str],
+    now_ns: u64,
+) -> Vec<KiroEndpoint> {
+    let endpoints = selected_endpoints(order)
+    let preferred: Option<str> = match affinity {
+        .Some((acct, model)) => {
+            let ak = ep_affinity_key(acct, model)
+            std.sync.Shared.with_mutex<EndpointRouterState, Option<str>>(r.inner, |mut st| {
+                match st.affinity.index_of_opt(ak) {
+                    .Some(idx) => .Some(st.affinity.values_view()[idx].clone()),
+                    .None => .None,
+                }
+            })
+        },
+        .None => .None,
+    }
+    let ranked = Vec.new<KiroEndpoint>()
+    let ranked_keys = Vec.new<str>()
+    if preferred is .Some(pk) {
+        if endpoint_by_key(pk) is .Some(ep) {
+            let in_selected = false
+            for cand in endpoints {
+                if cand.key == ep.key { in_selected = true; break }
+            }
+            if in_selected && !r.is_cooling(ep.key, now_ns) {
+                ranked_keys.push(ep.key.clone())
+                ranked.push(ep)
+            }
+        }
+    }
+    let ready = Vec.new<KiroEndpoint>()
+    let cooling = Vec.new<KiroEndpoint>()
+    for ep in endpoints {
+        if vec_contains_str(ranked_keys.clone(), ep.key) { continue }
+        if r.is_cooling(ep.key, now_ns) {
+            cooling.push(ep.clone())
+        } else {
+            ready.push(ep.clone())
+        }
+    }
+    for ep in ready { ranked.push(ep.clone()) }
+    for ep in cooling { ranked.push(ep.clone()) }
+    ranked
+}
+
+pub fn EndpointRouter.reset(r: EndpointRouter) {
+    std.sync.Shared.with_mutex<EndpointRouterState, ()>(r.inner, |mut st| {
+        st.affinity = std.Map.new<str, str>()
+        st.cooldown_until_ns = std.Map.new<str, u64>()
+        st.failure_streak = std.Map.new<str, u32>()
+    })
+}

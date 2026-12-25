@@ -1,0 +1,3435 @@
+/// Data-plane `/v1/*`, `/health`, and `/healthz` routes (`src/routes_v1.rs`).
+/// Supports OpenAI Chat Completions, Anthropic Messages, OpenAI Responses (facade over chat),
+/// `/v1/messages/count_tokens`, `/v1/models`, `/v1/models/{id}`, streaming & non-streaming,
+/// pre-body API key auth, fail-closed model/limit gates, full endpoint/proxy/account failover,
+/// Path A + Path B / mixed-tools MCP `web_search`, live SSE keepalives, and replay captures.
+namespace kiro_server
+
+priv const CATALOG_WAIT_NS: u64 = 15_000_000_000u64
+priv const SSE_KEEPALIVE_INTERVAL_NS: u64 = 10_000_000_000u64
+priv const STREAM_META_PREFIX: str = "\x1e"
+
+// ----- Small Byte / String / Debug / Sanitization Helpers -----------------------------------
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn dc_client_str(cap: Option<kiro_core.DebugCapture>, s: str) {
+    if s.is_empty() { return }
+    if cap is .Some(dc) {
+        let bytes = str_to_bytes(s)
+        dc.chunk("client", bytes.view_of())
+    }
+}
+
+priv fn safe_client_error(status: u16, raw: str) -> str {
+    let trimmed = kiro_core.str_trim(raw)
+    if trimmed.is_empty() || kiro_core.looks_leaky(trimmed.clone()) {
+        return kiro_core.client_safe_message(status)
+    }
+    let low = kiro_core.to_ascii_lower(trimmed.clone())
+    if kiro_core.str_contains(low, "openssl")
+        || kiro_core.str_contains(low, "ssl_")
+        || kiro_core.str_contains(low, "tls handshake")
+        || kiro_core.str_contains(low, "connection refused")
+        || kiro_core.str_contains(low, "connection reset")
+        || kiro_core.str_contains(low, "broken pipe")
+        || kiro_core.str_contains(low, "getaddrinfo")
+        || kiro_core.str_contains(low, "name or service not known")
+        || kiro_core.str_contains(low, "proxy connect")
+        || kiro_core.str_contains(low, "socks5")
+        || kiro_core.str_contains(low, "socks4")
+        || kiro_core.str_contains(low, "upstream socket")
+        || kiro_core.str_contains(low, "upstream closed connection")
+        || kiro_core.str_contains(low, "unexpected eof")
+    {
+        return kiro_core.client_safe_message(status)
+    }
+    trimmed
+}
+
+priv fn extract_user_agent(req: http.Request) -> Option<str> {
+    match req.header("user-agent") {
+        .Some(v) => {
+            let t = kiro_core.str_trim(v)
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn extract_effort(body: std.json.Value, anthropic: bool) -> Option<str> {
+    if anthropic {
+        return kiro_proto.effort_from_anthropic(
+            kiro_core.json_get(body.clone(), "thinking"),
+            kiro_core.json_get(body.clone(), "output_config"),
+            kiro_core.json_get_i64(body, "max_tokens"),
+        )
+    }
+    if kiro_core.json_get_str(body.clone(), "reasoning_effort") is .Some(e) {
+        let t = kiro_core.str_trim(e)
+        if !t.is_empty() { return .Some(t) }
+    }
+    if kiro_core.json_pointer(body, "/reasoning/effort") is .Some(v) {
+        if v.as_str() is .Some(e) {
+            let t = kiro_core.str_trim(e)
+            if !t.is_empty() { return .Some(t) }
+        }
+    }
+    .None
+}
+
+priv fn latency_since_ms(started_mono_ns: u64) -> i64 needs { std.sys.Clock } {
+    let now_ns = kiro_core.mono_ns()
+    if now_ns >= started_mono_ns {
+        ((now_ns - started_mono_ns) / 1_000_000u64).to_i64()
+    } else {
+        0i64
+    }
+}
+
+priv fn timeout_secs_to_ms(secs: f64, fallback_ms: i32) -> i32 {
+    if !std.f64.is_finite(secs) || secs <= 0.0 {
+        return fallback_ms
+    }
+    let ms = secs * 1000.0
+    if ms < 1000.0 {
+        1000i32
+    } else if ms > 3_600_000.0 {
+        3_600_000i32
+    } else {
+        ms.to_i32()
+    }
+}
+
+/// Parses `"Payload too large: <size> tokens exceeds limit of <limit> tokens"` (or bytes)
+/// emitted by `kiro_proto.build_kiro_payload`.
+priv fn parse_too_large_error(msg: str) -> Option<(u64, u64)> {
+    let rest = match kiro_core.strip_prefix(msg.clone(), "Payload too large: ") {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let (size_tok, after_size) = match kiro_core.str_split_once_byte(rest, ' ') {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let size = match kiro_core.parse_u64(size_tok) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let marker = "exceeds limit of "
+    let pos = match kiro_core.find_substr(after_size.clone(), marker, 0u64) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let after_marker = after_size[(pos + marker.len())..after_size.len()].clone()
+    let lim_tok = match kiro_core.str_split_once_byte(after_marker.clone(), ' ') {
+        .Some((l, _)) => l,
+        .None => after_marker,
+    }
+    let limit = match kiro_core.parse_u64(lim_tok) {
+        .Some(v) if v > 0u64 => v,
+        _ => return .None,
+    }
+    .Some((size, limit))
+}
+
+priv fn v1_error_value(
+    anthropic: bool,
+    err_type: str,
+    msg: str,
+    param: Option<str> = .None,
+    code: Option<str> = .None,
+) -> std.json.Value {
+    if anthropic {
+        let inner = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut inner, "type", kiro_core.json_str(err_type))
+        kiro_core.json_obj_set(mut inner, "message", kiro_core.json_str(msg))
+        let root = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut root, "type", kiro_core.json_str("error"))
+        kiro_core.json_obj_set(mut root, "error", move inner)
+        root
+    } else {
+        let inner = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut inner, "message", kiro_core.json_str(msg))
+        kiro_core.json_obj_set(mut inner, "type", kiro_core.json_str(err_type))
+        match param {
+            .Some(p) => kiro_core.json_obj_set(mut inner, "param", kiro_core.json_str(p)),
+            .None => kiro_core.json_obj_set(mut inner, "param", kiro_core.json_null()),
+        }
+        match code {
+            .Some(c) => kiro_core.json_obj_set(mut inner, "code", kiro_core.json_str(c)),
+            .None => kiro_core.json_obj_set(mut inner, "code", kiro_core.json_null()),
+        }
+        let root = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut root, "error", move inner)
+        root
+    }
+}
+
+priv fn openai_error_full(
+    status: u16,
+    err_type: str,
+    msg: str,
+    param: Option<str>,
+    code: Option<str>,
+) -> http.Response {
+    with_v1_cors(json_response(status, v1_error_value(false, err_type, msg, param, code)))
+}
+
+priv fn v1_error(
+    anthropic: bool,
+    status: u16,
+    err_type: str,
+    msg: str,
+    code: Option<str> = .None,
+) -> http.Response {
+    with_v1_cors(json_response(status, v1_error_value(anthropic, err_type, msg, .None, code)))
+}
+
+priv fn context_overflow_value(anthropic: bool, input_tokens: u64, limit: i64) -> std.json.Value {
+    let lim_u = if limit > 0i64 { limit.to_u64() } else { 1u64 }
+    let reported = std.num.max<u64>(input_tokens, lim_u + 1u64)
+    if anthropic {
+        v1_error_value(
+            true,
+            "invalid_request_error",
+            "prompt is too long: $reported tokens > $limit maximum",
+        )
+    } else {
+        v1_error_value(
+            false,
+            "invalid_request_error",
+            "This model's maximum context length is $limit tokens. However, your messages resulted in $reported tokens. Please reduce the length of the messages.",
+            .Some("messages"),
+            .Some("context_length_exceeded"),
+        )
+    }
+}
+
+priv fn record_error_request(
+    app: AppState,
+    route: str,
+    model: Option<str>,
+    status: u16,
+    started_mono_ns: u64,
+    client_ip: str,
+    user_agent: Option<str>,
+    effort: Option<str>,
+) needs { kiro_sqlite.Native, std.sys.Clock } {
+    let norm_model: Option<str> = match model {
+        .Some(m) if !m.is_empty() => .Some(kiro_core.normalize_model_name(m)),
+        _ => .None,
+    }
+    let _ = kiro_pool.record_request(app.store, kiro_pool.RequestRecord {
+        route: route.clone(),
+        model: norm_model,
+        status,
+        latency_ms: latency_since_ms(started_mono_ns),
+        client_ip: .Some(client_ip.clone()),
+        user_agent: user_agent.clone(),
+        credits: .None,
+        input_tokens: .None,
+        output_tokens: .None,
+        generation_ms: .None,
+        ttft_ms: .None,
+        effort: effort.clone(),
+        upstream_cut: .None,
+    })
+}
+
+priv fn finish_error_reply(
+    app: AppState,
+    route: str,
+    model: Option<str>,
+    status: u16,
+    err_val: std.json.Value,
+    err_summary: str,
+    started_mono_ns: u64,
+    client_ip: str,
+    user_agent: Option<str>,
+    effort: Option<str>,
+    move debug_cap: Option<kiro_core.DebugCapture>,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let encoded = err_val.encode()
+    dc_client_str(debug_cap, encoded.clone())
+    finish_debug_capture(move debug_cap, app.cfg.clone(), status, err_summary)
+    record_error_request(app, route, model, status, started_mono_ns, client_ip, user_agent, effort)
+    with_v1_cors(json_response_raw(status, encoded))
+}
+
+priv fn parse_v1_json_object(req: http.Request) -> Result<(std.json.Value, str), (str, str)> {
+    let raw = match try std.bytes.to_str(req.body_bytes()) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(("Invalid UTF-8 request body", "")),
+    }
+    let trimmed = kiro_core.str_trim(raw.clone())
+    if trimmed.is_empty() {
+        return .Err(("Request body must be a JSON object", raw))
+    }
+    let parsed: Result<std.json.Value, str> = try {
+        Result.Ok<std.json.Value, str>(std.json.Value.parse(trimmed)?)
+    } catch {
+        _ => Result.Err<std.json.Value, str>("Invalid JSON request body")
+    }
+    match parsed {
+        .Ok(v) => {
+            if !v.is_object() {
+                .Err(("Request body must be a JSON object", raw))
+            } else {
+                .Ok((move v, raw))
+            }
+        },
+        .Err(msg) => .Err((msg, raw)),
+    }
+}
+
+// ----- Data-plane authentication (pre-body + handler) ---------------------------------------
+
+priv fn extract_bearer_token(req: http.Request) -> Option<str> {
+    if req.header("authorization") is .Some(auth) {
+        let trimmed = kiro_core.str_trim(auth)
+        if trimmed.len() >= 7u64 {
+            let pref = kiro_core.to_ascii_lower(trimmed[0u64..7u64].clone())
+            if pref == "bearer " {
+                let tok = kiro_core.str_trim(trimmed[7u64..trimmed.len()].clone())
+                if !tok.is_empty() { return .Some(tok) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_x_api_key_token(req: http.Request) -> Option<str> {
+    if req.header("x-api-key") is .Some(xkey) {
+        let tok = kiro_core.str_trim(xkey)
+        if !tok.is_empty() { return .Some(tok) }
+    }
+    .None
+}
+
+/// Header precedence matching `src/routes_v1.rs:58-68`:
+/// - Anthropic routes (`/v1/messages`, `/v1/messages/count_tokens`): `x-api-key` FIRST, then `Authorization: Bearer`.
+/// - OpenAI generation routes (`/v1/chat/completions`, `/v1/responses`): `Authorization: Bearer` ONLY (`allow_x_api_key = false`).
+/// - OpenAI discovery routes (`/v1/models`, `/v1/models/{id}`): `Authorization: Bearer` first, `x-api-key` fallback (`allow_x_api_key = true`).
+priv fn extract_v1_token(req: http.Request, anthropic: bool, allow_x_api_key: bool) -> Option<str> {
+    if anthropic {
+        if extract_x_api_key_token(req) is .Some(t) {
+            return .Some(t)
+        }
+        return extract_bearer_token(req)
+    }
+    if extract_bearer_token(req) is .Some(t) {
+        return .Some(t)
+    }
+    if allow_x_api_key {
+        return extract_x_api_key_token(req)
+    }
+    .None
+}
+
+priv fn identify_v1_key_inner(
+    app: AppState,
+    req: http.Request,
+    anthropic: bool,
+    allow_x_api_key: bool,
+    reject_when_quiesced: bool,
+) -> Result<str, (u16, std.json.Value, str)> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    if app.is_data_plane_paused() || (reject_when_quiesced && app.is_quiesced()) {
+        let msg = if app.is_quiesced() {
+            "Server is draining; please retry"
+        } else {
+            "Data plane is paused during handoff"
+        }
+        let et = if anthropic { "overloaded_error" } else { "server_error" }
+        return .Err((503u16, v1_error_value(anthropic, et, msg), msg))
+    }
+    let root_key = kiro_core.str_trim(app.cfg.proxy_api_key)
+    let presented = match extract_v1_token(req, anthropic, allow_x_api_key) {
+        .Some(t) => t,
+        .None => {
+            let msg = if anthropic {
+                "Missing API key (x-api-key or Authorization: Bearer)"
+            } else if allow_x_api_key {
+                "Missing API key"
+            } else {
+                "Missing API key (Authorization: Bearer required)"
+            }
+            let et = if anthropic { "authentication_error" } else { "invalid_request_error" }
+            let code: Option<str> = if anthropic { .None } else { .Some("invalid_api_key") }
+            return .Err((401u16, v1_error_value(anthropic, et, msg.clone(), .None, code), msg))
+        },
+    }
+    if !root_key.is_empty() && kiro_crypto.ct_eq_str(presented, root_key) {
+        return .Ok(kiro_pool.ROOT_KEY_ID)
+    }
+    match kiro_pool.identify_data_api_key(app.store, app.api_keys, root_key, presented) {
+        .Some(id) => .Ok(id),
+        .None => {
+            let msg = "Invalid API key"
+            let et = if anthropic { "authentication_error" } else { "invalid_request_error" }
+            let code: Option<str> = if anthropic { .None } else { .Some("invalid_api_key") }
+            .Err((401u16, v1_error_value(anthropic, et, msg, .None, code), msg))
+        },
+    }
+}
+
+/// Identifies the API key for a `/v1/*` request. Returns `Ok(key_id)` or `Err(http.Response)`.
+pub fn identify_v1_key(
+    app: AppState,
+    req: http.Request,
+    anthropic: bool,
+    allow_x_api_key: bool = false,
+) -> Result<str, http.Response> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    match identify_v1_key_inner(app, req, anthropic, allow_x_api_key, !allow_x_api_key) {
+        .Ok(k) => .Ok(k),
+        .Err((status, val, _)) => .Err(with_v1_cors(json_response(status, val))),
+    }
+}
+
+/// Pre-body authentication and quiesce gate invoked from `Exchange.check_head` on `/v1/*` generation routes.
+pub fn preauthorize_v1(
+    app: AppState,
+    req: http.Request,
+    anthropic: bool,
+) -> http.ExchangeHeadVerdict needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    match identify_v1_key_inner(app, req, anthropic, false, true) {
+        .Ok(_) => http.ExchangeHeadVerdict.Proceed,
+        .Err((status, val, _)) => http.ExchangeHeadVerdict.Reply(with_v1_cors(json_response(status, val))),
+    }
+}
+
+priv fn check_model_gate_val(
+    app: AppState,
+    key_id: str,
+    model: str,
+    anthropic: bool,
+) -> Option<(u16, std.json.Value, str)> needs { kiro_sqlite.Native, std.sys.Clock } {
+    match kiro_pool.key_allows_model(app.store, app.api_keys, key_id, model) {
+        .Ok(true) => .None,
+        .Ok(false) => {
+            let msg = "API key is not permitted to access model '$model'"
+            if anthropic {
+                .Some((403u16, v1_error_value(true, "permission_error", msg.clone()), msg))
+            } else {
+                .Some((
+                    403u16,
+                    v1_error_value(false, "invalid_request_error", msg.clone(), .Some("model"), .Some("model_not_found")),
+                    msg,
+                ))
+            }
+        },
+        .Err(e) => {
+            let safe = safe_client_error(503u16, e)
+            .Some((503u16, v1_error_value(anthropic, "api_error", safe.clone()), safe))
+        },
+    }
+}
+
+priv fn check_limit_gate_val(
+    app: AppState,
+    key_id: str,
+    anthropic: bool,
+) -> Option<(u16, std.json.Value, str)> needs { kiro_sqlite.Native, std.sys.Clock } {
+    match kiro_pool.key_limit_hit(app.store, app.api_keys, app.usage, key_id) {
+        .Ok(.None) => .None,
+        .Ok(.Some(hit)) => {
+            let msg = match hit {
+                .Requests { used, limit } => "API key request limit reached ($used/$limit)",
+                .Tokens { used, limit } => "API key token limit reached ($used/$limit)",
+            }
+            if anthropic {
+                .Some((402u16, v1_error_value(true, "billing_error", msg.clone()), msg))
+            } else {
+                .Some((
+                    402u16,
+                    v1_error_value(false, "insufficient_quota", msg.clone(), .None, .Some("insufficient_quota")),
+                    msg,
+                ))
+            }
+        },
+        .Err(e) => {
+            let safe = safe_client_error(503u16, e)
+            .Some((503u16, v1_error_value(anthropic, "api_error", safe.clone()), safe))
+        },
+    }
+}
+
+// ----- Health & Models ----------------------------------------------------------------------
+
+/// `GET /health` -> HTTP 200 `{"status":"healthy","timestamp":"<RFC3339>","version":"..."}`
+/// (matching `src/routes_v1.rs:1274-1279` and `client_setup`).
+pub fn handle_health(_app: AppState) -> http.Response needs { std.sys.Clock } {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "status", kiro_core.json_str("healthy"))
+    kiro_core.json_obj_set(mut obj, "timestamp", kiro_core.json_str(kiro_pool.iso_from_epoch(kiro_pool.now_f64())))
+    kiro_core.json_obj_set(mut obj, "version", kiro_core.json_str(GATEWAY_VERSION))
+    with_v1_cors(json_response(200u16, obj))
+}
+
+/// `GET /healthz` -> HTTP 200 when active, HTTP 503 draining when quiesced.
+pub fn handle_healthz(app: AppState) -> http.Response {
+    let obj = kiro_core.json_empty_obj()
+    if app.is_quiesced() {
+        kiro_core.json_obj_set(mut obj, "status", kiro_core.json_str("draining"))
+        kiro_core.json_obj_set(mut obj, "message", kiro_core.json_str("kiro-lb is draining"))
+        kiro_core.json_obj_set(mut obj, "version", kiro_core.json_str(GATEWAY_VERSION))
+        with_v1_cors(json_response(503u16, obj))
+    } else {
+        kiro_core.json_obj_set(mut obj, "status", kiro_core.json_str("ok"))
+        kiro_core.json_obj_set(mut obj, "message", kiro_core.json_str("kiro-lb is running"))
+        kiro_core.json_obj_set(mut obj, "version", kiro_core.json_str(GATEWAY_VERSION))
+        with_v1_cors(json_response(200u16, obj))
+    }
+}
+
+priv fn model_owner(id: str) -> str {
+    let n = kiro_core.to_ascii_lower(kiro_core.str_trim(id))
+    if kiro_core.strip_prefix(n.clone(), "claude").is_some() { return "anthropic" }
+    if kiro_core.strip_prefix(n.clone(), "gpt-").is_some()
+        || kiro_core.strip_prefix(n.clone(), "o1").is_some()
+        || kiro_core.strip_prefix(n.clone(), "o3").is_some()
+    {
+        return "openai"
+    }
+    if kiro_core.strip_prefix(n.clone(), "deepseek").is_some() { return "deepseek" }
+    if kiro_core.strip_prefix(n.clone(), "kimi").is_some() { return "moonshot" }
+    if kiro_core.strip_prefix(n.clone(), "qwen").is_some() { return "alibaba" }
+    if kiro_core.strip_prefix(n.clone(), "minimax").is_some() { return "minimax" }
+    if kiro_core.strip_prefix(n, "glm").is_some() { return "zhipu" }
+    "kiro"
+}
+
+priv fn wait_catalog_ready(
+    app: AppState,
+) -> Option<http.Response> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    if app.is_quiesced() || app.pool.count() == 0u64 || app.pool.catalog_ready() {
+        return .None
+    }
+    let tunables = app.settings.tunables()
+    let deadline_ns = kiro_core.mono_ns() + CATALOG_WAIT_NS
+    loop {
+        let px_opt = Option.Some<kiro_pool.ProxyChain>(app.proxies.share())
+        let ready = app.pool.ensure_catalog(
+            app.store,
+            app.http_pool,
+            tunables.token_refresh_seconds,
+            app.cfg.management_base_override.clone(),
+            px_opt,
+        )
+        if move px_opt is .Some(px) { px.release() }
+        if ready {
+            return .None
+        }
+        if app.is_quiesced() || app.pool.catalog_ready() {
+            return .None
+        }
+        if kiro_core.mono_ns() >= deadline_ns {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(250i64))
+    }
+    if app.pool.catalog_ready() {
+        return .None
+    }
+    .Some(
+        v1_error(false, 503u16, "server_error", "Model catalog is not ready yet; retry shortly")
+            .with_header("Retry-After", "10"),
+    )
+}
+
+priv fn lookup_model_meta(
+    app: AppState,
+    kiro_id: str,
+) -> (std.json.Value, std.json.Value, Option<str>) {
+    let max_in = kiro_core.json_null()
+    let max_out = kiro_core.json_null()
+    let friendly: Option<str> = .None
+    let have_limits = false
+    let ids = app.pool.account_ids()
+    for aid in ids {
+        if app.pool.get(aid) is .Some(acct) {
+            if acct.models.get(kiro_id.clone()) is .Some(info) {
+                if !have_limits {
+                    max_in = kiro_core.json_pointer(info.clone(), "/tokenLimits/maxInputTokens") ?? kiro_core.json_null()
+                    max_out = kiro_core.json_pointer(info.clone(), "/tokenLimits/maxOutputTokens") ?? kiro_core.json_null()
+                    have_limits = true
+                }
+                if friendly.is_none() {
+                    if kiro_core.json_get_str(info, "modelName") is .Some(mn) {
+                        let t = kiro_core.str_trim(mn)
+                        if !t.is_empty() {
+                            friendly = .Some(t)
+                        }
+                    }
+                }
+            }
+            acct.release()
+            if have_limits && friendly.is_some() {
+                break
+            }
+        }
+    }
+    (move max_in, move max_out, friendly)
+}
+
+priv fn model_views_for_key(
+    app: AppState,
+    key_id: str,
+) -> Result<Vec<std.json.Value>, str> needs { kiro_sqlite.Native, std.sys.Clock } {
+    let allowed_opt = match kiro_pool.key_allowed_models(app.store, app.api_keys, key_id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let supported = app.pool.all_available_models()
+    let created = kiro_pool.now_i64()
+    let created_at = kiro_core.str_replace_all(kiro_pool.iso_from_epoch(created.to_f64()), "+00:00", "Z")
+    let seen = Vec.new<str>()
+    let views = Vec.new<std.json.Value>()
+
+    for raw_id in supported {
+        if !app.settings.is_listed(raw_id.clone()) { continue }
+        let canon = kiro_core.listing_key(raw_id.clone())
+        if allowed_opt is .Some(allowed) {
+            let found = false
+            for a in allowed {
+                if a == canon { found = true; break }
+            }
+            if !found { continue }
+        }
+        let pub_id = kiro_core.public_model_id(raw_id.clone())
+        let dup = false
+        for s in seen {
+            if s == pub_id { dup = true; break }
+        }
+        if dup { continue }
+        seen.push(pub_id.clone())
+
+        let kiro_id = kiro_core.get_model_id_for_kiro(raw_id)
+        let (max_in, max_out, friendly) = lookup_model_meta(app, kiro_id)
+        let desc = match friendly.clone() {
+            .Some(f) => f,
+            .None => "$pub_id via Kiro API",
+        }
+        let disp = match friendly {
+            .Some(f) => f,
+            .None => "$pub_id (Kiro)",
+        }
+
+        let obj = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut obj, "id", kiro_core.json_str(pub_id.clone()))
+        kiro_core.json_obj_set(mut obj, "object", kiro_core.json_str("model"))
+        kiro_core.json_obj_set(mut obj, "created", kiro_core.json_i64(created))
+        kiro_core.json_obj_set(mut obj, "owned_by", kiro_core.json_str(model_owner(pub_id)))
+        kiro_core.json_obj_set(mut obj, "description", kiro_core.json_str(desc))
+        kiro_core.json_obj_set(mut obj, "type", kiro_core.json_str("model"))
+        kiro_core.json_obj_set(mut obj, "display_name", kiro_core.json_str(disp))
+        kiro_core.json_obj_set(mut obj, "created_at", kiro_core.json_str(created_at.clone()))
+        kiro_core.json_obj_set(mut obj, "context_window", max_in.clone())
+        kiro_core.json_obj_set(mut obj, "max_input_tokens", move max_in)
+        kiro_core.json_obj_set(mut obj, "max_tokens", move max_out)
+        views.push(move obj)
+    }
+    .Ok(move views)
+}
+
+pub fn handle_models_list(
+    app: AppState,
+    req: http.Request,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let key_id = match identify_v1_key(app, req, false, true) {
+        .Ok(k) => k,
+        .Err(resp) => return resp,
+    }
+    if wait_catalog_ready(app) is .Some(resp) {
+        return resp
+    }
+    let data = match model_views_for_key(app, key_id) {
+        .Ok(m) => move m,
+        .Err(e) => return v1_error(false, 503u16, "api_error", safe_client_error(503u16, e)),
+    }
+    let first_id = if !data.is_empty() {
+        kiro_core.json_get(data[0u64].clone(), "id") ?? kiro_core.json_null()
+    } else {
+        kiro_core.json_null()
+    }
+    let last_id = if !data.is_empty() {
+        kiro_core.json_get(data[data.len() - 1u64].clone(), "id") ?? kiro_core.json_null()
+    } else {
+        kiro_core.json_null()
+    }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "object", kiro_core.json_str("list"))
+    kiro_core.json_obj_set(mut root, "data", kiro_core.json_list(move data))
+    kiro_core.json_obj_set(mut root, "has_more", kiro_core.json_bool(false))
+    kiro_core.json_obj_set(mut root, "first_id", move first_id)
+    kiro_core.json_obj_set(mut root, "last_id", move last_id)
+    with_v1_cors(json_response(200u16, root))
+}
+
+pub fn handle_models(
+    app: AppState,
+    req: http.Request,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    handle_models_list(app, req)
+}
+
+pub fn handle_model_by_id(
+    app: AppState,
+    req: http.Request,
+    raw_id: str,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let key_id = match identify_v1_key(app, req, false, true) {
+        .Ok(k) => k,
+        .Err(resp) => return resp,
+    }
+    if wait_catalog_ready(app) is .Some(resp) {
+        return resp
+    }
+    let decoded = percent_decode(raw_id)
+    let wanted = kiro_core.get_model_id_for_kiro(decoded.clone())
+    let views = match model_views_for_key(app, key_id) {
+        .Ok(m) => move m,
+        .Err(e) => return v1_error(false, 503u16, "api_error", safe_client_error(503u16, e)),
+    }
+    for m in move views {
+        let mid = kiro_core.json_get_str(m.clone(), "id") ?? ""
+        if mid == decoded || kiro_core.get_model_id_for_kiro(mid) == wanted {
+            return with_v1_cors(json_response(200u16, m))
+        }
+    }
+    openai_error_full(
+        404u16,
+        "invalid_request_error",
+        "Model '$decoded' not found",
+        .Some("model"),
+        .Some("model_not_found"),
+    )
+}
+
+pub fn handle_model(
+    app: AppState,
+    req: http.Request,
+    raw_id: str,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    handle_model_by_id(app, req, raw_id)
+}
+
+// ----- Anthropic count_tokens (no limit check, no traffic log) ------------------------------
+
+priv fn count_anthropic_request_tokens(
+    body: std.json.Value,
+    correct: bool,
+    model: str,
+) -> i64 needs { kiro_tiktoken.Native } {
+    let msgs = kiro_core.json_get(body.clone(), "messages") ?? kiro_core.json_empty_list()
+    let tools = kiro_core.json_get(body.clone(), "tools") ?? kiro_core.json_empty_list()
+    let sys = kiro_core.json_get(body, "system") ?? kiro_core.json_null()
+    kiro_core.estimate_request_tokens(msgs, tools, sys, correct, model).to_i64()
+}
+
+pub fn handle_count_tokens(
+    app: AppState,
+    req: http.Request,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, kiro_tiktoken.Native, std.sys.Clock } {
+    let key_id = match identify_v1_key(app, req, true, true) {
+        .Ok(k) => k,
+        .Err(resp) => return resp,
+    }
+    let body = match parse_v1_json_object(req) {
+        .Ok((v, _)) => v,
+        .Err((msg, _)) => return v1_error(true, 422u16, "invalid_request_error", msg),
+    }
+    // Missing or empty `model` is allowed and defaults to the Claude tokenizer profile.
+    let model = kiro_core.str_trim(kiro_core.json_get_str(body.clone(), "model") ?? "")
+    if !model.is_empty() {
+        if check_model_gate_val(app, key_id, model.clone(), true) is .Some((st, val, _)) {
+            return with_v1_cors(json_response(st, val))
+        }
+    }
+    let raw_tokens = count_anthropic_request_tokens(body, true, model.clone())
+    let tokens = if model.is_empty() {
+        raw_tokens
+    } else {
+        app.calibration.calibrate_count(model, raw_tokens)
+    }
+    let out = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut out, "input_tokens", kiro_core.json_i64(tokens))
+    with_v1_cors(json_response(200u16, out))
+}
+
+// ----- Session key extraction & unavailability mapping --------------------------------------
+
+priv fn derive_session_key(
+    req: http.Request,
+    body: std.json.Value,
+    key_id: str,
+) -> Option<u64> needs { kiro_crypto.Native } {
+    if req.header("x-session-id") is .Some(sid) {
+        let t = kiro_core.str_trim(sid)
+        if !t.is_empty() { return .Some(kiro_pool.session_key("$key_id:$t")) }
+    }
+    if kiro_core.json_get_str(body.clone(), "prompt_cache_key") is .Some(pck) && !pck.is_empty() {
+        return .Some(kiro_pool.session_key("$key_id:$pck"))
+    }
+    if kiro_core.json_get_str(body.clone(), "conversation_id") is .Some(cid) && !cid.is_empty() {
+        return .Some(kiro_pool.session_key("$key_id:$cid"))
+    }
+    if kiro_core.json_pointer(body.clone(), "/metadata/user_id") is .Some(uv) {
+        if uv.as_str() is .Some(u) && !u.is_empty() {
+            return .Some(kiro_pool.session_key("$key_id:$u"))
+        }
+    }
+    // Hash leading system prompt + first user message (skipping leading system/developer entries).
+    let seed = std.text.with_capacity(128u64)
+    if kiro_core.json_get(body.clone(), "system") is .Some(sv) && !sv.is_null() {
+        seed.push(sv.encode())
+    }
+    if kiro_core.json_get(body.clone(), "messages") is .Some(.List { items }) && items.len() > 0u64 {
+        let leading_sys = true
+        let first_user_enc: Option<str> = .None
+        for i in 0u64..items.len() {
+            let m = items.get(i).clone()
+            let role = kiro_core.to_ascii_lower(kiro_core.json_get_str(m.clone(), "role") ?? "")
+            if leading_sys && (role == "system" || role == "developer") {
+                if !seed.is_empty() { seed.push("\n") }
+                seed.push(m.encode())
+                continue
+            }
+            leading_sys = false
+            if role == "user" {
+                first_user_enc = .Some(m.encode())
+                break
+            }
+        }
+        let user_seed = first_user_enc ?? items.get(0u64).encode()
+        seed.push("|")
+        seed.push(user_seed)
+    } else if kiro_core.json_get(body, "input") is .Some(iv) && !iv.is_null() {
+        seed.push("|")
+        seed.push(iv.encode())
+    }
+    if seed.is_empty() {
+        .None
+    } else {
+        .Some(kiro_pool.session_key("$key_id:$seed"))
+    }
+}
+
+priv fn unavailability_error(
+    app: AppState,
+    kiro_model: str,
+    requested_model: str,
+    anthropic: bool,
+) -> (u16, std.json.Value, str) needs { std.sys.Clock } {
+    match app.pool.unavailability(kiro_model) {
+        .Model => {
+            let msg = "Model '$requested_model' is not available on any configured account"
+            if anthropic {
+                (404u16, v1_error_value(true, "not_found_error", msg.clone()), msg)
+            } else {
+                (
+                    404u16,
+                    v1_error_value(false, "invalid_request_error", msg.clone(), .Some("model"), .Some("model_not_found")),
+                    msg,
+                )
+            }
+        },
+        .Quota { resets_in } => {
+            let suffix = if std.f64.is_finite(resets_in) && resets_in > 0.0 && resets_in < 1e12 {
+                " (resets in ${kiro_pool.format_duration(resets_in)})"
+            } else {
+                ""
+            }
+            let msg = "All accounts supporting '$requested_model' have exhausted their quota$suffix"
+            if anthropic {
+                (402u16, v1_error_value(true, "billing_error", msg.clone()), msg)
+            } else {
+                (
+                    402u16,
+                    v1_error_value(false, "insufficient_quota", msg.clone(), .None, .Some("insufficient_quota")),
+                    msg,
+                )
+            }
+        },
+        .Accounts => {
+            let msg = "All accounts supporting '$requested_model' are suspended or signed out"
+            if anthropic {
+                (403u16, v1_error_value(true, "permission_error", msg.clone()), msg)
+            } else {
+                (
+                    403u16,
+                    v1_error_value(false, "permission_error", msg.clone(), .None, .Some("account_unavailable")),
+                    msg,
+                )
+            }
+        },
+        .Temporary => {
+            let msg = "No healthy accounts are currently available for '$requested_model'; please retry"
+            let et = if anthropic { "overloaded_error" } else { "server_error" }
+            (503u16, v1_error_value(anthropic, et, msg.clone()), msg)
+        },
+    }
+}
+
+// ----- Auth, Endpoints, Proxies & Transport Failover ----------------------------------------
+
+priv fn ensure_account_auth(
+    app: AppState,
+    account: kiro_pool.AccountHandle,
+) -> Result<kiro_pool.KiroAuth, str> needs { kiro_sqlite.Native, kiro_crypto.Native } {
+    if account.auth is .Some(a) {
+        return .Ok(a.share())
+    }
+    let doc_opt: Option<std.json.Value> = match kiro_pool.load_internal_credential(app.store, account.id.clone()) {
+        .Some(d) => .Some(d),
+        .None => kiro_core.json_get(account.config.clone(), "credential"),
+    }
+    let doc = match doc_opt {
+        .Some(d) => d,
+        .None => return .Err("Account credentials not loaded"),
+    }
+    match kiro_pool.KiroAuth.from_document(account.id.clone(), doc) {
+        .Ok(auth) => {
+            let shared = auth.share()
+            let _ = app.pool.set_account_auth(account.id.clone(), move auth)
+            .Ok(move shared)
+        },
+        .Err(e) => .Err(e.describe()),
+    }
+}
+
+priv fn try_force_refresh_token(
+    app: AppState,
+    auth: kiro_pool.KiroAuth,
+) -> Result<str, kiro_pool.AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let st_opt = Option.Some<kiro_pool.Store>(app.store.share())
+    let px_opt = Option.Some<kiro_pool.ProxyChain>(app.proxies.share())
+    let res = auth.force_refresh(app.http_pool, st_opt, px_opt)
+    if move px_opt is .Some(px) { px.release() }
+    if move st_opt is .Some(sr) { sr.release() }
+    res
+}
+
+priv fn resolve_generation_url(
+    app: AppState,
+    auth: kiro_pool.KiroAuth,
+    ep_opt: Option<kiro_pool.KiroEndpoint>,
+) -> str {
+    if app.cfg.upstream_base_override is .Some(raw_ov) {
+        let base_override = kiro_core.str_trim(raw_ov)
+        if !base_override.is_empty() {
+            return base_override
+        }
+    }
+    if ep_opt is .Some(ep) {
+        if ep.url(auth.api_region(), .None) is .Ok(u) {
+            return u
+        }
+    }
+    auth.generation_url(.None)
+}
+
+priv fn select_endpoint_candidates(
+    app: AppState,
+    acct_id: str,
+    kiro_model: str,
+    auth: kiro_pool.KiroAuth,
+    ep_settings: kiro_pool.EndpointSettings,
+) -> Vec<Option<kiro_pool.KiroEndpoint>> needs { std.sys.Clock } {
+    let out = Vec.new<Option<kiro_pool.KiroEndpoint>>()
+    if app.cfg.upstream_base_override is .Some(raw_ov) && !kiro_core.str_trim(raw_ov).is_empty() {
+        out.push(.None)
+        return out
+    }
+    let is_builder_id = auth.auth_type() == kiro_pool.AuthType.AwsSsoOidc && auth.profile_arn().is_none()
+    let order = if ep_settings.strategy == kiro_pool.ENDPOINT_FASTEST {
+        app.endpoints.fastest_order(auth.api_region(), ep_settings.order.view_of())
+    } else {
+        ep_settings.order.clone()
+    }
+    let ranked = app.endpoints.attempt_order(
+        .Some((acct_id.clone(), kiro_model.clone())),
+        order.view_of(),
+        kiro_core.mono_ns(),
+    )
+    for ep in ranked {
+        // Builder ID must NEVER be sent to `amazonq` (`q.{region}.amazonaws.com`).
+        if is_builder_id && ep.key == "amazonq" {
+            continue
+        }
+        out.push(.Some(ep.clone()))
+        if !ep_settings.rotation {
+            break
+        }
+    }
+    if out.is_empty() {
+        out.push(.None)
+    }
+    out
+}
+
+priv fn cool_endpoint(
+    app: AppState,
+    ep_opt: Option<kiro_pool.KiroEndpoint>,
+    ep_settings: kiro_pool.EndpointSettings,
+) needs { std.sys.Clock } {
+    if ep_opt is .Some(ep) {
+        let now_ns = kiro_core.mono_ns()
+        if ep_settings.strategy == kiro_pool.ENDPOINT_FASTEST {
+            let _ = app.endpoints.record_failure_backoff(ep.key, ep_settings.cooldown_seconds, now_ns)
+        } else {
+            app.endpoints.record_failure(ep.key, ep_settings.cooldown_seconds, now_ns)
+        }
+    }
+}
+
+priv fn build_upstream_headers(
+    token: str,
+    ep_opt: Option<kiro_pool.KiroEndpoint>,
+    retry: u64,
+    max_attempts: u64,
+    invocation_id: str,
+) -> Vec<kiro_core.HeaderPair> {
+    let base = kiro_core.kiro_headers_for_retry(token, retry + 1u64, max_attempts, invocation_id)
+    if ep_opt is .Some(ep) {
+        let overrides = ep.header_overrides()
+        for ov in overrides {
+            let replaced = false
+            for i in 0u64..base.len() {
+                if kiro_core.eq_ascii_ignore_case(base[i].name, ov.name) {
+                    base[i] = kiro_core.HeaderPair { name: base[i].name.clone(), value: ov.value.clone() }
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                base.push(ov.clone())
+            }
+        }
+    }
+    base
+}
+
+/// Sends one HTTP/1.1 request across the full `ProxyChain` order (or direct when empty),
+/// updating proxy cooldowns on transport failures and successes.
+priv fn send_via_proxy_chain(
+    app: AppState,
+    url: str,
+    headers: Vec<kiro_core.HeaderPair>,
+    body_bytes: Vec<u8>,
+    connect_timeout_ms: i32,
+    read_timeout_ms: i32,
+) -> Result<(kiro_pool.HttpResponseHead, kiro_pool.UpstreamStream, Option<str>), str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let proxies = app.proxies.attempt_order(kiro_core.mono_ns())
+    if proxies.is_empty() {
+        let req = kiro_pool.HttpRequest {
+            method: "POST",
+            url: url.clone(),
+            headers: headers.clone(),
+            body: body_bytes.clone(),
+            connect_timeout_ms,
+            read_timeout_ms,
+            proxy_url: .None,
+        }
+        return match kiro_pool.send_request_streaming(app.http_pool, req) {
+            .Ok((head, stream)) => .Ok((head, move stream, .None)),
+            .Err(e) => .Err(e),
+        }
+    }
+    let last_err = "upstream connection failed"
+    for p in proxies {
+        let req = kiro_pool.HttpRequest {
+            method: "POST",
+            url: url.clone(),
+            headers: headers.clone(),
+            body: body_bytes.clone(),
+            connect_timeout_ms,
+            read_timeout_ms,
+            proxy_url: .Some(p.clone()),
+        }
+        match kiro_pool.send_request_streaming(app.http_pool, req) {
+            .Ok((head, stream)) => {
+                app.proxies.record_success(p.clone())
+                return .Ok((head, move stream, .Some(p.clone())))
+            },
+            .Err(e) => {
+                app.proxies.record_failure(p, kiro_core.mono_ns())
+                last_err = e
+            },
+        }
+    }
+    .Err(last_err)
+}
+
+priv fn execute_web_search_with_proxies(
+    app: AppState,
+    query: str,
+    auth: kiro_pool.KiroAuth,
+    refresh_threshold_secs: i64,
+) -> Option<kiro_pool.WebSearchResult> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let proxies = app.proxies.attempt_order(kiro_core.mono_ns())
+    if proxies.is_empty() {
+        return kiro_pool.call_kiro_web_search(
+            query,
+            auth,
+            app.http_pool,
+            app.store,
+            .None,
+            refresh_threshold_secs,
+        )
+    }
+    for p in proxies {
+        if kiro_pool.call_kiro_web_search(
+            query.clone(),
+            auth,
+            app.http_pool,
+            app.store,
+            .Some(p.clone()),
+            refresh_threshold_secs,
+        ) is .Some(res) {
+            app.proxies.record_success(p)
+            return .Some(move res)
+        }
+        app.proxies.record_failure(p, kiro_core.mono_ns())
+    }
+    .None
+}
+
+priv enum AccountSendResult {
+    Opened {
+        stream: kiro_pool.UpstreamStream,
+        first_chunk: Vec<u8>,
+        proxy_used: Option<str>,
+    },
+    Overflow {
+        limit: u64,
+    },
+    Fatal {
+        status: u16,
+        message: str,
+    },
+    Recoverable {
+        status: u16,
+        reason: Option<str>,
+        original_message: str,
+        user_message: str,
+        credential_dead: bool,
+    },
+}
+
+/// Reads the first non-empty body chunk from a streaming 200 response before HTTP headers
+/// are committed to the client, enabling pre-header failover on empty 200s or first-token stalls.
+priv fn peek_first_stream_chunk(
+    mut stream: kiro_pool.UpstreamStream,
+    started_attempt_ns: u64,
+    first_token_timeout_s: f64,
+) -> Result<Vec<u8>, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let budget_ns: u64 = if std.f64.is_finite(first_token_timeout_s) && first_token_timeout_s > 0.0 {
+        (first_token_timeout_s * 1_000_000_000.0).to_u64()
+    } else {
+        120_000_000_000u64
+    }
+    loop {
+        match stream.read_chunk() {
+            .Ok(.Some(chunk)) => {
+                if !chunk.is_empty() {
+                    return .Ok(move chunk)
+                }
+                if kiro_core.mono_ns() >= started_attempt_ns + budget_ns {
+                    return .Err("First token timeout exceeded")
+                }
+            },
+            .Ok(.None) => return .Err(kiro_proto.NO_EVENTS),
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+priv fn retry_backoff_ms(head_opt: Option<kiro_pool.HttpResponseHead>, retry_idx: u32) -> i64 {
+    if head_opt is .Some(head) {
+        if kiro_pool.parse_retry_after_seconds(head) is .Some(ra) && std.f64.is_finite(ra) {
+            let clamped = std.f64.clamp(ra, 0.1, 30.0)
+            return (clamped * 1000.0).to_i64()
+        }
+    }
+    let delay = std.f64.min(kiro_core.BASE_RETRY_DELAY * std.f64.pow(2.0, retry_idx.to_f64()), 16.0)
+    (delay * 1000.0).to_i64()
+}
+
+/// Executes upstream generation for a single account across EndpointRouter candidates,
+/// ProxyChain, single 403 force-refresh retry, bounded 429/5xx/transport retries, and
+/// pre-header first-chunk verification (for streaming).
+priv fn send_account_generation(
+    app: AppState,
+    acct_id: str,
+    kiro_model: str,
+    acct_max_input: u64,
+    auth: kiro_pool.KiroAuth,
+    bearer_init: str,
+    payload_bytes: Vec<u8>,
+    conv_id: str,
+    ep_settings: kiro_pool.EndpointSettings,
+    stream_req: bool,
+    retry_rate_limits: bool,
+) -> AccountSendResult needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let ep_candidates = select_endpoint_candidates(app, acct_id.clone(), kiro_model.clone(), auth, ep_settings.clone())
+    let read_timeout_s = std.f64.max(app.cfg.streaming_read_timeout, app.cfg.first_token_timeout)
+    let read_timeout_ms = timeout_secs_to_ms(read_timeout_s, 300_000i32)
+    let max_retries_u32: u32 = if stream_req {
+        if app.cfg.first_token_max_retries > 0u32 { app.cfg.first_token_max_retries } else { 1u32 }
+    } else {
+        kiro_core.MAX_RETRIES
+    }
+    let bearer = bearer_init.clone()
+    let refreshed_403 = false
+    let last_status: u16 = 502u16
+    let last_reason: Option<str> = .None
+    let last_orig: str = "Upstream request failed"
+    let last_user: str = kiro_core.client_safe_message(502u16)
+    let cred_dead = false
+
+    let ep_idx: u64 = 0u64
+    while ep_idx < ep_candidates.len() {
+        let ep_opt = ep_candidates[ep_idx].clone()
+        let has_more_eps = ep_idx + 1u64 < ep_candidates.len()
+        let url = resolve_generation_url(app, auth, ep_opt.clone())
+        let inv_id = try { kiro_crypto.uuid_v4()? } catch { _ => conv_id.clone() }
+        let retry: u32 = 0u32
+
+        while retry < max_retries_u32 {
+            let attempt_started_ns = kiro_core.mono_ns()
+            let headers = build_upstream_headers(
+                bearer.clone(),
+                ep_opt.clone(),
+                retry.to_u64(),
+                max_retries_u32.to_u64(),
+                inv_id.clone(),
+            )
+            app.endpoints.note_generation()
+            match send_via_proxy_chain(
+                app,
+                url.clone(),
+                headers,
+                payload_bytes.clone(),
+                30_000i32,
+                read_timeout_ms,
+            ) {
+                .Err(net_err) => {
+                    cool_endpoint(app, ep_opt.clone(), ep_settings.clone())
+                    last_status = 502u16
+                    last_reason = .None
+                    last_orig = net_err.clone()
+                    last_user = safe_client_error(502u16, net_err)
+                    if has_more_eps {
+                        break
+                    }
+                    retry += 1u32
+                    if retry < max_retries_u32 {
+                        std.sys.Clock.sleep(std.time.millis(retry_backoff_ms(.None, retry - 1u32)))
+                    }
+                    continue
+                },
+                .Ok((head, stream, proxy_used)) => {
+                    if head.status == 200u16 {
+                        if stream_req {
+                            match peek_first_stream_chunk(mut stream, attempt_started_ns, app.cfg.first_token_timeout) {
+                                .Ok(first_chunk) => {
+                                    if ep_opt is .Some(ep) {
+                                        app.endpoints.record_success(acct_id.clone(), kiro_model.clone(), ep.key)
+                                    }
+                                    return AccountSendResult.Opened {
+                                        stream: move stream,
+                                        first_chunk: move first_chunk,
+                                        proxy_used,
+                                    }
+                                },
+                                .Err(peek_err) => {
+                                    kiro_pool.UpstreamStream.finish(move stream, app.http_pool)
+                                    cool_endpoint(app, ep_opt.clone(), ep_settings.clone())
+                                    last_status = 502u16
+                                    last_reason = .None
+                                    last_orig = peek_err.clone()
+                                    last_user = safe_client_error(502u16, peek_err)
+                                    if has_more_eps {
+                                        break
+                                    }
+                                    retry += 1u32
+                                    if retry < max_retries_u32 {
+                                        std.sys.Clock.sleep(std.time.millis(retry_backoff_ms(.None, retry - 1u32)))
+                                    }
+                                    continue
+                                },
+                            }
+                        }
+                        if ep_opt is .Some(ep) {
+                            app.endpoints.record_success(acct_id.clone(), kiro_model.clone(), ep.key)
+                        }
+                        return AccountSendResult.Opened {
+                            stream: move stream,
+                            first_chunk: Vec.new<u8>(),
+                            proxy_used,
+                        }
+                    }
+
+                    // Non-200 HTTP response from upstream: read bounded error body.
+                    let err_bytes = match stream.read_all(262_144u64) {
+                        .Ok(b) => move b,
+                        .Err(_) => Vec.new<u8>(),
+                    }
+                    kiro_pool.UpstreamStream.finish(move stream, app.http_pool)
+                    let err_text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move err_bytes))
+                    let err_json: std.json.Value = try {
+                        std.json.Value.parse(err_text.clone())?
+                    } catch {
+                        _ => {
+                            let o = kiro_core.json_empty_obj()
+                            kiro_core.json_obj_set(mut o, "message", kiro_core.json_str(err_text.clone()))
+                            move o
+                        },
+                    }
+                    let info = kiro_core.enhance_kiro_error(err_json, .Some(head.status))
+                    let reason_opt: Option<str> = if info.reason.is_empty() || info.reason == "UNKNOWN" {
+                        kiro_core.reason_of(err_text.clone())
+                    } else {
+                        .Some(info.reason.clone())
+                    }
+
+                    // Context overflow: return immediately with serving account catalog limit.
+                    if kiro_core.is_context_overflow_reason(reason_opt.clone()) || info.reason == "INPUT_TOO_LONG" {
+                        return AccountSendResult.Overflow { limit: acct_max_input }
+                    }
+
+                    // Fatal client error (e.g. 400 validation error): never cool endpoint, never commit_failure, never retry.
+                    let etype = kiro_core.classify_error(head.status, reason_opt.clone())
+                    if etype == kiro_core.ErrorType.Fatal {
+                        return AccountSendResult.Fatal {
+                            status: head.status,
+                            message: safe_client_error(head.status, info.user_message),
+                        }
+                    }
+
+                    // Single force-refresh retry on non-suspension, non-consent HTTP 403.
+                    let is_susp = kiro_core.is_suspension_error(head.status, .Some(info.original_message.clone()), reason_opt.clone())
+                    let is_consent = kiro_core.is_consent_reason(reason_opt.clone())
+                    if head.status == 403u16 && !is_susp && !is_consent && !refreshed_403 {
+                        refreshed_403 = true
+                        match try_force_refresh_token(app, auth) {
+                            .Ok(new_tok) => {
+                                bearer = new_tok
+                                continue
+                            },
+                            .Err(ae) => {
+                                if ae is kiro_pool.AuthError.CredentialDead { .. } {
+                                    cred_dead = true
+                                }
+                                last_status = 403u16
+                                last_reason = reason_opt
+                                last_orig = ae.describe()
+                                last_user = safe_client_error(403u16, info.user_message)
+                                return AccountSendResult.Recoverable {
+                                    status: last_status,
+                                    reason: last_reason,
+                                    original_message: last_orig,
+                                    user_message: last_user,
+                                    credential_dead: cred_dead,
+                                }
+                            },
+                        }
+                    }
+
+                    // 5xx: cool endpoint and rotate endpoint or retry with backoff.
+                    if head.status >= 500u16 {
+                        cool_endpoint(app, ep_opt.clone(), ep_settings.clone())
+                        last_status = head.status
+                        last_reason = reason_opt
+                        last_orig = info.original_message
+                        last_user = safe_client_error(head.status, info.user_message)
+                        if has_more_eps {
+                            break
+                        }
+                        retry += 1u32
+                        if retry < max_retries_u32 {
+                            std.sys.Clock.sleep(std.time.millis(retry_backoff_ms(.Some(head), retry - 1u32)))
+                        }
+                        continue
+                    }
+
+                    // 429: retry with Retry-After / backoff ONLY when single-account pool (`retry_rate_limits`).
+                    // Never cool the endpoint on 429 (or 400/402/403).
+                    if head.status == 429u16 && retry_rate_limits {
+                        last_status = 429u16
+                        last_reason = reason_opt
+                        last_orig = info.original_message
+                        last_user = safe_client_error(429u16, info.user_message)
+                        retry += 1u32
+                        if retry < max_retries_u32 {
+                            std.sys.Clock.sleep(std.time.millis(retry_backoff_ms(.Some(head), retry - 1u32)))
+                            continue
+                        }
+                        return AccountSendResult.Recoverable {
+                            status: last_status,
+                            reason: last_reason,
+                            original_message: last_orig,
+                            user_message: last_user,
+                            credential_dead: false,
+                        }
+                    }
+
+                    // Account-level recoverable error (402 quota, 403 suspension/consent, 429 multi-account, 400 INVALID_MODEL_ID):
+                    // stop trying other endpoints on this account and fail over to another account.
+                    return AccountSendResult.Recoverable {
+                        status: head.status,
+                        reason: reason_opt,
+                        original_message: info.original_message,
+                        user_message: safe_client_error(head.status, info.user_message),
+                        credential_dead: false,
+                    }
+                },
+            }
+        }
+        ep_idx += 1u64
+    }
+
+    AccountSendResult.Recoverable {
+        status: last_status,
+        reason: last_reason,
+        original_message: last_orig,
+        user_message: last_user,
+        credential_dead: cred_dead,
+    }
+}
+
+// ----- Metrics, Calibration & Debug Helpers -------------------------------------------------
+
+priv fn record_generation_metrics(
+    app: AppState,
+    route: str,
+    model: str,
+    key_id: str,
+    account_id: str,
+    client_ip: str,
+    user_agent: Option<str>,
+    effort: Option<str>,
+    status: u16,
+    started_mono_ns: u64,
+    metrics: kiro_proto.StreamMetrics,
+    ttft_ms: Option<i64>,
+    generation_ms: Option<i64>,
+    timed_completion_tokens: i64,
+    upstream_cut: Option<str>,
+) needs { kiro_sqlite.Native, std.sys.Clock } {
+    let norm_model = kiro_core.normalize_model_name(model)
+    let _ = kiro_pool.record_request(app.store, kiro_pool.RequestRecord {
+        route: route.clone(),
+        model: .Some(norm_model.clone()),
+        status,
+        latency_ms: latency_since_ms(started_mono_ns),
+        client_ip: .Some(client_ip.clone()),
+        user_agent: user_agent.clone(),
+        credits: metrics.credits_used,
+        input_tokens: .Some(metrics.input_tokens),
+        output_tokens: .Some(metrics.output_tokens),
+        generation_ms,
+        ttft_ms,
+        effort: effort.clone(),
+        upstream_cut: upstream_cut.clone(),
+    })
+    let timed_opt: Option<i64> = if timed_completion_tokens > 0i64 { .Some(timed_completion_tokens) } else { .None }
+    app.usage.record_tokens(
+        key_id,
+        account_id,
+        norm_model,
+        metrics.input_tokens,
+        metrics.output_tokens,
+        metrics.credits_used,
+        generation_ms,
+        timed_opt,
+    )
+}
+
+/// Updates input token calibration ONLY when upstream actually reported input tokens or
+/// `contextUsagePercentage` (never feeds back synthetic local estimates).
+priv fn record_calibration_observation(
+    app: AppState,
+    session: Option<u64>,
+    model: str,
+    raw_estimate: i64,
+    metrics: kiro_proto.StreamMetrics,
+    max_input_tokens: u64,
+) needs { std.sys.Clock } {
+    if raw_estimate <= 0i64 || !metrics.has_upstream_input_tokens {
+        return
+    }
+    if metrics.context_usage_pct is .Some(pct) && pct > 0.0 {
+        app.calibration.record_context_usage(session, model, raw_estimate, pct, metrics.output_tokens, max_input_tokens)
+    } else if metrics.input_tokens > 0i64 {
+        app.calibration.observe(session, model, raw_estimate, metrics.input_tokens)
+    }
+}
+
+priv fn finish_debug_capture(
+    move cap: Option<kiro_core.DebugCapture>,
+    cfg: kiro_core.Config,
+    status: u16,
+    error: str,
+) needs { kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    if move cap is .Some(dc) {
+        let should_flush = status >= 400u16 || !error.is_empty()
+            || cfg.debug_capture_success || cfg.debug_mode == kiro_core.DebugMode.All
+        if should_flush {
+            let _ = dc.flush(status, error)
+        }
+        dc.release()
+    }
+}
+
+// ----- StreamJob Metadata Envelope (packed cleanly without changing `app.blood`) ------------
+
+priv struct StreamMeta {
+    client_ip: str,
+    user_agent: Option<str>,
+    effort: Option<str>,
+    intercept_web_search: bool,
+    conv_id: str,
+    profile_arn: str,
+    first_chunk: Vec<u8>,
+    followup_req: Option<std.json.Value>,
+}
+
+priv fn pack_stream_meta(m: StreamMeta) -> str {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "ip", kiro_core.json_str(m.client_ip))
+    if m.user_agent is .Some(ua) {
+        kiro_core.json_obj_set(mut obj, "ua", kiro_core.json_str(ua))
+    }
+    if m.effort is .Some(ef) {
+        kiro_core.json_obj_set(mut obj, "ef", kiro_core.json_str(ef))
+    }
+    kiro_core.json_obj_set(mut obj, "ws", kiro_core.json_bool(m.intercept_web_search))
+    kiro_core.json_obj_set(mut obj, "cid", kiro_core.json_str(m.conv_id))
+    kiro_core.json_obj_set(mut obj, "arn", kiro_core.json_str(m.profile_arn))
+    if !m.first_chunk.is_empty() {
+        kiro_core.json_obj_set(mut obj, "fc", kiro_core.json_str(kiro_core.debug_base64_encode(m.first_chunk.view_of())))
+    }
+    if m.followup_req is .Some(req_v) {
+        kiro_core.json_obj_set(mut obj, "req", req_v.clone())
+    }
+    "$STREAM_META_PREFIX${obj.encode()}"
+}
+
+priv fn unpack_stream_meta(raw: str) -> StreamMeta {
+    match kiro_core.strip_prefix(raw.clone(), STREAM_META_PREFIX) {
+        .None => StreamMeta {
+            client_ip: raw.clone(),
+            user_agent: .None,
+            effort: .None,
+            intercept_web_search: false,
+            conv_id: "00000000-0000-4000-8000-000000000000",
+            profile_arn: "",
+            first_chunk: Vec.new<u8>(),
+            followup_req: .None,
+        },
+        .Some(json_str) => {
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(json_str)?) } catch { _ => .None }
+            match parsed {
+                .None => StreamMeta {
+                    client_ip: "",
+                    user_agent: .None,
+                    effort: .None,
+                    intercept_web_search: false,
+                    conv_id: "00000000-0000-4000-8000-000000000000",
+                    profile_arn: "",
+                    first_chunk: Vec.new<u8>(),
+                    followup_req: .None,
+                },
+                .Some(v) => {
+                    let fc: Vec<u8> = match kiro_core.json_get_str(v.clone(), "fc") {
+                        .Some(b64) if !b64.is_empty() => match kiro_core.debug_base64_decode(b64) {
+                            .Ok(bytes) => move bytes,
+                            .Err(_) => Vec.new<u8>(),
+                        },
+                        _ => Vec.new<u8>(),
+                    }
+                    StreamMeta {
+                        client_ip: kiro_core.json_get_str(v.clone(), "ip") ?? "",
+                        user_agent: kiro_core.json_get_str(v.clone(), "ua"),
+                        effort: kiro_core.json_get_str(v.clone(), "ef"),
+                        intercept_web_search: kiro_core.json_get_bool(v.clone(), "ws") ?? false,
+                        conv_id: kiro_core.json_get_str(v.clone(), "cid") ?? "00000000-0000-4000-8000-000000000000",
+                        profile_arn: kiro_core.json_get_str(v.clone(), "arn") ?? "",
+                        first_chunk: move fc,
+                        followup_req: kiro_core.json_get(v, "req"),
+                    }
+                },
+            }
+        },
+    }
+}
+
+// ----- Anthropic MCP web_search Follow-Up Builders ------------------------------------------
+
+priv fn build_anthropic_ws_followup_payload(
+    app: AppState,
+    base_req: std.json.Value,
+    requested_model: str,
+    conv_id: str,
+    profile_arn: str,
+    max_input_tokens: u64,
+    tool_id: str,
+    query: str,
+    summary: str,
+) -> Result<kiro_proto.KiroPayloadResult, str> needs { kiro_tiktoken.Native } {
+    let req = base_req.clone()
+    let msgs = Vec.new<std.json.Value>()
+    if kiro_core.json_get(req.clone(), "messages") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            msgs.push(items.get(i).clone())
+        }
+    }
+    let q_in = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut q_in, "query", kiro_core.json_str(query))
+    let tu_blk = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut tu_blk, "type", kiro_core.json_str("tool_use"))
+    kiro_core.json_obj_set(mut tu_blk, "id", kiro_core.json_str(tool_id.clone()))
+    kiro_core.json_obj_set(mut tu_blk, "name", kiro_core.json_str(kiro_pool.WEB_SEARCH_TOOL_NAME))
+    kiro_core.json_obj_set(mut tu_blk, "input", move q_in)
+    let a_content = Vec.new<std.json.Value>()
+    a_content.push(move tu_blk)
+    let a_msg = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut a_msg, "role", kiro_core.json_str("assistant"))
+    kiro_core.json_obj_set(mut a_msg, "content", kiro_core.json_list(move a_content))
+    msgs.push(move a_msg)
+
+    let tr_blk = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut tr_blk, "type", kiro_core.json_str("tool_result"))
+    kiro_core.json_obj_set(mut tr_blk, "tool_use_id", kiro_core.json_str(tool_id))
+    kiro_core.json_obj_set(mut tr_blk, "content", kiro_core.json_str(summary))
+    let u_content = Vec.new<std.json.Value>()
+    u_content.push(move tr_blk)
+    let u_msg = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut u_msg, "role", kiro_core.json_str("user"))
+    kiro_core.json_obj_set(mut u_msg, "content", kiro_core.json_list(move u_content))
+    msgs.push(move u_msg)
+
+    kiro_core.json_obj_set(mut req, "messages", kiro_core.json_list(move msgs))
+    let prompt_flags = app.settings.prompt_flags()
+    kiro_proto.anthropic_to_kiro_with_context(
+        req,
+        requested_model,
+        conv_id,
+        profile_arn,
+        max_input_tokens,
+        prompt_flags.shorten_tools,
+        prompt_flags.write_hint,
+        app.cfg.shorten_tool_threshold,
+        app.cfg.max_payload_tokens,
+        app.cfg.max_payload_bytes,
+        app.cfg.auto_trim_payload,
+        app.cfg.tool_description_max_length,
+    )
+}
+
+priv fn open_followup_stream(
+    app: AppState,
+    acct_id: str,
+    kiro_model: str,
+    acct_max_input: u64,
+    auth: kiro_pool.KiroAuth,
+    payload: kiro_proto.KiroPayloadResult,
+    conv_id: str,
+    stream_req: bool,
+) -> Option<(kiro_pool.UpstreamStream, Vec<u8>)> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let tunables = app.settings.tunables()
+    let ep_settings = app.settings.endpoint_settings()
+    let px_opt = Option.Some<kiro_pool.ProxyChain>(app.proxies.share())
+    let tok_res = auth.access_token_worker(
+        app.http_pool,
+        app.store,
+        tunables.token_refresh_seconds,
+        px_opt,
+    )
+    if move px_opt is .Some(px) { px.release() }
+    let bearer = match tok_res {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let body_bytes = str_to_bytes(payload.serialized)
+    let send_res = send_account_generation(
+        app,
+        acct_id,
+        kiro_model,
+        acct_max_input,
+        auth,
+        bearer,
+        body_bytes,
+        conv_id,
+        ep_settings,
+        stream_req,
+        false,
+    )
+    match move send_res {
+        .Opened { stream, first_chunk, proxy_used: _ } => .Some((move stream, move first_chunk)),
+        .Overflow { .. } | .Fatal { .. } | .Recoverable { .. } => .None,
+    }
+}
+
+priv fn make_ws_prefix_blocks(
+    srv_id: str,
+    query: str,
+    search_items: Vec<std.json.Value>,
+) -> Vec<std.json.Value> {
+    let q_in = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut q_in, "query", kiro_core.json_str(query))
+
+    let b0 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut b0, "type", kiro_core.json_str("server_tool_use"))
+    kiro_core.json_obj_set(mut b0, "id", kiro_core.json_str(srv_id.clone()))
+    kiro_core.json_obj_set(mut b0, "name", kiro_core.json_str(kiro_pool.WEB_SEARCH_TOOL_NAME))
+    kiro_core.json_obj_set(mut b0, "input", move q_in)
+
+    let b1 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut b1, "type", kiro_core.json_str("web_search_tool_result"))
+    kiro_core.json_obj_set(mut b1, "tool_use_id", kiro_core.json_str(srv_id))
+    kiro_core.json_obj_set(mut b1, "content", kiro_core.json_list(search_items.clone()))
+
+    let out = Vec.new<std.json.Value>()
+    out.push(move b0)
+    out.push(move b1)
+    out
+}
+
+priv fn read_all_kiro_events(
+    move stream: kiro_pool.UpstreamStream,
+    http_pool: kiro_pool.HttpPool,
+    debug_cap: Option<kiro_core.DebugCapture>,
+) -> Result<(Vec<kiro_proto.KiroEvent>, Option<str>), str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let s = move stream
+    let parser = kiro_proto.AwsEventStreamParser.new()
+    let tracker = kiro_proto.CutTracker.new()
+    let events = Vec.new<kiro_proto.KiroEvent>()
+    let read_err: Option<str> = .None
+    loop {
+        match s.read_chunk() {
+            .Ok(.Some(chunk)) => {
+                if debug_cap is .Some(dc) {
+                    dc.chunk("upstream", chunk.view_of())
+                }
+                match tracker.feed_parser_chunk(mut parser, chunk.view_of()) {
+                    .Ok(evs) => {
+                        for ev in move evs { events.push(move ev) }
+                    },
+                    .Err(e) => { read_err = .Some(e); break },
+                }
+            },
+            .Ok(.None) => break,
+            .Err(e) => { read_err = .Some(e); break },
+        }
+    }
+    kiro_pool.UpstreamStream.finish(move s, http_pool)
+    if read_err is .Some(e) {
+        return .Err(e)
+    }
+    match tracker.finish_parser(mut parser) {
+        .Ok(evs) => {
+            for ev in move evs { events.push(move ev) }
+        },
+        .Err(e) => return .Err(e),
+    }
+    .Ok((move events, tracker.cut_reason))
+}
+
+// ----- Native Web Search (Path A) Helper ----------------------------------------------------
+
+priv fn handle_native_web_search(
+    app: AppState,
+    body: std.json.Value,
+    requested_model: str,
+    kiro_model: str,
+    stream_req: bool,
+    est_input_tokens: i64,
+    session: Option<u64>,
+    strategy: str,
+    refresh_threshold_secs: i64,
+    key_id: str,
+    client_ip: str,
+    user_agent: Option<str>,
+    effort: Option<str>,
+    started_mono_ns: u64,
+    move debug_cap: Option<kiro_core.DebugCapture>,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, kiro_tiktoken.Native, std.sys.Clock, std.sys.Fs } {
+    let msgs = kiro_core.json_get(body, "messages") ?? kiro_core.json_empty_list()
+    let query = match kiro_pool.extract_web_search_query(msgs) {
+        .Some(q) if !q.is_empty() => q,
+        _ => {
+            let msg = "Missing web search query"
+            let ev = v1_error_value(true, "invalid_request_error", msg)
+            return finish_error_reply(
+                app,
+                "/v1/messages",
+                .Some(requested_model.clone()),
+                400u16,
+                ev,
+                msg,
+                started_mono_ns,
+                client_ip,
+                user_agent,
+                effort,
+                move debug_cap,
+            )
+        },
+    }
+    app.enter_inflight()
+    let empty_excl = Vec.new<str>()
+    let acct = match app.pool.next_account(kiro_model.clone(), empty_excl.view_of(), session, strategy.clone()) {
+        .Some(h) => move h,
+        .None => {
+            app.leave_inflight()
+            let (st, ev, msg) = unavailability_error(app, kiro_model, requested_model.clone(), true)
+            return finish_error_reply(
+                app,
+                "/v1/messages",
+                .Some(requested_model.clone()),
+                st,
+                ev,
+                msg,
+                started_mono_ns,
+                client_ip,
+                user_agent,
+                effort,
+                move debug_cap,
+            )
+        },
+    }
+    let acct_id = acct.id.clone()
+    let auth = match ensure_account_auth(app, acct) {
+        .Ok(a) => move a,
+        .Err(msg) => {
+            acct.release()
+            app.leave_inflight()
+            let safe = safe_client_error(502u16, msg)
+            let ev = v1_error_value(true, "api_error", safe.clone())
+            return finish_error_reply(
+                app,
+                "/v1/messages",
+                .Some(requested_model.clone()),
+                502u16,
+                ev,
+                safe,
+                started_mono_ns,
+                client_ip,
+                user_agent,
+                effort,
+                move debug_cap,
+            )
+        },
+    }
+    let ws_opt = execute_web_search_with_proxies(app, query.clone(), auth, refresh_threshold_secs)
+    auth.release()
+    let ws = match ws_opt {
+        .Some(r) => move r,
+        .None => {
+            acct.release()
+            app.leave_inflight()
+            let msg = "Web search request failed"
+            let ev = v1_error_value(true, "api_error", msg)
+            return finish_error_reply(
+                app,
+                "/v1/messages",
+                .Some(requested_model.clone()),
+                500u16,
+                ev,
+                msg,
+                started_mono_ns,
+                client_ip,
+                user_agent,
+                effort,
+                move debug_cap,
+            )
+        },
+    }
+    let _ = app.pool.commit_success(acct, kiro_model, session, strategy)
+    acct.release()
+    app.leave_inflight()
+
+    let msg_id = kiro_core.message_id()
+    let tool_id = if !ws.tool_use_id.is_empty() {
+        ws.tool_use_id.clone()
+    } else {
+        let uid = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "ws0000" }
+        "srvtoolu_$uid"
+    }
+    let summary = kiro_pool.format_web_search_summary(query.clone(), ws.results.clone())
+    let out_toks = std.num.max<i64>(1i64, kiro_core.count_tokens(summary, true, requested_model.clone()).to_i64())
+    let metrics = kiro_proto.StreamMetrics.empty()
+    metrics.input_tokens = est_input_tokens
+    metrics.output_tokens = out_toks
+    record_generation_metrics(
+        app,
+        "/v1/messages",
+        requested_model.clone(),
+        key_id,
+        acct_id,
+        client_ip,
+        user_agent,
+        effort,
+        200u16,
+        started_mono_ns,
+        metrics,
+        .None,
+        .None,
+        0i64,
+        .None,
+    )
+    if stream_req {
+        let sse = kiro_pool.build_native_web_search_sse(
+            msg_id,
+            requested_model,
+            query,
+            tool_id,
+            ws.results,
+            est_input_tokens,
+            out_toks,
+        )
+        dc_client_str(debug_cap, sse.clone())
+        finish_debug_capture(move debug_cap, app.cfg.clone(), 200u16, "")
+        with_v1_cors(http.Response.text(200u16, sse).with_content_type("text/event-stream; charset=utf-8"))
+    } else {
+        let resp_val = kiro_pool.build_native_web_search_response(
+            msg_id,
+            requested_model,
+            query,
+            tool_id,
+            ws.results,
+            est_input_tokens,
+            out_toks,
+        )
+        let encoded = resp_val.encode()
+        dc_client_str(debug_cap, encoded.clone())
+        finish_debug_capture(move debug_cap, app.cfg.clone(), 200u16, "")
+        with_v1_cors(json_response_raw(200u16, encoded))
+    }
+}
+
+// ----- Generation pipeline (/v1/messages, /v1/chat/completions, /v1/responses) --------------
+
+pub fn handle_v1_generation(
+    app: AppState,
+    req: http.Request,
+    protocol: u8,
+) -> http.Outcome needs { kiro_sqlite.Native, kiro_crypto.Native, kiro_tiktoken.Native, std.sys.Clock, std.sys.Fs } {
+    let anthropic = protocol == PROTO_ANTHROPIC
+    let route = if protocol == PROTO_ANTHROPIC {
+        "/v1/messages"
+    } else if protocol == PROTO_RESPONSES {
+        "/v1/responses"
+    } else {
+        "/v1/chat/completions"
+    }
+    let started_mono_ns = kiro_core.mono_ns()
+    let client_ip = resolve_client_ip(req, app.cfg.trusted_proxies.view_of())
+    let user_agent = extract_user_agent(req)
+
+    // 1. Auth & quiesce/pause gate (before reading body).
+    let key_id = match identify_v1_key_inner(app, req, anthropic, false, true) {
+        .Ok(k) => k,
+        .Err((st, ev, _)) => {
+            record_error_request(app, route, .None, st, started_mono_ns, client_ip, user_agent, .None)
+            return http.Outcome.Reply(with_v1_cors(json_response(st, ev)))
+        },
+    }
+
+    // 2. Fail-closed API key quota limit gate BEFORE JSON body parsing (402 / 503).
+    if check_limit_gate_val(app, key_id.clone(), anthropic) is .Some((st, ev, _)) {
+        record_error_request(app, route, .None, st, started_mono_ns, client_ip, user_agent, .None)
+        return http.Outcome.Reply(with_v1_cors(json_response(st, ev)))
+    }
+
+    // 3. Start DebugCapture early so malformed JSON and raw `/v1/responses` inputs are captured.
+    let debug_cap: Option<kiro_core.DebugCapture> = kiro_core.DebugCapture.new(app.cfg.clone())
+
+    // 4. Parse JSON object body strictly -> HTTP 422 on invalid/non-object JSON.
+    let raw_body = match parse_v1_json_object(req) {
+        .Ok((v, _)) => {
+            if debug_cap is .Some(dc) {
+                dc.request(v.clone())
+            }
+            move v
+        },
+        .Err((err_msg, raw_str)) => {
+            if debug_cap is .Some(dc) {
+                let raw_obj = kiro_core.json_empty_obj()
+                kiro_core.json_obj_set(mut raw_obj, "_raw", kiro_core.json_str(raw_str))
+                dc.request(raw_obj)
+            }
+            let ev = v1_error_value(anthropic, "invalid_request_error", err_msg.clone())
+            return http.Outcome.Reply(finish_error_reply(
+                app,
+                route,
+                .None,
+                422u16,
+                ev,
+                err_msg,
+                started_mono_ns,
+                client_ip,
+                user_agent,
+                .None,
+                move debug_cap,
+            ))
+        },
+    }
+
+    let effort = extract_effort(raw_body.clone(), anthropic)
+
+    // 5. Translate `/v1/responses` into a chat-completions body via the facade.
+    let responses_shape: Option<kiro_proto.ResponsesShape> = .None
+    let responses_id = ""
+    let body = if protocol == PROTO_RESPONSES {
+        match kiro_proto.responses_request_to_chat_with_tools(raw_body) {
+            .Ok((chat_body, shape)) => {
+                responses_shape = .Some(move shape)
+                responses_id = kiro_proto.new_response_id()
+                move chat_body
+            },
+            .Err(msg) => {
+                let ev = v1_error_value(false, "invalid_request_error", msg.clone())
+                return http.Outcome.Reply(finish_error_reply(
+                    app,
+                    route,
+                    .None,
+                    400u16,
+                    ev,
+                    msg,
+                    started_mono_ns,
+                    client_ip,
+                    user_agent,
+                    effort,
+                    move debug_cap,
+                ))
+            },
+        }
+    } else {
+        move raw_body
+    }
+
+    let requested_model = kiro_core.str_trim(kiro_core.json_get_str(body.clone(), "model") ?? "")
+    if requested_model.is_empty() {
+        let msg = "Missing required field: model"
+        let ev = v1_error_value(anthropic, "invalid_request_error", msg)
+        return http.Outcome.Reply(finish_error_reply(
+            app,
+            route,
+            .None,
+            400u16,
+            ev,
+            msg,
+            started_mono_ns,
+            client_ip,
+            user_agent,
+            effort,
+            move debug_cap,
+        ))
+    }
+    let kiro_model = kiro_core.get_model_id_for_kiro(requested_model.clone())
+
+    // 6. Fail-closed model allow-list gate (403 / 503).
+    if check_model_gate_val(app, key_id.clone(), requested_model.clone(), anthropic) is .Some((st, ev, msg)) {
+        return http.Outcome.Reply(finish_error_reply(
+            app,
+            route,
+            .Some(requested_model),
+            st,
+            ev,
+            msg,
+            started_mono_ns,
+            client_ip,
+            user_agent,
+            effort,
+            move debug_cap,
+        ))
+    }
+
+    let stream_req = kiro_core.json_get_bool(body.clone(), "stream") ?? false
+    let include_reasoning = if anthropic {
+        true
+    } else {
+        kiro_core.json_get_bool(body.clone(), "include_reasoning") ?? true
+    }
+    let parallel_tool_calls = kiro_core.json_get_bool(body.clone(), "parallel_tool_calls") ?? true
+    let strip_fence = !anthropic && kiro_proto.response_format_requests_json(kiro_core.json_get(body.clone(), "response_format"))
+    let session = derive_session_key(req, body.clone(), key_id.clone())
+
+    let tunables = app.settings.tunables()
+    let prompt_flags = app.settings.prompt_flags()
+    let ep_settings = app.settings.endpoint_settings()
+    let strategy = tunables.load_balancing.clone()
+
+    let fallback_max_input: u64 = match kiro_core.fallback_limits(kiro_model.clone()) {
+        .Some(fl) => fl.max_input_tokens,
+        .None => kiro_core.DEFAULT_MAX_INPUT_TOKENS,
+    }
+
+    // Estimated prompt tokens for fallback reporting (never apply CJK correction to prompt tokens).
+    let local_input_estimate: i64 = if anthropic {
+        count_anthropic_request_tokens(body.clone(), false, requested_model.clone())
+    } else {
+        let msgs = kiro_core.json_get(body.clone(), "messages") ?? kiro_core.json_empty_list()
+        let tools = kiro_core.json_get(body.clone(), "tools") ?? kiro_core.json_empty_list()
+        (kiro_core.count_message_tokens(msgs, false, requested_model.clone())
+            + kiro_core.count_tools_tokens(tools, false, requested_model.clone())).to_i64()
+    }
+    let est_input_tokens = app.calibration.calibrate(session, requested_model.clone(), local_input_estimate)
+
+    // 7. Web Search Path A (native server-side web_search_*, always enabled)
+    //    & Path B / mixed-tools normalization + opt-in injection.
+    let intercept_web_search = false
+    if anthropic {
+        if kiro_pool.is_native_web_search_only(body.clone()) {
+            return http.Outcome.Reply(handle_native_web_search(
+                app,
+                body,
+                requested_model,
+                kiro_model,
+                stream_req,
+                est_input_tokens,
+                session,
+                strategy,
+                tunables.token_refresh_seconds,
+                key_id,
+                client_ip,
+                user_agent,
+                effort,
+                started_mono_ns,
+                move debug_cap,
+            ))
+        }
+        let has_native_ws = kiro_pool.normalize_native_web_search(mut body)
+        let injected_ws = kiro_pool.inject_web_search_tool(mut body, kiro_pool.WebSearchProtocol.Anthropic, app.cfg.web_search_enabled)
+        intercept_web_search = has_native_ws || injected_ws || app.cfg.web_search_enabled
+    } else {
+        let injected_ws = kiro_pool.inject_web_search_tool(mut body, kiro_pool.WebSearchProtocol.OpenAI, app.cfg.web_search_enabled)
+        intercept_web_search = injected_ws || app.cfg.web_search_enabled
+    }
+
+    app.enter_inflight()
+    let conv_id = try { kiro_crypto.uuid_v4()? } catch { _ => "00000000-0000-4000-8000-000000000000" }
+    let excluded = Vec.new<str>()
+    let pool_count = app.pool.count()
+    let max_attempts: u64 = std.num.max<u64>(pool_count * 2u64, 1u64)
+    let retry_rate_limits = pool_count <= 1u64
+    let last_err_status: u16 = 503u16
+    let last_err_val: Option<std.json.Value> = .None
+    let last_err_msg = ""
+
+    let attempt: u64 = 0u64
+    while attempt < max_attempts {
+        attempt += 1u64
+        let acct_opt = app.pool.next_account_gated(
+            kiro_model.clone(),
+            excluded.view_of(),
+            session,
+            strategy.clone(),
+            app.concurrency,
+            tunables.max_account_concurrency.to_u64(),
+        )
+        let acct = match move acct_opt {
+            .Some(h) => move h,
+            .None => break,
+        }
+        let acct_id = acct.id.clone()
+        excluded.push(acct_id.clone())
+
+        // Acquire concurrency slot (global + per-account) with configured timed queue wait.
+        let g_lim = tunables.max_concurrency.to_u64()
+        let a_lim = tunables.max_account_concurrency.to_u64()
+        let slot_held = false
+        if g_lim > 0u64 || a_lim > 0u64 {
+            match app.concurrency.acquire(acct_id.clone(), g_lim, a_lim, tunables.queue_timeout_seconds) {
+                .Ok(()) => { slot_held = true },
+                .Err(wait_err) => {
+                    acct.release()
+                    last_err_status = 503u16
+                    last_err_msg = safe_client_error(503u16, wait_err)
+                    let et = if anthropic { "overloaded_error" } else { "server_error" }
+                    last_err_val = .Some(v1_error_value(anthropic, et, last_err_msg.clone()))
+                    continue
+                },
+            }
+        }
+
+        // Resolve auth + access token using runtime tunable refresh threshold and ProxyChain.
+        let auth = match ensure_account_auth(app, acct) {
+            .Ok(a) => move a,
+            .Err(msg) => {
+                if slot_held { app.concurrency.release_slot(acct_id.clone(), g_lim, a_lim) }
+                let _ = app.pool.commit_failure(acct, kiro_model.clone(), kiro_core.ErrorType.Recoverable, 500u16, .None, .Some(msg.clone()))
+                acct.release()
+                last_err_status = 502u16
+                last_err_msg = safe_client_error(502u16, msg)
+                last_err_val = .Some(v1_error_value(anthropic, "api_error", last_err_msg.clone()))
+                continue
+            },
+        }
+        let px_opt = Option.Some<kiro_pool.ProxyChain>(app.proxies.share())
+        let tok_res = auth.access_token_worker(
+            app.http_pool,
+            app.store,
+            tunables.token_refresh_seconds,
+            px_opt,
+        )
+        if move px_opt is .Some(px) { px.release() }
+        let bearer = match tok_res {
+            .Ok(t) => t,
+            .Err(ae) => {
+                let is_dead = ae is kiro_pool.AuthError.CredentialDead { .. }
+                let msg = ae.describe()
+                auth.release()
+                if slot_held { app.concurrency.release_slot(acct_id.clone(), g_lim, a_lim) }
+                if is_dead {
+                    let _ = app.pool.commit_credential_dead(acct, 401u16)
+                } else {
+                    let _ = app.pool.commit_failure(acct, kiro_model.clone(), kiro_core.ErrorType.Recoverable, 401u16, .None, .Some(msg.clone()))
+                }
+                acct.release()
+                last_err_status = 502u16
+                last_err_msg = safe_client_error(502u16, msg)
+                last_err_val = .Some(v1_error_value(anthropic, "api_error", last_err_msg.clone()))
+                continue
+            },
+        }
+
+        // Serving account's catalog max_input_tokens (falls back to table / DEFAULT_MAX_INPUT_TOKENS).
+        let acct_max_input = acct.models.max_input_tokens(kiro_model.clone())
+        let eff_max_input = if acct_max_input > 0u64 { acct_max_input } else { fallback_max_input }
+
+        // Build Kiro JSON payload for this account's profileArn & tool description limit.
+        let profile_arn = auth.request_profile_arn() ?? (auth.profile_arn() ?? "")
+        let payload_res = if anthropic {
+            kiro_proto.anthropic_to_kiro_with_context(
+                body.clone(),
+                requested_model.clone(),
+                conv_id.clone(),
+                profile_arn.clone(),
+                eff_max_input,
+                prompt_flags.shorten_tools,
+                prompt_flags.write_hint,
+                app.cfg.shorten_tool_threshold,
+                app.cfg.max_payload_tokens,
+                app.cfg.max_payload_bytes,
+                app.cfg.auto_trim_payload,
+                app.cfg.tool_description_max_length,
+            )
+        } else {
+            kiro_proto.openai_to_kiro_with_context(
+                body.clone(),
+                requested_model.clone(),
+                conv_id.clone(),
+                profile_arn.clone(),
+                eff_max_input,
+                prompt_flags.shorten_tools,
+                prompt_flags.write_hint,
+                app.cfg.shorten_tool_threshold,
+                app.cfg.max_payload_tokens,
+                app.cfg.max_payload_bytes,
+                app.cfg.auto_trim_payload,
+                app.cfg.tool_description_max_length,
+            )
+        }
+        let payload = match payload_res {
+            .Ok(p) => move p,
+            .Err(err_msg) => {
+                auth.release()
+                if slot_held { app.concurrency.release_slot(acct_id.clone(), g_lim, a_lim) }
+                acct.release()
+                app.leave_inflight()
+                if parse_too_large_error(err_msg.clone()) is .Some((sz, lim)) {
+                    let ev = context_overflow_value(anthropic, sz, lim.to_i64())
+                    return http.Outcome.Reply(finish_error_reply(
+                        app,
+                        route,
+                        .Some(requested_model),
+                        400u16,
+                        ev,
+                        err_msg,
+                        started_mono_ns,
+                        client_ip,
+                        user_agent,
+                        effort,
+                        move debug_cap,
+                    ))
+                }
+                if kiro_core.str_contains(err_msg, "TooLarge") || kiro_core.str_contains(err_msg, "exceeds") {
+                    let ev = context_overflow_value(anthropic, est_input_tokens.to_u64(), eff_max_input.to_i64())
+                    return http.Outcome.Reply(finish_error_reply(
+                        app,
+                        route,
+                        .Some(requested_model),
+                        400u16,
+                        ev,
+                        err_msg,
+                        started_mono_ns,
+                        client_ip,
+                        user_agent,
+                        effort,
+                        move debug_cap,
+                    ))
+                }
+                let ev = v1_error_value(anthropic, "invalid_request_error", err_msg.clone())
+                return http.Outcome.Reply(finish_error_reply(
+                    app,
+                    route,
+                    .Some(requested_model),
+                    400u16,
+                    ev,
+                    err_msg,
+                    started_mono_ns,
+                    client_ip,
+                    user_agent,
+                    effort,
+                    move debug_cap,
+                ))
+            },
+        }
+        if anthropic {
+            if payload.shorten_stats is .Some(st) {
+                app.prompt_filter.record(st)
+            }
+        }
+        if debug_cap is .Some(dc) {
+            dc.kiro_request(payload.payload.clone())
+        }
+
+        // Measure built Kiro payload tokens for accurate calibration & overflow reporting.
+        let measured_payload_tokens = kiro_core.measure_payload(payload.payload.clone()).0.to_i64()
+        let raw_estimate = if measured_payload_tokens > 0i64 {
+            measured_payload_tokens
+        } else {
+            local_input_estimate
+        }
+        let calibrated_input = app.calibration.calibrate(session, requested_model.clone(), raw_estimate)
+
+        let body_bytes = str_to_bytes(payload.serialized)
+        let send_res = send_account_generation(
+            app,
+            acct_id.clone(),
+            kiro_model.clone(),
+            eff_max_input,
+            auth,
+            bearer,
+            body_bytes,
+            conv_id.clone(),
+            ep_settings.clone(),
+            stream_req,
+            retry_rate_limits,
+        )
+
+        match move send_res {
+            .Overflow { limit } => {
+                auth.release()
+                if slot_held { app.concurrency.release_slot(acct_id.clone(), g_lim, a_lim) }
+                acct.release()
+                app.leave_inflight()
+                let tok_u = if raw_estimate > 0i64 { raw_estimate.to_u64() } else { est_input_tokens.to_u64() }
+                let ev = context_overflow_value(anthropic, tok_u, limit.to_i64())
+                return http.Outcome.Reply(finish_error_reply(
+                    app,
+                    route,
+                    .Some(requested_model),
+                    400u16,
+                    ev,
+                    "context overflow",
+                    started_mono_ns,
+                    client_ip,
+                    user_agent,
+                    effort,
+                    move debug_cap,
+                ))
+            },
+            .Fatal { status, message } => {
+                auth.release()
+                if slot_held { app.concurrency.release_slot(acct_id.clone(), g_lim, a_lim) }
+                acct.release()
+                app.leave_inflight()
+                let ev = if anthropic {
+                    v1_error_value(true, "api_error", message.clone())
+                } else {
+                    v1_error_value(false, "kiro_api_error", message.clone(), .None, .Some("$status"))
+                }
+                return http.Outcome.Reply(finish_error_reply(
+                    app,
+                    route,
+                    .Some(requested_model),
+                    status,
+                    ev,
+                    message,
+                    started_mono_ns,
+                    client_ip,
+                    user_agent,
+                    effort,
+                    move debug_cap,
+                ))
+            },
+            .Recoverable { status, reason, original_message, user_message, credential_dead } => {
+                auth.release()
+                if slot_held { app.concurrency.release_slot(acct_id.clone(), g_lim, a_lim) }
+                if credential_dead {
+                    let _ = app.pool.commit_credential_dead(acct, status)
+                } else {
+                    let _ = app.pool.commit_failure(
+                        acct,
+                        kiro_model.clone(),
+                        kiro_core.ErrorType.Recoverable,
+                        status,
+                        reason,
+                        .Some(original_message),
+                    )
+                }
+                acct.release()
+                last_err_status = status
+                last_err_msg = user_message.clone()
+                last_err_val = .Some(v1_error_value(anthropic, "api_error", user_message))
+                if retry_rate_limits {
+                    break
+                }
+                continue
+            },
+            .Opened { stream, first_chunk, proxy_used: _ } => {
+                if stream_req {
+                    auth.release()
+                    let flight_id = app.streams.alloc()
+                    let meta = StreamMeta {
+                        client_ip: client_ip.clone(),
+                        user_agent: user_agent.clone(),
+                        effort: effort.clone(),
+                        intercept_web_search,
+                        conv_id: conv_id.clone(),
+                        profile_arn: profile_arn.clone(),
+                        first_chunk: move first_chunk,
+                        followup_req: if anthropic && intercept_web_search { .Some(body.clone()) } else { .None },
+                    }
+                    let job = StreamJob {
+                        flight_id,
+                        protocol,
+                        stream: move stream,
+                        account: move acct,
+                        slot_held,
+                        slot_global_limit: g_lim,
+                        slot_account_limit: a_lim,
+                        model: requested_model,
+                        kiro_model,
+                        route: route.clone(),
+                        key_id,
+                        client_ip: pack_stream_meta(meta),
+                        input_tokens: calibrated_input,
+                        session,
+                        strategy,
+                        started_mono_ns,
+                        include_reasoning,
+                        parallel_tool_calls,
+                        strip_fence,
+                        responses_id,
+                        responses_shape,
+                        max_input_tokens: eff_max_input.to_i64(),
+                        raw_input_estimate: raw_estimate,
+                        debug_capture: move debug_cap,
+                    }
+                    match app.stream_jobs.push(move job) {
+                        .None => {
+                            let sse_head = http.ResponseHead.sse()
+                            let sse_head2 = try { sse_head.with_header("Access-Control-Allow-Origin", "*")? } catch { _ => http.ResponseHead.sse() }
+                            return http.Outcome.Pull { head: move sse_head2, flight: http.FlightId.new(flight_id) }
+                        },
+                        .Some(rejected) => {
+                            app.streams.cancel(flight_id)
+                            rejected.release_unused(app.http_pool, app.concurrency)
+                            app.leave_inflight()
+                            let msg = "Server is shutting down"
+                            let ev = v1_error_value(anthropic, "api_error", msg)
+                            record_error_request(app, route, .None, 503u16, started_mono_ns, client_ip, user_agent, effort)
+                            return http.Outcome.Reply(with_v1_cors(json_response(503u16, ev)))
+                        },
+                    }
+                }
+
+                // Non-streaming buffered path: read all AWS event-stream frames, handle optional Path B / mixed-tools MCP web_search.
+                let (events, cut_reason) = match read_all_kiro_events(move stream, app.http_pool, debug_cap) {
+                    .Ok(pair) => pair,
+                    .Err(err_msg) => {
+                        auth.release()
+                        if slot_held { app.concurrency.release_slot(acct_id.clone(), g_lim, a_lim) }
+                        let _ = app.pool.commit_failure(acct, kiro_model.clone(), kiro_core.ErrorType.Recoverable, 502u16, .None, .Some(err_msg.clone()))
+                        acct.release()
+                        app.leave_inflight()
+                        let safe = safe_client_error(502u16, err_msg)
+                        let ev = v1_error_value(anthropic, "api_error", safe.clone())
+                        return http.Outcome.Reply(finish_error_reply(
+                            app,
+                            route,
+                            .Some(requested_model),
+                            502u16,
+                            ev,
+                            safe,
+                            started_mono_ns,
+                            client_ip,
+                            user_agent,
+                            effort,
+                            move debug_cap,
+                        ))
+                    },
+                }
+
+                let now_i = kiro_pool.now_i64()
+                let uid = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "blood0000" }
+                let msg_id = "msg_$uid"
+                let cmpl_id = "chatcmpl-$uid"
+
+                let collected: Result<(std.json.Value, kiro_proto.StreamMetrics), str> = if protocol == PROTO_ANTHROPIC {
+                    match kiro_proto.collect_anthropic(
+                        events.view_of(),
+                        requested_model.clone(),
+                        msg_id.clone(),
+                        calibrated_input,
+                        eff_max_input,
+                        intercept_web_search,
+                        cut_reason.clone(),
+                    ) {
+                        .Err(e) => .Err(e),
+                        .Ok((first_val, first_met)) => {
+                            if first_met.intercepted_web_search is .Some(ws_call) {
+                                let ws_opt = execute_web_search_with_proxies(
+                                    app,
+                                    ws_call.query.clone(),
+                                    auth,
+                                    tunables.token_refresh_seconds,
+                                )
+                                let (srv_id, search_items, summary) = match ws_opt {
+                                    .Some(res) => {
+                                        let sid = if !res.tool_use_id.is_empty() { res.tool_use_id } else { "srvtoolu_$uid" }
+                                        (
+                                            sid,
+                                            kiro_pool.format_web_search_content(res.results.clone()),
+                                            kiro_pool.format_web_search_summary(ws_call.query.clone(), res.results),
+                                        )
+                                    },
+                                    .None => (
+                                        "srvtoolu_$uid",
+                                        Vec.new<std.json.Value>(),
+                                        "\n<web_search>\nSearch failed for \"${ws_call.query}\".\n</web_search>\n",
+                                    ),
+                                }
+                                let prefix = make_ws_prefix_blocks(srv_id.clone(), ws_call.query.clone(), search_items)
+                                let followup_done: Option<(std.json.Value, kiro_proto.StreamMetrics)> = match build_anthropic_ws_followup_payload(
+                                    app,
+                                    body.clone(),
+                                    requested_model.clone(),
+                                    conv_id.clone(),
+                                    profile_arn.clone(),
+                                    eff_max_input,
+                                    if !ws_call.tool_use_id.is_empty() { ws_call.tool_use_id.clone() } else { srv_id.clone() },
+                                    ws_call.query.clone(),
+                                    summary.clone(),
+                                ) {
+                                    .Ok(fu_payload) => {
+                                        if debug_cap is .Some(dc) {
+                                            dc.kiro_request(fu_payload.payload.clone())
+                                        }
+                                        let fu_opt = open_followup_stream(
+                                            app,
+                                            acct_id.clone(),
+                                            kiro_model.clone(),
+                                            eff_max_input,
+                                            auth,
+                                            fu_payload,
+                                            conv_id.clone(),
+                                            false,
+                                        )
+                                        match move fu_opt {
+                                            .Some((fu_stream, _)) => {
+                                                match read_all_kiro_events(move fu_stream, app.http_pool, debug_cap) {
+                                                    .Ok((fu_evs, fu_cut)) => {
+                                                        match kiro_proto.collect_anthropic(
+                                                            fu_evs.view_of(),
+                                                            requested_model.clone(),
+                                                            msg_id.clone(),
+                                                            calibrated_input,
+                                                            eff_max_input,
+                                                            false,
+                                                            fu_cut,
+                                                            prefix.clone(),
+                                                        ) {
+                                                            .Ok(pair) => .Some(pair),
+                                                            .Err(_) => .None,
+                                                        }
+                                                    },
+                                                    .Err(_) => .None,
+                                                }
+                                            },
+                                            .None => .None,
+                                        }
+                                    },
+                                    .Err(_) => .None,
+                                }
+                                match followup_done {
+                                    .Some((fu_val, fu_met)) => .Ok((move fu_val, fu_met)),
+                                    .None => {
+                                        // Graceful fallback: return prefix blocks + summary text block.
+                                        let fallback_blocks = prefix
+                                        let tb = kiro_core.json_empty_obj()
+                                        kiro_core.json_obj_set(mut tb, "type", kiro_core.json_str("text"))
+                                        kiro_core.json_obj_set(mut tb, "text", kiro_core.json_str(summary.clone()))
+                                        fallback_blocks.push(move tb)
+                                        let fb_val = first_val
+                                        kiro_core.json_obj_set(mut fb_val, "content", kiro_core.json_list(move fallback_blocks))
+                                        kiro_core.json_obj_set(mut fb_val, "stop_reason", kiro_core.json_str("end_turn"))
+                                        let fb_met = first_met
+                                        fb_met.output_tokens += kiro_core.count_tokens(summary, true, requested_model.clone()).to_i64()
+                                        .Ok((move fb_val, fb_met))
+                                    },
+                                }
+                            } else {
+                                .Ok((move first_val, first_met))
+                            }
+                        },
+                    }
+                } else {
+                    match kiro_proto.collect_openai(
+                        events.view_of(),
+                        requested_model.clone(),
+                        cmpl_id,
+                        now_i,
+                        calibrated_input,
+                        eff_max_input,
+                        include_reasoning,
+                        parallel_tool_calls,
+                        strip_fence,
+                        intercept_web_search,
+                        cut_reason,
+                    ) {
+                        .Err(e) => .Err(e),
+                        .Ok((chat_val, met)) => {
+                            let final_chat = chat_val
+                            let final_met = met
+                            if final_met.intercepted_web_search is .Some(ws_call) {
+                                let ws_opt = execute_web_search_with_proxies(
+                                    app,
+                                    ws_call.query.clone(),
+                                    auth,
+                                    tunables.token_refresh_seconds,
+                                )
+                                let summary = match ws_opt {
+                                    .Some(res) => kiro_pool.format_web_search_summary(ws_call.query.clone(), res.results),
+                                    .None => "\n<web_search>\nSearch failed for \"${ws_call.query}\".\n</web_search>\n",
+                                }
+                                if kiro_core.json_pointer(final_chat.clone(), "/choices/0/message") is .Some(msg_v) && msg_v.is_object() {
+                                    let prev_c = kiro_core.json_get_str(msg_v.clone(), "content") ?? ""
+                                    let merged = "$prev_c$summary"
+                                    let updated_msg = msg_v
+                                    kiro_core.json_obj_set(mut updated_msg, "content", kiro_core.json_str(merged))
+                                    if kiro_core.json_get(final_chat.clone(), "choices") is .Some(.List { items }) && items.len() > 0u64 {
+                                        let c0 = items.get(0u64).clone()
+                                        kiro_core.json_obj_set(mut c0, "message", move updated_msg)
+                                        let next_choices = Vec.new<std.json.Value>()
+                                        next_choices.push(move c0)
+                                        for ci in 1u64..items.len() {
+                                            next_choices.push(items.get(ci).clone())
+                                        }
+                                        kiro_core.json_obj_set(mut final_chat, "choices", kiro_core.json_list(move next_choices))
+                                    }
+                                    final_met.output_tokens += kiro_core.count_tokens(summary, true, requested_model.clone()).to_i64()
+                                }
+                            }
+                            if protocol == PROTO_RESPONSES {
+                                let shape = responses_shape ?? kiro_proto.ResponsesShape.empty(requested_model.clone())
+                                let resp_val = kiro_proto.chat_completion_to_responses(
+                                    final_chat,
+                                    requested_model.clone(),
+                                    shape,
+                                    responses_id,
+                                    now_i,
+                                )
+                                .Ok((move resp_val, final_met))
+                            } else {
+                                .Ok((move final_chat, final_met))
+                            }
+                        },
+                    }
+                }
+
+                auth.release()
+                if slot_held { app.concurrency.release_slot(acct_id.clone(), g_lim, a_lim) }
+
+                match collected {
+                    .Ok((resp_json, metrics)) => {
+                        let _ = app.pool.commit_success(acct, kiro_model.clone(), session, strategy)
+                        acct.release()
+                        record_calibration_observation(app, session, requested_model.clone(), raw_estimate, metrics, eff_max_input)
+                        let encoded = resp_json.encode()
+                        dc_client_str(debug_cap, encoded.clone())
+                        finish_debug_capture(move debug_cap, app.cfg.clone(), 200u16, "")
+                        app.leave_inflight()
+                        // Non-streaming records NO speed (AGENTS.md).
+                        record_generation_metrics(
+                            app,
+                            route,
+                            requested_model,
+                            key_id,
+                            acct_id,
+                            client_ip,
+                            user_agent,
+                            effort,
+                            200u16,
+                            started_mono_ns,
+                            metrics,
+                            .None,
+                            .None,
+                            0i64,
+                            metrics.cut_reason.clone(),
+                        )
+                        return http.Outcome.Reply(with_v1_cors(json_response_raw(200u16, encoded)))
+                    },
+                    .Err(e) => {
+                        let _ = app.pool.commit_failure(acct, kiro_model.clone(), kiro_core.ErrorType.Recoverable, 502u16, .None, .Some(e.clone()))
+                        acct.release()
+                        app.leave_inflight()
+                        let safe = safe_client_error(502u16, e)
+                        let ev = v1_error_value(anthropic, "api_error", safe.clone())
+                        return http.Outcome.Reply(finish_error_reply(
+                            app,
+                            route,
+                            .Some(requested_model),
+                            502u16,
+                            ev,
+                            safe,
+                            started_mono_ns,
+                            client_ip,
+                            user_agent,
+                            effort,
+                            move debug_cap,
+                        ))
+                    },
+                }
+            },
+        }
+    }
+
+    app.leave_inflight()
+    // Check pool-wide permanent unavailability FIRST (404 missing model, 402 exhausted quota,
+    // 403 suspended/signed-out) so a spent pool never answers 503 (AGENTS.md, `src/routes_v1.rs:799-835`).
+    let (unavail_st, unavail_ev, unavail_msg) = unavailability_error(app, kiro_model, requested_model.clone(), anthropic)
+    if unavail_st != 503u16 {
+        return http.Outcome.Reply(finish_error_reply(
+            app,
+            route,
+            .Some(requested_model),
+            unavail_st,
+            unavail_ev,
+            unavail_msg,
+            started_mono_ns,
+            client_ip,
+            user_agent,
+            effort,
+            move debug_cap,
+        ))
+    }
+    if retry_rate_limits {
+        if last_err_val is .Some(ev) {
+            return http.Outcome.Reply(finish_error_reply(
+                app,
+                route,
+                .Some(requested_model),
+                last_err_status,
+                ev,
+                last_err_msg,
+                started_mono_ns,
+                client_ip,
+                user_agent,
+                effort,
+                move debug_cap,
+            ))
+        }
+    }
+    http.Outcome.Reply(finish_error_reply(
+        app,
+        route,
+        .Some(requested_model),
+        unavail_st,
+        unavail_ev,
+        unavail_msg,
+        started_mono_ns,
+        client_ip,
+        user_agent,
+        effort,
+        move debug_cap,
+    ))
+}
+
+pub fn handle_messages(
+    app: AppState,
+    req: http.Request,
+) -> http.Outcome needs { kiro_sqlite.Native, kiro_crypto.Native, kiro_tiktoken.Native, std.sys.Clock, std.sys.Fs } {
+    handle_v1_generation(app, req, PROTO_ANTHROPIC)
+}
+
+pub fn handle_chat_completions(
+    app: AppState,
+    req: http.Request,
+) -> http.Outcome needs { kiro_sqlite.Native, kiro_crypto.Native, kiro_tiktoken.Native, std.sys.Clock, std.sys.Fs } {
+    handle_v1_generation(app, req, PROTO_OPENAI)
+}
+
+pub fn handle_responses(
+    app: AppState,
+    req: http.Request,
+) -> http.Outcome needs { kiro_sqlite.Native, kiro_crypto.Native, kiro_tiktoken.Native, std.sys.Clock, std.sys.Fs } {
+    handle_v1_generation(app, req, PROTO_RESPONSES)
+}
+
+// ----- Live SSE Stream Pump Worker (runs in background `fork` tasks) ------------------------
+
+priv fn emit_client_frame(
+    app: AppState,
+    flight_id: u64,
+    frame: str,
+    debug_capture: Option<kiro_core.DebugCapture>,
+    mut last_emit_ns: u64,
+) -> bool needs { std.sys.Clock } {
+    if frame.is_empty() { return false }
+    dc_client_str(debug_capture, frame.clone())
+    let ok = app.streams.push_str(flight_id, frame)
+    last_emit_ns = kiro_core.mono_ns()
+    ok
+}
+
+priv fn maybe_emit_keepalive(
+    app: AppState,
+    flight_id: u64,
+    protocol: u8,
+    debug_capture: Option<kiro_core.DebugCapture>,
+    mut last_emit_ns: u64,
+) needs { std.sys.Clock } {
+    let now_ns = kiro_core.mono_ns()
+    if now_ns >= last_emit_ns + SSE_KEEPALIVE_INTERVAL_NS {
+        let ka = if protocol == PROTO_ANTHROPIC {
+            kiro_proto.anthropic_keepalive_sse()
+        } else if protocol == PROTO_RESPONSES {
+            kiro_proto.responses_keepalive_sse()
+        } else {
+            kiro_proto.openai_keepalive_sse()
+        }
+        let _ = emit_client_frame(app, flight_id, ka, debug_capture, mut last_emit_ns)
+        app.wake_reactor()
+    }
+}
+
+priv fn push_events_into_stream(
+    app: AppState,
+    flight_id: u64,
+    protocol: u8,
+    evs: Vec<kiro_proto.KiroEvent>,
+    mut ant_st: kiro_proto.AnthropicStreamState,
+    mut oai_st: kiro_proto.OpenAIStreamState,
+    mut resp_st: kiro_proto.ResponsesStreamState,
+    mut timer: kiro_pool.GenerationTimer,
+    debug_capture: Option<kiro_core.DebugCapture>,
+    mut last_emit_ns: u64,
+) -> Result<bool, str> needs { kiro_tiktoken.Native, std.sys.Clock } {
+    let emitted_any = false
+    for ev in evs {
+        if kiro_proto.is_output_event(ev.clone()) {
+            timer.mark_now()
+        }
+        if protocol == PROTO_ANTHROPIC {
+            match ant_st.push_event(ev.clone()) {
+                .Ok(frames) => {
+                    for f in frames {
+                        let _ = emit_client_frame(app, flight_id, f, debug_capture, mut last_emit_ns)
+                        emitted_any = true
+                    }
+                },
+                .Err(e) => return .Err(e),
+            }
+        } else if protocol == PROTO_OPENAI {
+            match oai_st.push_event(ev.clone()) {
+                .Ok(frames) => {
+                    for f in frames {
+                        let _ = emit_client_frame(app, flight_id, f, debug_capture, mut last_emit_ns)
+                        emitted_any = true
+                    }
+                },
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            match oai_st.push_event(ev.clone()) {
+                .Ok(chat_frames) => {
+                    for cf in chat_frames {
+                        let r_frames = resp_st.push_chat_sse(cf)
+                        for rf in r_frames {
+                            let _ = emit_client_frame(app, flight_id, rf, debug_capture, mut last_emit_ns)
+                            emitted_any = true
+                        }
+                    }
+                },
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    .Ok(emitted_any)
+}
+
+/// Pumps one live OpenSSL `UpstreamStream` into `app.streams`, waking the HTTP reactor on every
+/// emitted SSE frame, running Path B / mixed-tools MCP `web_search` follow-ups when intercepted,
+/// emitting 10s SSE keepalives and mid-stream error frames, and committing pool health + TTFT/TPOT
+/// usage accounting on completion.
+pub fn run_stream_job(
+    app: AppState,
+    move job: StreamJob,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, kiro_tiktoken.Native, std.sys.Clock, std.sys.Fs } {
+    let StreamJob {
+        flight_id, protocol, stream, account, slot_held, slot_global_limit, slot_account_limit,
+        model, kiro_model, route, key_id, client_ip: packed_meta,
+        input_tokens, session, strategy, started_mono_ns,
+        include_reasoning, parallel_tool_calls, strip_fence: _,
+        responses_id, responses_shape, max_input_tokens,
+        raw_input_estimate, debug_capture,
+    } = move job
+    let meta = unpack_stream_meta(packed_meta)
+    let client_ip = meta.client_ip.clone()
+    let user_agent = meta.user_agent.clone()
+    let effort = meta.effort.clone()
+    let acct_id = account.id.clone()
+    let max_in_u64 = if max_input_tokens > 0i64 { max_input_tokens.to_u64() } else { kiro_core.DEFAULT_MAX_INPUT_TOKENS }
+    let uid = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "blood0000" }
+    let now_i = kiro_pool.now_i64()
+    let tunables = app.settings.tunables()
+
+    let parser = kiro_proto.AwsEventStreamParser.new()
+    let tracker = kiro_proto.CutTracker.new()
+    let timer = kiro_pool.GenerationTimer.start(started_mono_ns)
+    let last_emit_ns = kiro_core.mono_ns()
+
+    let ant_st = kiro_proto.AnthropicStreamState.new(
+        model.clone(),
+        "msg_$uid",
+        input_tokens,
+        max_in_u64,
+        meta.intercept_web_search,
+    )
+    let oai_st = kiro_proto.OpenAIStreamState.new(
+        model.clone(),
+        "chatcmpl-$uid",
+        now_i,
+        input_tokens,
+        max_in_u64,
+        include_reasoning,
+        parallel_tool_calls,
+        meta.intercept_web_search,
+    )
+    let r_shape = responses_shape ?? kiro_proto.ResponsesShape.empty(model.clone())
+    let resp_st = kiro_proto.ResponsesStreamState.new(model.clone(), responses_id.clone(), now_i, r_shape)
+
+    let stream_err: Option<str> = .None
+    let client_cancelled = false
+    let metrics = kiro_proto.StreamMetrics.empty()
+    let pending_anth_ws: Option<kiro_proto.InterceptedWebSearch> = .None
+
+    if protocol == PROTO_RESPONSES {
+        let init_frames = resp_st.start()
+        for f in init_frames {
+            let _ = emit_client_frame(app, flight_id, f, debug_capture, mut last_emit_ns)
+        }
+        app.wake_reactor()
+    }
+
+    // 1. Feed pre-header peeked first chunk (if any) before reading remaining chunks.
+    if !meta.first_chunk.is_empty() {
+        if debug_capture is .Some(dc) {
+            dc.chunk("upstream", meta.first_chunk.view_of())
+        }
+        match tracker.feed_parser_chunk(mut parser, meta.first_chunk.view_of()) {
+            .Ok(evs) => {
+                match push_events_into_stream(
+                    app,
+                    flight_id,
+                    protocol,
+                    evs,
+                    mut ant_st,
+                    mut oai_st,
+                    mut resp_st,
+                    mut timer,
+                    debug_capture,
+                    mut last_emit_ns,
+                ) {
+                    .Ok(emitted) => {
+                        if emitted { app.wake_reactor() }
+                    },
+                    .Err(e) => { stream_err = .Some(e) },
+                }
+            },
+            .Err(e) => { stream_err = .Some(e) },
+        }
+    }
+
+    // 2. Pump remaining chunks from primary upstream stream.
+    let read_budget_ns: u64 = if std.f64.is_finite(app.cfg.streaming_read_timeout) && app.cfg.streaming_read_timeout > 0.0 {
+        (app.cfg.streaming_read_timeout * 1_000_000_000.0).to_u64()
+    } else {
+        300_000_000_000u64
+    }
+    let last_chunk_ns = kiro_core.mono_ns()
+
+    while stream_err.is_none() {
+        if app.streams.is_cancelled(flight_id) {
+            client_cancelled = true
+            break
+        }
+        // Check OpenAI / Responses intercepted Path B web_search live during the stream.
+        if protocol != PROTO_ANTHROPIC {
+            if oai_st.take_intercepted_web_search() is .Some(ws_call) {
+                maybe_emit_keepalive(app, flight_id, protocol, debug_capture, mut last_emit_ns)
+                let summary = match ensure_account_auth(app, account) {
+                    .Ok(auth) => {
+                        let res = execute_web_search_with_proxies(app, ws_call.query.clone(), auth, tunables.token_refresh_seconds)
+                        auth.release()
+                        match res {
+                            .Some(r) => kiro_pool.format_web_search_summary(ws_call.query.clone(), r.results),
+                            .None => "\n<web_search>\nSearch failed for \"${ws_call.query}\".\n</web_search>\n",
+                        }
+                    },
+                    .Err(_) => "\n<web_search>\nSearch failed for \"${ws_call.query}\".\n</web_search>\n",
+                }
+                match oai_st.push_web_search_summary(summary) {
+                    .Ok(s_frames) => {
+                        for sf in s_frames {
+                            if protocol == PROTO_RESPONSES {
+                                for rf in resp_st.push_chat_sse(sf) {
+                                    let _ = emit_client_frame(app, flight_id, rf, debug_capture, mut last_emit_ns)
+                                }
+                            } else {
+                                let _ = emit_client_frame(app, flight_id, sf, debug_capture, mut last_emit_ns)
+                            }
+                        }
+                        app.wake_reactor()
+                    },
+                    .Err(e) => { stream_err = .Some(e); break },
+                }
+            }
+        } else if pending_anth_ws.is_none() {
+            if ant_st.take_intercepted_web_search() is .Some(ws_call) {
+                pending_anth_ws = .Some(ws_call)
+            }
+        }
+
+        match stream.read_chunk() {
+            .Ok(.Some(chunk)) => {
+                last_chunk_ns = kiro_core.mono_ns()
+                if debug_capture is .Some(dc) {
+                    dc.chunk("upstream", chunk.view_of())
+                }
+                let evs = match tracker.feed_parser_chunk(mut parser, chunk.view_of()) {
+                    .Ok(v) => move v,
+                    .Err(e) => { stream_err = .Some(e); break },
+                }
+                match push_events_into_stream(
+                    app,
+                    flight_id,
+                    protocol,
+                    evs,
+                    mut ant_st,
+                    mut oai_st,
+                    mut resp_st,
+                    mut timer,
+                    debug_capture,
+                    mut last_emit_ns,
+                ) {
+                    .Ok(emitted) => {
+                        if emitted {
+                            app.wake_reactor()
+                        } else {
+                            maybe_emit_keepalive(app, flight_id, protocol, debug_capture, mut last_emit_ns)
+                        }
+                    },
+                    .Err(e) => { stream_err = .Some(e); break },
+                }
+            },
+            .Ok(.None) => break,
+            .Err(e) => {
+                if kiro_core.mono_ns() >= last_chunk_ns + read_budget_ns {
+                    stream_err = .Some("Upstream streaming read timed out")
+                } else {
+                    stream_err = .Some(e)
+                }
+                break
+            },
+        }
+    }
+
+    kiro_pool.UpstreamStream.finish(move stream, app.http_pool)
+
+    // Flush parser tail from primary stream.
+    if stream_err.is_none() && !client_cancelled {
+        match tracker.finish_parser(mut parser) {
+            .Ok(tail_evs) => {
+                match push_events_into_stream(
+                    app,
+                    flight_id,
+                    protocol,
+                    tail_evs,
+                    mut ant_st,
+                    mut oai_st,
+                    mut resp_st,
+                    mut timer,
+                    debug_capture,
+                    mut last_emit_ns,
+                ) {
+                    .Ok(emitted) => {
+                        if emitted { app.wake_reactor() }
+                    },
+                    .Err(e) => { stream_err = .Some(e) },
+                }
+            },
+            .Err(e) => { stream_err = .Some(e) },
+        }
+    }
+
+    // Check any final intercepted OpenAI web_search from parser tail.
+    if stream_err.is_none() && !client_cancelled && protocol != PROTO_ANTHROPIC {
+        if oai_st.take_intercepted_web_search() is .Some(ws_call) {
+            let summary = match ensure_account_auth(app, account) {
+                .Ok(auth) => {
+                    let res = execute_web_search_with_proxies(app, ws_call.query.clone(), auth, tunables.token_refresh_seconds)
+                    auth.release()
+                    match res {
+                        .Some(r) => kiro_pool.format_web_search_summary(ws_call.query.clone(), r.results),
+                        .None => "\n<web_search>\nSearch failed for \"${ws_call.query}\".\n</web_search>\n",
+                    }
+                },
+                .Err(_) => "\n<web_search>\nSearch failed for \"${ws_call.query}\".\n</web_search>\n",
+            }
+            match oai_st.push_web_search_summary(summary) {
+                .Ok(s_frames) => {
+                    for sf in s_frames {
+                        if protocol == PROTO_RESPONSES {
+                            for rf in resp_st.push_chat_sse(sf) {
+                                let _ = emit_client_frame(app, flight_id, rf, debug_capture, mut last_emit_ns)
+                            }
+                        } else {
+                            let _ = emit_client_frame(app, flight_id, sf, debug_capture, mut last_emit_ns)
+                        }
+                    }
+                    app.wake_reactor()
+                },
+                .Err(e) => { stream_err = .Some(e) },
+            }
+        }
+    }
+
+    // 3. Anthropic Path B / mixed-tools MCP `web_search` execution & streaming follow-up turn.
+    if stream_err.is_none() && !client_cancelled && protocol == PROTO_ANTHROPIC {
+        if pending_anth_ws.is_none() {
+            if ant_st.take_intercepted_web_search() is .Some(ws_call) {
+                pending_anth_ws = .Some(ws_call)
+            }
+        }
+        if pending_anth_ws is .Some(ws_call) {
+            maybe_emit_keepalive(app, flight_id, protocol, debug_capture, mut last_emit_ns)
+            let auth_opt = ensure_account_auth(app, account)
+            let (srv_id, search_items, summary) = match auth_opt {
+                .Ok(auth) => {
+                    let res = execute_web_search_with_proxies(app, ws_call.query.clone(), auth, tunables.token_refresh_seconds)
+                    auth.release()
+                    match res {
+                        .Some(r) => {
+                            let sid = if !r.tool_use_id.is_empty() { r.tool_use_id } else { "srvtoolu_$uid" }
+                            (
+                                sid,
+                                kiro_pool.format_web_search_content(r.results.clone()),
+                                kiro_pool.format_web_search_summary(ws_call.query.clone(), r.results),
+                            )
+                        },
+                        .None => (
+                            "srvtoolu_$uid",
+                            Vec.new<std.json.Value>(),
+                            "\n<web_search>\nSearch failed for \"${ws_call.query}\".\n</web_search>\n",
+                        ),
+                    }
+                },
+                .Err(_) => (
+                    "srvtoolu_$uid",
+                    Vec.new<std.json.Value>(),
+                    "\n<web_search>\nSearch failed for \"${ws_call.query}\".\n</web_search>\n",
+                ),
+            }
+            match ant_st.emit_web_search_result_and_reset(
+                srv_id.clone(),
+                ws_call.query.clone(),
+                kiro_core.json_list(move search_items),
+            ) {
+                .Ok(ws_frames) => {
+                    for wf in ws_frames {
+                        let _ = emit_client_frame(app, flight_id, wf, debug_capture, mut last_emit_ns)
+                    }
+                    app.wake_reactor()
+                },
+                .Err(e) => { stream_err = .Some(e) },
+            }
+
+            if stream_err.is_none() {
+                ant_st.intercept_web_search = false
+                let ran_followup = false
+                if meta.followup_req is .Some(base_req) {
+                    if build_anthropic_ws_followup_payload(
+                        app,
+                        base_req,
+                        model.clone(),
+                        meta.conv_id.clone(),
+                        meta.profile_arn.clone(),
+                        max_in_u64,
+                        if !ws_call.tool_use_id.is_empty() { ws_call.tool_use_id } else { srv_id },
+                        ws_call.query,
+                        summary.clone(),
+                    ) is .Ok(fu_payload) {
+                        if debug_capture is .Some(dc) {
+                            dc.kiro_request(fu_payload.payload.clone())
+                        }
+                        if ensure_account_auth(app, account) is .Ok(fu_auth) {
+                            let opened = open_followup_stream(
+                                app,
+                                acct_id.clone(),
+                                kiro_model.clone(),
+                                max_in_u64,
+                                fu_auth,
+                                fu_payload,
+                                meta.conv_id.clone(),
+                                true,
+                            )
+                            fu_auth.release()
+                            if move opened is .Some((fu_stream, fu_first)) {
+                                ran_followup = true
+                                let fu_parser = kiro_proto.AwsEventStreamParser.new()
+                                let fu_tracker = kiro_proto.CutTracker.new()
+                                if !fu_first.is_empty() {
+                                    if debug_capture is .Some(dc) {
+                                        dc.chunk("upstream", fu_first.view_of())
+                                    }
+                                    match fu_tracker.feed_parser_chunk(mut fu_parser, fu_first.view_of()) {
+                                        .Ok(evs) => {
+                                            match push_events_into_stream(
+                                                app,
+                                                flight_id,
+                                                protocol,
+                                                evs,
+                                                mut ant_st,
+                                                mut oai_st,
+                                                mut resp_st,
+                                                mut timer,
+                                                debug_capture,
+                                                mut last_emit_ns,
+                                            ) {
+                                                .Ok(em) => { if em { app.wake_reactor() } },
+                                                .Err(e) => { stream_err = .Some(e) },
+                                            }
+                                        },
+                                        .Err(e) => { stream_err = .Some(e) },
+                                    }
+                                }
+                                while stream_err.is_none() && !app.streams.is_cancelled(flight_id) {
+                                    match fu_stream.read_chunk() {
+                                        .Ok(.Some(ch)) => {
+                                            if debug_capture is .Some(dc) {
+                                                dc.chunk("upstream", ch.view_of())
+                                            }
+                                            match fu_tracker.feed_parser_chunk(mut fu_parser, ch.view_of()) {
+                                                .Ok(evs) => {
+                                                    match push_events_into_stream(
+                                                        app,
+                                                        flight_id,
+                                                        protocol,
+                                                        evs,
+                                                        mut ant_st,
+                                                        mut oai_st,
+                                                        mut resp_st,
+                                                        mut timer,
+                                                        debug_capture,
+                                                        mut last_emit_ns,
+                                                    ) {
+                                                        .Ok(em) => {
+                                                            if em { app.wake_reactor() }
+                                                            else { maybe_emit_keepalive(app, flight_id, protocol, debug_capture, mut last_emit_ns) }
+                                                        },
+                                                        .Err(e) => { stream_err = .Some(e); break },
+                                                    }
+                                                },
+                                                .Err(e) => { stream_err = .Some(e); break },
+                                            }
+                                        },
+                                        .Ok(.None) => break,
+                                        .Err(e) => { stream_err = .Some(e); break },
+                                    }
+                                }
+                                kiro_pool.UpstreamStream.finish(move fu_stream, app.http_pool)
+                                if stream_err.is_none() {
+                                    if fu_tracker.finish_parser(mut fu_parser) is .Ok(tail) {
+                                        let _ = push_events_into_stream(
+                                            app,
+                                            flight_id,
+                                            protocol,
+                                            tail,
+                                            mut ant_st,
+                                            mut oai_st,
+                                            mut resp_st,
+                                            mut timer,
+                                            debug_capture,
+                                            mut last_emit_ns,
+                                        )
+                                        app.wake_reactor()
+                                    }
+                                    if fu_tracker.cut_reason is .Some(cr) {
+                                        ant_st.set_cut_reason(.Some(cr))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !ran_followup && stream_err.is_none() {
+                    // Graceful fallback: emit search summary directly as text.
+                    let fb_evs = Vec.new<kiro_proto.KiroEvent>()
+                    fb_evs.push(kiro_proto.KiroEvent.Content(summary))
+                    let _ = push_events_into_stream(
+                        app,
+                        flight_id,
+                        protocol,
+                        fb_evs,
+                        mut ant_st,
+                        mut oai_st,
+                        mut resp_st,
+                        mut timer,
+                        debug_capture,
+                        mut last_emit_ns,
+                    )
+                    app.wake_reactor()
+                }
+            }
+        }
+    }
+
+    if slot_held {
+        app.concurrency.release_slot(acct_id.clone(), slot_global_limit, slot_account_limit)
+    }
+
+    // 4. Finalize stream state (attaching exact `tracker.cut_reason`).
+    if stream_err.is_none() && !client_cancelled {
+        if protocol == PROTO_ANTHROPIC {
+            if pending_anth_ws.is_none() {
+                ant_st.set_cut_reason(tracker.cut_reason.clone())
+            }
+            match ant_st.finish() {
+                .Ok((frames, met)) => {
+                    metrics = met
+                    for f in frames {
+                        let _ = emit_client_frame(app, flight_id, f, debug_capture, mut last_emit_ns)
+                    }
+                },
+                .Err(e) => { stream_err = .Some(e) },
+            }
+        } else if protocol == PROTO_OPENAI {
+            oai_st.set_cut_reason(tracker.cut_reason.clone())
+            match oai_st.finish() {
+                .Ok((frames, met)) => {
+                    metrics = met
+                    for f in frames {
+                        let _ = emit_client_frame(app, flight_id, f, debug_capture, mut last_emit_ns)
+                    }
+                },
+                .Err(e) => { stream_err = .Some(e) },
+            }
+        } else {
+            oai_st.set_cut_reason(tracker.cut_reason.clone())
+            match oai_st.finish() {
+                .Ok((cframes, met)) => {
+                    metrics = met
+                    for cf in cframes {
+                        for rf in resp_st.push_chat_sse(cf) {
+                            let _ = emit_client_frame(app, flight_id, rf, debug_capture, mut last_emit_ns)
+                        }
+                    }
+                    for rf in resp_st.finish() {
+                        let _ = emit_client_frame(app, flight_id, rf, debug_capture, mut last_emit_ns)
+                    }
+                },
+                .Err(e) => { stream_err = .Some(e) },
+            }
+        }
+    }
+
+    // 5. Commit outcome, mid-stream error frames, calibration, metrics & debug capture.
+    if client_cancelled {
+        app.streams.abort(flight_id)
+        app.wake_reactor()
+        account.release()
+        finish_debug_capture(move debug_capture, app.cfg.clone(), 499u16, "client disconnected")
+        app.leave_inflight()
+        record_error_request(app, route, .Some(model), 499u16, started_mono_ns, client_ip, user_agent, effort)
+        return
+    }
+
+    match stream_err {
+        .None => {
+            app.streams.finish(flight_id)
+            app.wake_reactor()
+            let _ = app.pool.commit_success(account, kiro_model.clone(), session, strategy)
+            account.release()
+            record_calibration_observation(app, session, model.clone(), raw_input_estimate, metrics, max_in_u64)
+            finish_debug_capture(move debug_capture, app.cfg.clone(), 200u16, "")
+            app.leave_inflight()
+            // Benchmark TPOT speed definition (AGENTS.md):
+            // `(output_tokens - 1) / (t_last - t_first)`, separate from `ttft_ms`.
+            let ttft_ms = timer.ttft_ms()
+            let gen_ms = timer.generation_ms()
+            let timed_toks = kiro_pool.timed_completion_for(metrics.output_tokens, gen_ms)
+            record_generation_metrics(
+                app,
+                route,
+                model,
+                key_id,
+                acct_id,
+                client_ip,
+                user_agent,
+                effort,
+                200u16,
+                started_mono_ns,
+                metrics,
+                ttft_ms,
+                gen_ms,
+                timed_toks,
+                metrics.cut_reason.clone(),
+            )
+        },
+        .Some(err_msg) => {
+            let safe_msg = safe_client_error(502u16, err_msg.clone())
+            if protocol == PROTO_ANTHROPIC {
+                let err_frame = kiro_proto.anthropic_error_sse("api_error", safe_msg.clone())
+                let _ = emit_client_frame(app, flight_id, err_frame, debug_capture, mut last_emit_ns)
+                app.streams.finish(flight_id)
+            } else if protocol == PROTO_RESPONSES {
+                for rf in resp_st.push_error("server_error", safe_msg.clone()) {
+                    let _ = emit_client_frame(app, flight_id, rf, debug_capture, mut last_emit_ns)
+                }
+                app.streams.finish(flight_id)
+            } else {
+                app.streams.abort(flight_id)
+            }
+            app.wake_reactor()
+            let _ = app.pool.commit_failure(account, kiro_model.clone(), kiro_core.ErrorType.Recoverable, 502u16, .None, .Some(err_msg.clone()))
+            account.release()
+            finish_debug_capture(move debug_capture, app.cfg.clone(), 502u16, err_msg)
+            app.leave_inflight()
+            record_error_request(app, route, .Some(model), 502u16, started_mono_ns, client_ip, user_agent, effort)
+        },
+    }
+}

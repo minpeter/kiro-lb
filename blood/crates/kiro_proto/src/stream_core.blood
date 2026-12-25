@@ -1,0 +1,796 @@
+/// Protocol-neutral upstream Kiro event stream types, cut/truncation tracking,
+/// stop-reason mapping, token accounting helpers, and SSE order validators (`src/stream_core.rs`).
+namespace kiro_proto
+
+pub const NO_EVENTS: str = "Upstream stream ended before any events were received"
+pub const BAD_ORDER: str = "Invalid assistant content event order"
+pub const MALFORMED_TOOL_INPUT: str = "Malformed upstream tool input"
+
+/// Protocol-neutral events emitted by the upstream Kiro event-stream parser + `CutTracker`.
+pub enum KiroEvent {
+    Content(str),
+    Thinking { text: str, is_first: bool },
+    ThinkingSignature(str),
+    RedactedThinking(str),
+    ToolUse(std.json.Value),
+    Usage(std.json.Value),
+    Metering(MeteringEvent),
+    ContextUsage(f64),
+    StopReason(str),
+    Done { cut: bool },
+}
+
+/// True when `ev` represents model output (text, thinking, redacted thinking, or tool use),
+/// matching `src/stream_anthropic.rs:200-206` for TTFT / TPOT timing.
+pub fn is_output_event(ev: KiroEvent) -> bool {
+    match ev {
+        .Content(_) => true,
+        .Thinking { .. } => true,
+        .RedactedThinking(_) => true,
+        .ToolUse(_) => true,
+        _ => false,
+    }
+}
+
+/// Captured Path B / mixed-tools `web_search` tool call intercepted from the upstream stream.
+@derive(std.Eq, std.Show)
+pub struct InterceptedWebSearch {
+    pub tool_use_id: str,
+    pub query: str,
+    pub signature: str,
+}
+
+/// Summary metrics produced at the end of a stream or non-streaming collection.
+pub struct StreamMetrics {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub credits_used: Option<f64>,
+    pub context_usage_pct: Option<f64>,
+    pub stop_reason: str,
+    pub cut: bool,
+    pub cut_reason: Option<str> = .None,
+    pub tool_call_count: u64,
+    pub has_upstream_input_tokens: bool = false,
+    pub intercepted_web_search: Option<InterceptedWebSearch> = .None,
+}
+
+pub fn StreamMetrics.empty() -> StreamMetrics {
+    StreamMetrics {
+        input_tokens: 0i64,
+        output_tokens: 0i64,
+        cache_read_tokens: 0i64,
+        cache_write_tokens: 0i64,
+        credits_used: .None,
+        context_usage_pct: .None,
+        stop_reason: "",
+        cut: false,
+        cut_reason: .None,
+        tool_call_count: 0u64,
+        has_upstream_input_tokens: false,
+        intercepted_web_search: .None,
+    }
+}
+
+/// Parsed upstream token and cache usage reported by `messageMetadataEvent` or legacy metering frames.
+/// Fields remain `.None` unless explicitly reported.
+pub struct UpstreamTokenUsage {
+    pub uncached_input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_read_input_tokens: Option<i64>,
+    pub cache_write_input_tokens: Option<i64>,
+}
+
+pub fn UpstreamTokenUsage.new() -> UpstreamTokenUsage {
+    UpstreamTokenUsage {
+        uncached_input_tokens: .None,
+        output_tokens: .None,
+        cache_read_input_tokens: .None,
+        cache_write_input_tokens: .None,
+    }
+}
+
+priv fn sc_read_nonneg_i64(source: std.json.Value, keys: [str]) -> Option<i64> {
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if kiro_core.json_get(source.clone(), k) is .Some(v) && v.is_number() {
+            if v.as_f64() is .Some(n) && std.f64.is_finite(n) && n >= 0.0 {
+                return .Some(n.to_i64())
+            }
+        }
+    }
+    .None
+}
+
+pub fn UpstreamTokenUsage.merge_from(mut u: UpstreamTokenUsage, value: std.json.Value) {
+    let source = match kiro_core.json_get(value.clone(), "tokenUsage") {
+        .Some(v) if v.is_object() => v,
+        _ => value.clone(),
+    }
+    let uncached_keys: [str; 2] = ["uncachedInputTokens", "uncached_input_tokens"]
+    if sc_read_nonneg_i64(source.clone(), uncached_keys) is .Some(n) {
+        u.uncached_input_tokens = .Some(n)
+    }
+    let output_keys: [str; 2] = ["outputTokens", "output_tokens"]
+    if sc_read_nonneg_i64(source.clone(), output_keys) is .Some(n) {
+        u.output_tokens = .Some(n)
+    }
+    let cache_read_keys: [str; 2] = ["cacheReadInputTokens", "cache_read_input_tokens"]
+    if sc_read_nonneg_i64(source.clone(), cache_read_keys) is .Some(n) {
+        u.cache_read_input_tokens = .Some(n)
+    }
+    let cache_write_keys: [str; 4] = [
+        "cacheWriteInputTokens",
+        "cache_write_input_tokens",
+        "cacheCreationInputTokens",
+        "cache_creation_input_tokens",
+    ]
+    if sc_read_nonneg_i64(source, cache_write_keys) is .Some(n) {
+        u.cache_write_input_tokens = .Some(n)
+    }
+}
+
+pub fn UpstreamTokenUsage.has_cache_fields(u: UpstreamTokenUsage) -> bool {
+    (u.cache_read_input_tokens is .Some(_)) || (u.cache_write_input_tokens is .Some(_))
+}
+
+pub fn UpstreamTokenUsage.cache_total(u: UpstreamTokenUsage) -> i64 {
+    let r = u.cache_read_input_tokens ?? 0i64
+    let w = u.cache_write_input_tokens ?? 0i64
+    r + w
+}
+
+pub fn UpstreamTokenUsage.total_input_tokens(u: UpstreamTokenUsage) -> Option<i64> {
+    match u.uncached_input_tokens {
+        .Some(uncached) => .Some(uncached + u.cache_total()),
+        .None => .None,
+    }
+}
+
+/// Derives `(prompt_tokens, total_tokens)` from Kiro's `contextUsagePercentage` and model context window.
+pub fn tokens_from_context_usage(
+    pct: Option<f64>,
+    completion: i64,
+    max_input_tokens: u64,
+) -> Option<(i64, i64)> {
+    let p = match pct {
+        .Some(v) if std.f64.is_finite(v) && v > 0.0 => v,
+        _ => return .None,
+    }
+    let total = ((p / 100.0) * max_input_tokens.to_f64()).to_i64()
+    let prompt = if total > completion { total - completion } else { 0i64 }
+    .Some((prompt, total))
+}
+
+priv fn sc_norm_stop_reason(s: Option<str>) -> str {
+    match s {
+        .Some(v) => kiro_core.to_ascii_upper(kiro_core.str_trim(v)),
+        .None => "",
+    }
+}
+
+/// Maps a Kiro stop reason to an OpenAI `finish_reason`.
+pub fn stop_reason_to_openai(s: Option<str>) -> Option<str> {
+    let n = sc_norm_stop_reason(s)
+    if n == "END_TURN" || n == "STOP_SEQUENCE" || n == "COMPLETE" {
+        return .Some("stop")
+    }
+    if n == "MAX_TOKENS" || n == "MAX_TOKEN" || n == "LENGTH" || n == "MODEL_CONTEXT_WINDOW_EXCEEDED" {
+        return .Some("length")
+    }
+    if n == "TOOL_USE" {
+        return .Some("tool_calls")
+    }
+    if n == "CONTENT_FILTERED" || n == "CONTENT_FILTER" || n == "GUARDRAIL_INTERVENED" {
+        return .Some("content_filter")
+    }
+    .None
+}
+
+/// Maps a Kiro stop reason to an Anthropic `stop_reason`.
+pub fn stop_reason_to_anthropic(s: Option<str>) -> Option<str> {
+    let n = sc_norm_stop_reason(s)
+    if n == "END_TURN" || n == "COMPLETE" {
+        return .Some("end_turn")
+    }
+    if n == "STOP_SEQUENCE" {
+        return .Some("stop_sequence")
+    }
+    if n == "MAX_TOKENS" || n == "MAX_TOKEN" || n == "LENGTH" || n == "MODEL_CONTEXT_WINDOW_EXCEEDED" {
+        return .Some("max_tokens")
+    }
+    if n == "TOOL_USE" {
+        return .Some("tool_use")
+    }
+    if n == "CONTENT_FILTERED" || n == "CONTENT_FILTER" || n == "GUARDRAIL_INTERVENED" {
+        return .Some("refusal")
+    }
+    .None
+}
+
+/// Returns true when the upstream stop reason indicates output truncation.
+pub fn stop_reason_is_truncated(s: Option<str>) -> bool {
+    let n = sc_norm_stop_reason(s)
+    n == "MAX_TOKENS" || n == "MAX_TOKEN" || n == "LENGTH"
+}
+
+/// Tracks upstream cuts on long tool calls / mid-stream errors so cut tool calls are dropped
+/// and the turn ends cleanly as `max_tokens` / `length` instead of failing with 500.
+pub struct CutTracker {
+    pub produced: bool,
+    pub tools: bool,
+    pub cut: bool,
+    pub cut_reason: Option<str>,
+    pub pending_tool: Option<str>,
+    pub discard_pending: bool,
+    pub received: bool,
+}
+
+pub fn CutTracker.new() -> CutTracker {
+    CutTracker {
+        produced: false,
+        tools: false,
+        cut: false,
+        cut_reason: .None,
+        pending_tool: .None,
+        discard_pending: false,
+        received: false,
+    }
+}
+
+priv fn sc_cut_tool(mut ct: CutTracker, t: std.json.Value) -> Result<Option<KiroEvent>, str> {
+    let has_parse_err = match kiro_core.json_get(t.clone(), "_parse_error") {
+        .Some(v) if !v.is_null() => true,
+        _ => false,
+    }
+    if !has_parse_err {
+        ct.produced = true
+        ct.tools = true
+        return Result.Ok(.Some(KiroEvent.ToolUse(t.clone())))
+    }
+    let truncated = kiro_core.json_get_bool(t.clone(), "_truncation_detected") == .Some(true)
+    if !truncated {
+        return Result.Err(MALFORMED_TOOL_INPUT)
+    }
+    let name = match kiro_core.json_pointer(t, "/function/name") {
+        .Some(v) => v.as_str() ?? "unknown",
+        .None => "unknown",
+    }
+    ct.cut = true
+    ct.cut_reason = .Some(name)
+    Result.Ok(.None)
+}
+
+priv fn sc_cut_upstream_error(
+    mut ct: CutTracker,
+    reason: str,
+    message: str,
+) -> Result<Option<KiroEvent>, str> {
+    let _ = message
+    if ct.pending_tool.clone() is .Some(name) {
+        ct.discard_pending = true
+        ct.cut = true
+        ct.cut_reason = .Some(name)
+        return Result.Ok(.None)
+    }
+    if !ct.produced {
+        return Result.Err("Kiro reported $reason")
+    }
+    ct.cut = true
+    ct.cut_reason = .Some(reason.clone())
+    Result.Ok(.None)
+}
+
+/// Converts a single `ParsedEvent` through the `CutTracker`.
+pub fn CutTracker.convert_event(
+    mut ct: CutTracker,
+    e: ParsedEvent,
+) -> Result<Option<KiroEvent>, str> {
+    let produced = match e {
+        .Content(c) => !c.is_empty(),
+        .Reasoning(text) => !text.is_empty(),
+        .Signature(s) => !s.is_empty(),
+        .RedactedThinking(d) => !d.is_empty(),
+        _ => false,
+    }
+    if produced {
+        ct.produced = true
+    }
+    match e {
+        .Content(c) => Result.Ok(.Some(KiroEvent.Content(c.clone()))),
+        .Usage(u) => Result.Ok(.Some(KiroEvent.Usage(u.clone()))),
+        .Metering(m) => Result.Ok(.Some(KiroEvent.Metering(m.clone()))),
+        .ContextUsage(p) => Result.Ok(.Some(KiroEvent.ContextUsage(p))),
+        .StopReason(r) => Result.Ok(.Some(KiroEvent.StopReason(r.clone()))),
+        .Reasoning(text) => {
+            if text.is_empty() {
+                Result.Ok(.None)
+            } else {
+                Result.Ok(.Some(KiroEvent.Thinking { text: text.clone(), is_first: false }))
+            }
+        },
+        .Signature(s) => Result.Ok(.Some(KiroEvent.ThinkingSignature(s.clone()))),
+        .RedactedThinking(d) => {
+            if d.is_empty() {
+                Result.Ok(.None)
+            } else {
+                Result.Ok(.Some(KiroEvent.RedactedThinking(d.clone())))
+            }
+        },
+        .ToolUse(t) => sc_cut_tool(mut ct, t.clone()),
+        .UpstreamError { reason, message } => {
+            sc_cut_upstream_error(mut ct, reason.clone(), message.clone())
+        },
+    }
+}
+
+/// Feeds raw AWS event-stream bytes through `parser` and converts frames via `CutTracker`.
+pub fn CutTracker.feed_parser_chunk(
+    mut ct: CutTracker,
+    mut parser: AwsEventStreamParser,
+    chunk: [u8],
+) -> Result<Vec<KiroEvent>, str> needs { kiro_crypto.Native } {
+    let raw_events = parser.feed(chunk)
+    ct.pending_tool = parser.pending_tool_name()
+    let out = Vec.with_capacity<KiroEvent>(raw_events.len())
+    for i in 0u64..raw_events.len() {
+        let ev = raw_events[i].clone()
+        match ct.convert_event(ev) {
+            .Ok(.Some(ke)) => out.push(move ke),
+            .Ok(.None) => {},
+            .Err(err) => {
+                if ct.discard_pending {
+                    ct.discard_pending = false
+                    parser.discard_pending_tool()
+                }
+                return Result.Err(err)
+            },
+        }
+    }
+    if ct.discard_pending {
+        ct.discard_pending = false
+        parser.discard_pending_tool()
+    }
+    if !out.is_empty() {
+        ct.received = true
+    }
+    Result.Ok(out)
+}
+
+/// Finalizes the parser at EOF: drains unemitted tool calls, verifies output/cut state,
+/// emits `StopReason("MAX_TOKENS")` when cut without completed tools, and appends `Done { cut }`.
+pub fn CutTracker.finish_parser(
+    mut ct: CutTracker,
+    mut parser: AwsEventStreamParser,
+) -> Result<Vec<KiroEvent>, str> {
+    let out = Vec.new<KiroEvent>()
+    let unemitted = parser.get_unemitted_tool_calls()
+    for i in 0u64..unemitted.len() {
+        ct.received = true
+        match sc_cut_tool(mut ct, unemitted[i].clone()) {
+            .Ok(.Some(ke)) => out.push(move ke),
+            .Ok(.None) => {},
+            .Err(err) => return Result.Err(err),
+        }
+    }
+    if !ct.received && !ct.cut {
+        return Result.Err(NO_EVENTS)
+    }
+    if ct.cut && !ct.tools {
+        out.push(KiroEvent.StopReason("MAX_TOKENS"))
+    }
+    out.push(KiroEvent.Done { cut: ct.cut })
+    Result.Ok(out)
+}
+
+/// Aggregated result of collecting a sequence of `KiroEvent`s (matches `stream_core::StreamResult`).
+pub struct StreamResult {
+    pub content: str,
+    pub thinking_content: str,
+    pub thinking_signature: str,
+    pub content_blocks: Vec<std.json.Value>,
+    pub tool_calls: Vec<std.json.Value>,
+    pub usage: Option<std.json.Value>,
+    pub usage_reported: bool,
+    pub metering: Option<MeteringEvent>,
+    pub upstream_usage: UpstreamTokenUsage,
+    pub context_usage_percentage: Option<f64>,
+    pub stop_reason: Option<str>,
+    pub cut: bool,
+    pub cut_reason: Option<str> = .None,
+}
+
+pub fn StreamResult.empty() -> StreamResult {
+    StreamResult {
+        content: "",
+        thinking_content: "",
+        thinking_signature: "",
+        content_blocks: Vec.new<std.json.Value>(),
+        tool_calls: Vec.new<std.json.Value>(),
+        usage: .None,
+        usage_reported: false,
+        metering: .None,
+        upstream_usage: UpstreamTokenUsage.new(),
+        context_usage_percentage: .None,
+        stop_reason: .None,
+        cut: false,
+        cut_reason: .None,
+    }
+}
+
+/// Collects a slice of `KiroEvent`s into a `StreamResult`, merging adjacent blocks,
+/// attaching thinking signatures, merging metering/usage metadata, and deduplicating bracket tools.
+pub fn collect_kiro_events(events: [KiroEvent]) -> Result<StreamResult, str> needs { kiro_crypto.Native } {
+    let r = StreamResult.empty()
+    let received = false
+    for i in 0u64..events.len() {
+        let ev = events[i].clone()
+        match ev {
+            .Done { cut } => {
+                if cut { r.cut = true }
+            },
+            .Content(c) => {
+                received = true
+                if !c.is_empty() {
+                    r.content.push(c)
+                    let merged = false
+                    if !r.content_blocks.is_empty() {
+                        let last_i = r.content_blocks.len() - 1u64
+                        let last = r.content_blocks[last_i].clone()
+                        if kiro_core.json_get_str(last.clone(), "type") == .Some("text") {
+                            let prev = kiro_core.json_get_str(last.clone(), "text") ?? ""
+                            kiro_core.json_obj_set(mut last, "text", kiro_core.json_str("$prev$c"))
+                            r.content_blocks.set(last_i, move last) ?? ()
+                            merged = true
+                        }
+                    }
+                    if !merged {
+                        r.content_blocks.push(json_obj2(
+                            "type", kiro_core.json_str("text"),
+                            "text", kiro_core.json_str(c),
+                        ))
+                    }
+                }
+            },
+            .Thinking { text, is_first: _ } => {
+                received = true
+                if !text.is_empty() {
+                    r.thinking_content.push(text)
+                    let merged = false
+                    if !r.content_blocks.is_empty() {
+                        let last_i = r.content_blocks.len() - 1u64
+                        let last = r.content_blocks[last_i].clone()
+                        if kiro_core.json_get_str(last.clone(), "type") == .Some("thinking") {
+                            let prev = kiro_core.json_get_str(last.clone(), "thinking") ?? ""
+                            kiro_core.json_obj_set(mut last, "thinking", kiro_core.json_str("$prev$text"))
+                            r.content_blocks.set(last_i, move last) ?? ()
+                            merged = true
+                        }
+                    }
+                    if !merged {
+                        r.content_blocks.push(json_obj3(
+                            "type", kiro_core.json_str("thinking"),
+                            "thinking", kiro_core.json_str(text),
+                            "signature", kiro_core.json_str(""),
+                        ))
+                    }
+                }
+            },
+            .ThinkingSignature(s) => {
+                received = true
+                if !s.is_empty() {
+                    r.thinking_signature = s.clone()
+                    let j = r.content_blocks.len()
+                    while j > 0u64 {
+                        j -= 1u64
+                        let blk = r.content_blocks[j].clone()
+                        if kiro_core.json_get_str(blk.clone(), "type") == .Some("thinking")
+                            && kiro_core.json_get_str(blk.clone(), "signature") == .Some("")
+                        {
+                            kiro_core.json_obj_set(mut blk, "signature", kiro_core.json_str(s.clone()))
+                            r.content_blocks.set(j, move blk) ?? ()
+                            break
+                        }
+                    }
+                }
+            },
+            .RedactedThinking(d) => {
+                received = true
+                if !d.is_empty() {
+                    r.content_blocks.push(json_obj2(
+                        "type", kiro_core.json_str("redacted_thinking"),
+                        "data", kiro_core.json_str(d),
+                    ))
+                }
+            },
+            .ToolUse(t) => {
+                received = true
+                r.tool_calls.push(t.clone())
+                r.content_blocks.push(json_obj2(
+                    "type", kiro_core.json_str("tool_use"),
+                    "tool", move t,
+                ))
+            },
+            .Usage(u) => {
+                received = true
+                r.usage_reported = true
+                if !json_is_zero(u.clone()) {
+                    r.upstream_usage.merge_from(u.clone())
+                    if u.is_object() {
+                        match r.usage.clone() {
+                            .Some(existing) if existing.is_object() => {
+                                let ks = json_obj_keys(u.clone())
+                                for ki in 0u64..ks.len() {
+                                    let k = ks[ki]
+                                    if kiro_core.json_get(u.clone(), k) is .Some(v) {
+                                        kiro_core.json_obj_set(mut existing, k, move v)
+                                    }
+                                }
+                                r.usage = .Some(existing)
+                            },
+                            _ => {
+                                r.usage = .Some(u)
+                            },
+                        }
+                    } else {
+                        let is_existing_obj = match r.usage.clone() {
+                            .Some(existing) => existing.is_object(),
+                            .None => false,
+                        }
+                        if !is_existing_obj {
+                            r.usage = .Some(u)
+                        }
+                    }
+                }
+            },
+            .Metering(m) => {
+                received = true
+                r.upstream_usage.merge_from(m.raw.clone())
+                let merged_raw = m.raw.clone()
+                if r.metering.clone() is .Some(prev) {
+                    let ks = json_obj_keys(prev.raw.clone())
+                    for ki in 0u64..ks.len() {
+                        let k = ks[ki]
+                        if k != "unit" && k != "unitPlural" && k != "usage" && k != "amount" {
+                            if !json_obj_has(merged_raw.clone(), k) {
+                                if kiro_core.json_get(prev.raw.clone(), k) is .Some(v) {
+                                    kiro_core.json_obj_set(mut merged_raw, k, move v)
+                                }
+                            }
+                        }
+                    }
+                }
+                if MeteringEvent.parse(merged_raw) is .Some(parsed_m) {
+                    r.metering = .Some(parsed_m)
+                }
+            },
+            .ContextUsage(p) => {
+                received = true
+                r.context_usage_percentage = .Some(p)
+            },
+            .StopReason(s) => {
+                received = true
+                if !s.is_empty() {
+                    r.stop_reason = .Some(s)
+                }
+            },
+        }
+    }
+    if !received {
+        return Result.Err(NO_EVENTS)
+    }
+
+    let bracket = parse_bracket_tool_calls(r.content.clone())
+    if !bracket.is_empty() {
+        let all = Vec.with_capacity<std.json.Value>(r.tool_calls.len() + bracket.len())
+        for i in 0u64..r.tool_calls.len() {
+            all.push(r.tool_calls[i].clone())
+        }
+        for i in 0u64..bracket.len() {
+            all.push(bracket[i].clone())
+        }
+        r.tool_calls = deduplicate_tool_calls(all.view_of())
+
+        let surviving = std.Set.new<str>()
+        for i in 0u64..r.tool_calls.len() {
+            if kiro_core.json_get_str(r.tool_calls[i].clone(), "id") is .Some(id) {
+                let _ = surviving.insert(id)
+            }
+        }
+        let timeline = std.Set.new<str>()
+        for i in 0u64..r.content_blocks.len() {
+            let b = r.content_blocks[i].clone()
+            if kiro_core.json_get_str(b.clone(), "type") == .Some("tool_use") {
+                if kiro_core.json_pointer(b, "/tool/id") is .Some(v) && v.as_str() is .Some(id) {
+                    let _ = timeline.insert(id)
+                }
+            }
+        }
+        for i in 0u64..bracket.len() {
+            let tc = bracket[i].clone()
+            let id = kiro_core.json_get_str(tc.clone(), "id") ?? ""
+            if surviving.contains(id.clone()) && !timeline.contains(id) {
+                r.content_blocks.push(json_obj2(
+                    "type", kiro_core.json_str("tool_use"),
+                    "tool", move tc,
+                ))
+            }
+        }
+    }
+    Result.Ok(r)
+}
+
+/// Concatenates tool name and serialized arguments for local output token estimation.
+pub fn tool_call_text_for_usage(name: str, args: str) -> str {
+    "$name$args"
+}
+
+/// Anthropic SSE ordering invariants; a violation fails the stream instead of shipping it.
+pub struct AnthropicValidator {
+    priv started: bool,
+    priv active_index: Option<i64>,
+    priv active_type: Option<str>,
+    priv last_index: i64,
+    priv delta_seen: bool,
+    priv stopped: bool,
+}
+
+pub fn AnthropicValidator.new() -> AnthropicValidator {
+    AnthropicValidator {
+        started: false,
+        active_index: .None,
+        active_type: .None,
+        last_index: -1i64,
+        delta_seen: false,
+        stopped: false,
+    }
+}
+
+pub fn AnthropicValidator.accept(
+    mut v: AnthropicValidator,
+    event: str,
+    data: std.json.Value,
+) -> Result<(), str> {
+    if v.stopped {
+        return Result.Err(BAD_ORDER)
+    }
+    if event == "ping" || event == "error" {
+        if event == "error" {
+            v.stopped = true
+        }
+        return Result.Ok(())
+    }
+    if v.delta_seen && event != "message_stop" {
+        return Result.Err(BAD_ORDER)
+    }
+    if event == "message_start" {
+        if v.started {
+            return Result.Err(BAD_ORDER)
+        }
+        v.started = true
+        return Result.Ok(())
+    }
+    if !v.started {
+        return Result.Err(BAD_ORDER)
+    }
+    if event == "content_block_start" {
+        let idx = kiro_core.json_get_i64(data.clone(), "index")
+        let expected = v.last_index + 1i64
+        if (v.active_index is .Some(_)) || idx != .Some(expected) {
+            return Result.Err(BAD_ORDER)
+        }
+        v.active_index = idx
+        v.active_type = match kiro_core.json_pointer(data, "/content_block/type") {
+            .Some(tv) => tv.as_str(),
+            .None => .None,
+        }
+        v.last_index = expected
+        return Result.Ok(())
+    }
+    if event == "content_block_delta" {
+        let idx = kiro_core.json_get_i64(data.clone(), "index")
+        if idx != v.active_index {
+            return Result.Err(BAD_ORDER)
+        }
+        let delta_type = match kiro_core.json_pointer(data, "/delta/type") {
+            .Some(tv) => tv.as_str() ?? "",
+            .None => "",
+        }
+        if delta_type == "signature_delta" && v.active_type != .Some("thinking") {
+            return Result.Err(BAD_ORDER)
+        }
+        return Result.Ok(())
+    }
+    if event == "content_block_stop" {
+        let idx = kiro_core.json_get_i64(data, "index")
+        if idx != v.active_index {
+            return Result.Err(BAD_ORDER)
+        }
+        v.active_index = .None
+        v.active_type = .None
+        return Result.Ok(())
+    }
+    if event == "message_delta" {
+        if (v.active_index is .Some(_)) || v.delta_seen {
+            return Result.Err(BAD_ORDER)
+        }
+        v.delta_seen = true
+        return Result.Ok(())
+    }
+    if event == "message_stop" {
+        if (v.active_index is .Some(_)) || !v.delta_seen {
+            return Result.Err(BAD_ORDER)
+        }
+        v.stopped = true
+        return Result.Ok(())
+    }
+    Result.Ok(())
+}
+
+/// OpenAI Chat Completions SSE ordering validator.
+pub struct OpenAIValidator {
+    priv terminal: bool,
+    priv done: bool,
+}
+
+pub fn OpenAIValidator.new() -> OpenAIValidator {
+    OpenAIValidator {
+        terminal: false,
+        done: false,
+    }
+}
+
+pub fn OpenAIValidator.accept(
+    mut v: OpenAIValidator,
+    payload: Option<std.json.Value>,
+    done: bool,
+) -> Result<(), str> {
+    if v.done {
+        return Result.Err(BAD_ORDER)
+    }
+    if done {
+        if !v.terminal {
+            return Result.Err(BAD_ORDER)
+        }
+        v.done = true
+        return Result.Ok(())
+    }
+    let p = match payload {
+        .Some(val) => val,
+        .None => return Result.Ok(()),
+    }
+    let choices = match kiro_core.json_get(p, "choices") {
+        .Some(c) if c.is_array() => json_list_items(c),
+        _ => Vec.new<std.json.Value>(),
+    }
+    if v.terminal && !choices.is_empty() {
+        return Result.Err(BAD_ORDER)
+    }
+    for i in 0u64..choices.len() {
+        let c = choices[i].clone()
+        if kiro_core.json_pointer(c.clone(), "/delta/tool_calls") is .Some(tcs) && tcs.is_array() {
+            let items = json_list_items(tcs)
+            for j in 0u64..items.len() {
+                let idx_ok = match kiro_core.json_get(items[j].clone(), "index") {
+                    .Some(iv) => (iv.as_i64() is .Some(_)) || (iv.as_u64() is .Some(_)),
+                    .None => false,
+                }
+                if !idx_ok {
+                    return Result.Err(BAD_ORDER)
+                }
+            }
+        }
+        let has_finish = match kiro_core.json_get(c, "finish_reason") {
+            .Some(fr) if !fr.is_null() => true,
+            _ => false,
+        }
+        if has_finish {
+            if v.terminal {
+                return Result.Err(BAD_ORDER)
+            }
+            v.terminal = true
+        }
+    }
+    Result.Ok(())
+}

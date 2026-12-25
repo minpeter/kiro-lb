@@ -1,0 +1,1003 @@
+/// OpenAI Responses API <-> Chat Completions facade (`src/convert_responses.rs`).
+/// Handles Codex `additional_tools`, `namespace` scoping & collision-free aliases,
+/// `custom` freeform shell tools, and `text.format` (`json_schema` / `json_object`).
+namespace kiro_proto
+
+pub const FREEFORM_BODY_FIELD: str = "input"
+
+/// Generates a Responses API response ID (`resp_<32hex>`) backed by OpenSSL CSPRNG.
+pub fn new_response_id() -> str needs { kiro_crypto.Native } {
+    let raw = try { kiro_crypto.uuid_v4()? } catch { _ => "00000000-0000-4000-8000-000000000000" }
+    let clean = kiro_core.str_replace_all(raw, "-", "")
+    "resp_$clean"
+}
+
+/// Generates a Responses API item ID (`<prefix>_<32hex>`) backed by OpenSSL CSPRNG.
+pub fn new_item_id(prefix: str) -> str needs { kiro_crypto.Native } {
+    let raw = try { kiro_crypto.uuid_v4()? } catch { _ => "00000000-0000-4000-8000-000000000000" }
+    let clean = kiro_core.str_replace_all(raw, "-", "")
+    "${prefix}_$clean"
+}
+
+@derive(std.Eq, std.Show)
+pub struct ToolOrigin {
+    pub name: str,
+    pub ns: Option<str>,
+    pub freeform: bool,
+}
+
+/// Request-scoped mapping between declared `(namespace, name)` tools and the flat names Kiro sees.
+pub struct ToolMap {
+    priv upstream: std.Map<str, str>,
+    priv origins: std.Map<str, ToolOrigin>,
+    priv local_names: std.Map<str, Vec<str>>,
+}
+
+priv fn resp_ns_key(ns: Option<str>, name: str) -> str {
+    match ns {
+        .Some(n) => "N:$n\0$name",
+        .None => "G:\0$name",
+    }
+}
+
+pub fn ToolMap.new() -> ToolMap {
+    ToolMap {
+        upstream: std.Map.new<str, str>(),
+        origins: std.Map.new<str, ToolOrigin>(),
+        local_names: std.Map.new<str, Vec<str>>(),
+    }
+}
+
+priv fn resp_tm_insert(
+    mut tm: ToolMap,
+    ns: Option<str>,
+    name: str,
+    upstream_name: str,
+    freeform: bool,
+) {
+    let key = resp_ns_key(ns.clone(), name.clone())
+    tm.upstream.insert(move key, upstream_name.clone())
+    tm.origins.insert(
+        upstream_name.clone(),
+        ToolOrigin { name: name.clone(), ns: ns.clone(), freeform },
+    )
+    let list = match tm.local_names.index_of_opt(name.clone()) {
+        .Some(idx) => tm.local_names.values_view()[idx].clone(),
+        .None => Vec.new<str>(),
+    }
+    list.push(upstream_name.clone())
+    tm.local_names.insert(name.clone(), move list)
+}
+
+/// SHA-256 8-hex-char prefix (first 4 bytes of SHA-256 over `"{ns}\0{name}"`) for
+/// truncating >64-char aliased tool names (matching `src/convert_responses.rs:247`).
+priv fn resp_short_hash(ns: str, name: str) -> str needs { kiro_crypto.Native } {
+    let input = "$ns\0$name"
+    let digest = try {
+        kiro_crypto.sha256_hex(input)?
+    } catch {
+        _ => "00000000",
+    }
+    if digest.len() >= 8u64 {
+        digest[0u64..8u64].clone()
+    } else {
+        digest
+    }
+}
+
+priv fn resp_random_item_id(prefix: str) -> str needs { kiro_crypto.Native } {
+    new_item_id(prefix)
+}
+
+/// Generates a collision-free, Kiro-safe `namespace__name` alias <= 64 characters.
+priv fn resp_alias_for(ns: str, name: str, mut taken: std.Set<str>) -> str needs { kiro_crypto.Native } {
+    let raw = "${ns}__$name"
+    let clean_bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if kiro_core.is_ascii_alnum(b) || b == '_' || b == '-' {
+            clean_bytes.push_byte(b)
+        } else {
+            clean_bytes.push_byte('_')
+        }
+    }
+    let base = std.bytes.Bytes.into_str(move clean_bytes) ?? "tool"
+    let digest = resp_short_hash(ns, name)
+    let attempt: u64 = 0u64
+    loop {
+        let suffix = if attempt == 0u64 && base.len() <= MAX_TOOL_NAME_LEN {
+            ""
+        } else if attempt == 0u64 {
+            "_$digest"
+        } else {
+            let a = u64_to_str(attempt)
+            "_${digest}_$a"
+        }
+        let max_prefix = if MAX_TOOL_NAME_LEN > suffix.len() {
+            MAX_TOOL_NAME_LEN - suffix.len()
+        } else {
+            0u64
+        }
+        let prefix_len = std.num.min<u64>(base.len(), max_prefix)
+        let prefix = base[0u64..prefix_len].clone()
+        let candidate = "$prefix$suffix"
+        if taken.insert(candidate.clone()) {
+            return candidate
+        }
+        attempt += 1u64
+    }
+}
+
+priv enum RespResolved {
+    Declared(str),
+    Undeclared(str),
+    Ambiguous,
+}
+
+priv fn resp_tm_resolve(tm: ToolMap, ns: Option<str>, name: str) -> RespResolved needs { kiro_crypto.Native } {
+    let key = resp_ns_key(ns.clone(), name.clone())
+    if tm.upstream.index_of_opt(key) is .Some(idx) {
+        return RespResolved.Declared(tm.upstream.values_view()[idx].clone())
+    }
+    let same_name = match tm.local_names.index_of_opt(name.clone()) {
+        .Some(idx) => tm.local_names.values_view()[idx].clone(),
+        .None => Vec.new<str>(),
+    }
+    if same_name.is_empty() {
+        return RespResolved.Undeclared(name.clone())
+    }
+    match ns {
+        .None => {
+            if same_name.len() == 1u64 {
+                RespResolved.Declared(same_name[0u64].clone())
+            } else {
+                RespResolved.Ambiguous
+            }
+        },
+        .Some(ns_str) => {
+            let taken = std.Set.new<str>()
+            let ks = tm.origins.keys_view()
+            for i in 0u64..ks.len() {
+                let _ = taken.insert(ks[i].clone())
+            }
+            RespResolved.Undeclared(resp_alias_for(ns_str, name, mut taken))
+        },
+    }
+}
+
+pub fn ToolMap.history_name(tm: ToolMap, ns: Option<str>, name: str) -> str needs { kiro_crypto.Native } {
+    match resp_tm_resolve(tm, ns, name.clone()) {
+        .Declared(up) => up,
+        .Undeclared(up) => up,
+        .Ambiguous => name.clone(),
+    }
+}
+
+pub fn ToolMap.choice_name(tm: ToolMap, ns: Option<str>, name: str) -> Result<str, str> needs { kiro_crypto.Native } {
+    match resp_tm_resolve(tm, ns, name.clone()) {
+        .Declared(up) => Result.Ok(up),
+        .Undeclared(up) => Result.Ok(up),
+        .Ambiguous => Result.Err("tool_choice names `$name`, which several namespaces declare; add its `namespace`"),
+    }
+}
+
+pub fn ToolMap.origin(tm: ToolMap, upstream: str) -> ToolOrigin {
+    match tm.origins.index_of_opt(upstream.clone()) {
+        .Some(idx) => tm.origins.values_view()[idx].clone(),
+        .None => ToolOrigin { name: upstream.clone(), ns: .None, freeform: false },
+    }
+}
+
+/// Request metadata carried from Responses request conversion into Responses output translation.
+pub struct ResponsesShape {
+    pub response_format_json: bool,
+    pub tool_map: ToolMap,
+    pub custom_tools: Vec<str>,
+    pub model: str,
+}
+
+pub fn ResponsesShape.empty(model: str = "") -> ResponsesShape {
+    ResponsesShape {
+        response_format_json: false,
+        tool_map: ToolMap.new(),
+        custom_tools: Vec.new<str>(),
+        model: model.clone(),
+    }
+}
+
+priv fn resp_namespace_of(item: std.json.Value) -> Option<str> {
+    match kiro_core.json_get_str(item, "namespace") {
+        .Some(s) => {
+            let t = kiro_core.str_trim(s)
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn resp_call_id(item: std.json.Value, fallback_seq: u64) -> str needs { kiro_crypto.Native } {
+    if kiro_core.json_get_str(item.clone(), "call_id") is .Some(s) && !s.is_empty() {
+        return s
+    }
+    if kiro_core.json_get_str(item, "id") is .Some(s) && !s.is_empty() {
+        return s
+    }
+    if fallback_seq > 0u64 {
+        return resp_random_item_id("call")
+    }
+    ""
+}
+
+priv fn resp_content_to_text(content: std.json.Value) -> (str, Vec<std.json.Value>) {
+    let images = Vec.new<std.json.Value>()
+    if content.is_null() { return ("", images) }
+    if content.as_str() is .Some(s) { return (s, images) }
+    if content.is_array() {
+        let texts = Vec.new<str>()
+        let parts = json_list_items(content)
+        for part in move parts {
+            if !part.is_object() { continue }
+            let kind = kiro_core.json_get_str(part.clone(), "type") ?? ""
+            if kind == "input_text" || kind == "output_text" || kind == "text" || kind == "summary_text" {
+                if kiro_core.json_get(part, "text") is .Some(t) && json_value_truthy(t.clone()) {
+                    texts.push(py_str(t))
+                }
+            } else if kind == "input_image" || kind == "image_url" || kind == "image" {
+                let url_val: Option<std.json.Value> = match kiro_core.json_get(part, "image_url") {
+                    .Some(v) if v.is_object() => kiro_core.json_get(v, "url"),
+                    other => other,
+                }
+                if url_val is .Some(u) && json_value_truthy(u.clone()) {
+                    images.push(json_obj2(
+                        "type", kiro_core.json_str("image_url"),
+                        "image_url", json_obj1("url", move u),
+                    ))
+                }
+            } else {
+                if kiro_core.json_get(part, "text") is .Some(t) && json_value_truthy(t.clone()) {
+                    texts.push(py_str(t))
+                }
+            }
+        }
+        return (kiro_core.str_join(texts.view_of(), "\n"), images)
+    }
+    (content.encode(), images)
+}
+
+priv fn resp_response_format(text: Option<std.json.Value>) -> Option<std.json.Value> {
+    let t = match text {
+        .Some(v) if v.is_object() => v,
+        _ => return .None,
+    }
+    let fmt = match kiro_core.json_get(t, "format") {
+        .Some(v) if v.is_object() => v,
+        _ => return .None,
+    }
+    let kind = kiro_core.json_get_str(fmt.clone(), "type") ?? ""
+    if kind == "json_object" {
+        return .Some(json_obj1("type", kiro_core.json_str("json_object")))
+    }
+    if kind == "json_schema" {
+        let spec = kiro_core.json_empty_obj()
+        let keys: [str; 4] = ["name", "description", "schema", "strict"]
+        for i in 0u64..4u64 {
+            let k = keys[i]
+            if kiro_core.json_get(fmt.clone(), k) is .Some(v) && !v.is_null() {
+                let clean_v = if k == "schema" { canonicalize_json(v) } else { v }
+                kiro_core.json_obj_set(mut spec, k, move clean_v)
+            }
+        }
+        return .Some(json_obj2("type", kiro_core.json_str("json_schema"), "json_schema", move spec))
+    }
+    .None
+}
+
+priv struct RespDeclared {
+    ns: Option<str>,
+    entry: std.json.Value,
+}
+
+priv fn resp_collect_declarations(
+    entries: Option<std.json.Value>,
+    ns: Option<str>,
+    mut out: Vec<RespDeclared>,
+) {
+    let arr_val = match entries {
+        .Some(v) if v.is_array() => v,
+        _ => return,
+    }
+    let items = json_list_items(arr_val)
+    for entry in move items {
+        if !entry.is_object() { continue }
+        let ty = kiro_core.json_get_str(entry.clone(), "type") ?? ""
+        if kiro_core.eq_ascii_ignore_case(ty, "namespace") {
+            let own: Option<str> = match kiro_core.json_get_str(entry.clone(), "name") {
+                .Some(s) => {
+                    let t = kiro_core.str_trim(s)
+                    if t.is_empty() { .None } else { .Some(t) }
+                },
+                .None => .None,
+            }
+            let path: Option<str> = match (ns.clone(), own) {
+                (.Some(outer), .Some(inner)) => .Some("$outer.$inner"),
+                (.None, .Some(inner)) => .Some(inner),
+                (.Some(outer), .None) => .Some(outer),
+                (.None, .None) => .None,
+            }
+            resp_collect_declarations(kiro_core.json_get(entry, "tools"), path, mut out)
+        } else {
+            out.push(RespDeclared { ns: ns.clone(), entry })
+        }
+    }
+}
+
+priv fn resp_declarations(req: std.json.Value) -> Vec<RespDeclared> {
+    let declared = Vec.new<RespDeclared>()
+    resp_collect_declarations(kiro_core.json_get(req.clone(), "tools"), .None, mut declared)
+    if kiro_core.json_get(req, "input") is .Some(inp) && inp.is_array() {
+        let items = json_list_items(inp)
+        for item in move items {
+            if kiro_core.json_get_str(item.clone(), "type") == .Some("additional_tools") {
+                resp_collect_declarations(kiro_core.json_get(item, "tools"), .None, mut declared)
+            }
+        }
+    }
+    declared
+}
+
+priv fn resp_freeform_description(entry: std.json.Value) -> str {
+    let desc = match kiro_core.json_get(entry.clone(), "description") {
+        .Some(v) if json_value_truthy(v.clone()) => py_str(v),
+        _ => "",
+    }
+    let syntax = match kiro_core.json_get(entry, "format") {
+        .Some(f) if f.is_object() => {
+            match kiro_core.json_get(f.clone(), "syntax") {
+                .Some(v) if json_value_truthy(v.clone()) => py_str(v),
+                _ => match kiro_core.json_get(f, "type") {
+                    .Some(v) if json_value_truthy(v.clone()) => py_str(v),
+                    _ => "",
+                },
+            }
+        },
+        _ => "",
+    }
+    let note = "\n\nCall this tool with a single JSON field `$FREEFORM_BODY_FIELD` holding the complete tool body verbatim, exactly as it would be written by hand. Do not wrap it in markdown fences, do not escape it beyond what JSON requires, and do not split it into other fields."
+    if !syntax.is_empty() {
+        note.push(" The body is $syntax source.")
+    }
+    let trimmed = str_trim_end(desc)
+    "$trimmed$note"
+}
+
+priv struct RespChatTool {
+    name: str,
+    freeform: bool,
+    tool: std.json.Value,
+}
+
+priv fn resp_chat_tool(entry: std.json.Value) -> Option<RespChatTool> {
+    let raw_kind = kiro_core.json_get_str(entry.clone(), "type") ?? "function"
+    let kind = if raw_kind.is_empty() { "function" } else { kiro_core.to_ascii_lower(raw_kind) }
+    if kind == "custom" {
+        let name = match kiro_core.json_get(entry.clone(), "name") {
+            .Some(v) if json_value_truthy(v.clone()) => py_str(v),
+            _ => return .None,
+        }
+        let body_prop = json_obj2(
+            "type", kiro_core.json_str("string"),
+            "description", kiro_core.json_str("The complete tool body, verbatim."),
+        )
+        let req_arr = Vec.new<std.json.Value>()
+        req_arr.push(kiro_core.json_str(FREEFORM_BODY_FIELD))
+        let params = json_obj3(
+            "type", kiro_core.json_str("object"),
+            "properties", json_obj1(FREEFORM_BODY_FIELD, move body_prop),
+            "required", kiro_core.json_list(move req_arr),
+        )
+        let func = json_obj3(
+            "name", kiro_core.json_str(name.clone()),
+            "description", kiro_core.json_str(resp_freeform_description(entry)),
+            "parameters", move params,
+        )
+        let tool = json_obj2("type", kiro_core.json_str("function"), "function", move func)
+        return .Some(RespChatTool { name, freeform: true, tool })
+    }
+    if kind != "function" {
+        return .None
+    }
+    let nested = match kiro_core.json_get(entry.clone(), "function") {
+        .Some(v) if v.is_object() => v,
+        _ => kiro_core.json_empty_obj(),
+    }
+    let name_val: Option<std.json.Value> = match kiro_core.json_get(entry.clone(), "name") {
+        .Some(v) if json_value_truthy(v.clone()) => .Some(v),
+        _ => match kiro_core.json_get(nested.clone(), "name") {
+            .Some(v) if json_value_truthy(v.clone()) => .Some(v),
+            _ => .None,
+        },
+    }
+    let name = match name_val {
+        .Some(v) => py_str(v),
+        .None => return .None,
+    }
+    let desc = match kiro_core.json_get(entry.clone(), "description") {
+        .Some(v) if !v.is_null() => v,
+        _ => kiro_core.json_get(nested.clone(), "description") ?? kiro_core.json_null(),
+    }
+    let params = match kiro_core.json_get(entry.clone(), "parameters") {
+        .Some(v) if !v.is_null() => canonicalize_json(v),
+        _ => match kiro_core.json_get(nested.clone(), "parameters") {
+            .Some(v) if !v.is_null() => canonicalize_json(v),
+            _ => kiro_core.json_null(),
+        },
+    }
+    let strict_opt: Option<bool> = match kiro_core.json_get_bool(entry, "strict") {
+        .Some(b) => .Some(b),
+        .None => kiro_core.json_get_bool(nested, "strict"),
+    }
+    let func_obj = json_obj3(
+        "name", kiro_core.json_str(name.clone()),
+        "description", move desc,
+        "parameters", move params,
+    )
+    if strict_opt is .Some(b) {
+        kiro_core.json_obj_set(mut func_obj, "strict", kiro_core.json_bool(b))
+    }
+    let tool = json_obj2("type", kiro_core.json_str("function"), "function", move func_obj)
+    .Some(RespChatTool { name, freeform: false, tool })
+}
+
+priv struct RespUniqueTool {
+    ns: Option<str>,
+    name: str,
+    freeform: bool,
+    tool: std.json.Value,
+}
+
+priv fn resp_build_tools(
+    move declared: Vec<RespDeclared>,
+) -> Result<(Vec<std.json.Value>, ToolMap, Vec<str>), str> needs { kiro_crypto.Native } {
+    let unique = Vec.new<RespUniqueTool>()
+    let seen = std.Map.new<str, u64>()
+    let custom_tools = Vec.new<str>()
+
+    for d in move declared {
+        let ct = match resp_chat_tool(d.entry) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let key = resp_ns_key(d.ns.clone(), ct.name.clone())
+        if seen.index_of_opt(key.clone()) is .Some(idx) {
+            let prev_i = seen.values_view()[idx]
+            let prev = unique[prev_i].clone()
+            if prev.freeform == ct.freeform && json_eq(prev.tool, ct.tool.clone()) {
+                continue
+            }
+            return match d.ns {
+                .Some(ns) => Result.Err("tool `${ct.name}` is declared twice in namespace `$ns` with different definitions"),
+                .None => Result.Err("tool `${ct.name}` is declared twice with different definitions"),
+            }
+        }
+        let next_i = unique.len()
+        seen.insert(move key, next_i)
+        unique.push(RespUniqueTool {
+            ns: d.ns,
+            name: ct.name,
+            freeform: ct.freeform,
+            tool: ct.tool,
+        })
+    }
+
+    // Count how many distinct declarations share each local name.
+    let counts = std.Map.new<str, u64>()
+    for u in unique {
+        let cur: u64 = match counts.index_of_opt(u.name.clone()) {
+            .Some(idx) => counts.values_view()[idx],
+            .None => 0u64,
+        }
+        counts.insert(u.name.clone(), cur + 1u64)
+    }
+
+    let taken = std.Set.new<str>()
+    for u in unique {
+        let cnt: u64 = match counts.index_of_opt(u.name.clone()) {
+            .Some(idx) => counts.values_view()[idx],
+            .None => 0u64,
+        }
+        let keeps = (u.ns is .None) || cnt == 1u64
+        if keeps {
+            let _ = taken.insert(u.name.clone())
+        }
+    }
+
+    let tm = ToolMap.new()
+    let out = Vec.with_capacity<std.json.Value>(unique.len())
+    for u in move unique {
+        let cnt: u64 = match counts.index_of_opt(u.name.clone()) {
+            .Some(idx) => counts.values_view()[idx],
+            .None => 0u64,
+        }
+        let keeps = (u.ns is .None) || cnt == 1u64
+        let upstream = match u.ns.clone() {
+            .Some(ns) if !keeps => resp_alias_for(ns, u.name.clone(), mut taken),
+            _ => u.name.clone(),
+        }
+        if u.freeform {
+            custom_tools.push(upstream.clone())
+        }
+        let tool = u.tool
+        let func = kiro_core.json_get(tool.clone(), "function") ?? kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut func, "name", kiro_core.json_str(upstream.clone()))
+        kiro_core.json_obj_set(mut tool, "function", move func)
+        resp_tm_insert(mut tm, u.ns, u.name, upstream, u.freeform)
+        out.push(move tool)
+    }
+
+    Result.Ok((out, tm, custom_tools))
+}
+
+priv fn resp_convert_input(input: Option<std.json.Value>, tools: ToolMap) -> Vec<std.json.Value> needs { kiro_crypto.Native } {
+    let messages = Vec.new<std.json.Value>()
+    let val = match input {
+        .Some(v) if !v.is_null() => v,
+        _ => return messages,
+    }
+    if val.as_str() is .Some(text) {
+        if !text.is_empty() {
+            messages.push(json_obj2(
+                "role", kiro_core.json_str("user"),
+                "content", kiro_core.json_str(text),
+            ))
+        }
+        return messages
+    }
+    if !val.is_array() {
+        return messages
+    }
+    let items = json_list_items(val)
+    let call_seq: u64 = 0u64
+    for item in move items {
+        let raw_kind = kiro_core.json_get_str(item.clone(), "type") ?? ""
+        let kind = if !raw_kind.is_empty() {
+            raw_kind
+        } else if json_is_truthy(kiro_core.json_get(item.clone(), "role")) {
+            "message"
+        } else {
+            ""
+        }
+        if kind == "message" || kind == "input_text" || kind == "output_text" {
+            let (text, images) = resp_content_to_text(kiro_core.json_get(item.clone(), "content") ?? kiro_core.json_null())
+            let role = match kiro_core.json_get_str(item, "role") {
+                .Some(r) if !r.is_empty() => r,
+                _ => "user",
+            }
+            if !images.is_empty() {
+                let parts = Vec.new<std.json.Value>()
+                if !text.is_empty() {
+                    parts.push(json_obj2("type", kiro_core.json_str("text"), "text", kiro_core.json_str(text)))
+                }
+                for im in move images { parts.push(move im) }
+                messages.push(json_obj2("role", kiro_core.json_str(role), "content", kiro_core.json_list(move parts)))
+            } else if !text.is_empty() {
+                messages.push(json_obj2("role", kiro_core.json_str(role), "content", kiro_core.json_str(text)))
+            }
+        } else if kind == "function_call" || kind == "custom_tool_call" {
+            let arguments = match kiro_core.json_get_str(item.clone(), "arguments") {
+                .Some(a) => a,
+                .None => match kiro_core.json_get_str(item.clone(), "input") {
+                    .Some(i) => {
+                        let enc = kiro_core.json_str(i).encode()
+                        "{\"$FREEFORM_BODY_FIELD\": $enc}"
+                    },
+                    .None => "{}",
+                },
+            }
+            let local_name = kiro_core.json_get_str(item.clone(), "name") ?? ""
+            let name = tools.history_name(resp_namespace_of(item.clone()), local_name)
+            call_seq += 1u64
+            let cid = resp_call_id(item, call_seq)
+            let func = json_obj2("name", kiro_core.json_str(name), "arguments", kiro_core.json_str(arguments))
+            let tc = json_obj3("id", kiro_core.json_str(cid), "type", kiro_core.json_str("function"), "function", move func)
+            let tc_list = Vec.new<std.json.Value>()
+            tc_list.push(move tc)
+            messages.push(json_obj3(
+                "role", kiro_core.json_str("assistant"),
+                "content", kiro_core.json_null(),
+                "tool_calls", kiro_core.json_list(move tc_list),
+            ))
+        } else if kind == "function_call_output" || kind == "custom_tool_call_output" {
+            let content = match kiro_core.json_get(item.clone(), "output") {
+                .None => "",
+                .Some(v) => {
+                    if v.is_null() {
+                        ""
+                    } else if v.as_str() is .Some(s) {
+                        s
+                    } else if v.is_array() {
+                        let (t, _) = resp_content_to_text(v)
+                        t
+                    } else if v.is_object() {
+                        let obj_content: Option<str> = match kiro_core.json_get(v.clone(), "content") {
+                            .Some(cv) if json_value_truthy(cv.clone()) => cv.as_str(),
+                            _ => .None,
+                        }
+                        if obj_content is .Some(cs) {
+                            cs
+                        } else {
+                            let obj_text: Option<str> = match kiro_core.json_get(v.clone(), "text") {
+                                .Some(tv) if json_value_truthy(tv.clone()) => tv.as_str(),
+                                _ => .None,
+                            }
+                            match obj_text {
+                                .Some(ts) => ts,
+                                .None => v.encode(),
+                            }
+                        }
+                    } else {
+                        py_str(v)
+                    }
+                },
+            }
+            let cid = resp_call_id(item, 0u64)
+            messages.push(json_obj3(
+                "role", kiro_core.json_str("tool"),
+                "content", kiro_core.json_str(content),
+                "tool_call_id", kiro_core.json_str(cid),
+            ))
+        }
+    }
+    messages
+}
+
+/// Normalizes a Responses `reasoning.effort` value for chat completions.
+pub fn responses_normalize_effort(effort: Option<str>) -> Option<str> {
+    let raw = match effort {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    let v = kiro_core.to_ascii_lower(kiro_core.str_trim(raw))
+    if v.is_empty() { return .None }
+    if v == "none" || v == "minimal" || v == "low" || v == "medium" || v == "high" || v == "xhigh" || v == "max" {
+        return .Some(v)
+    }
+    if v == "ultra" || v == "persistent" {
+        return .Some("max")
+    }
+    .None
+}
+
+/// Translates a `/v1/responses` request into an OpenAI Chat Completions request + `ResponsesShape`.
+pub fn responses_request_to_chat_with_tools(
+    req: std.json.Value,
+) -> Result<(std.json.Value, ResponsesShape), str> needs { kiro_crypto.Native } {
+    if json_is_truthy(kiro_core.json_get(req.clone(), "previous_response_id")) {
+        return Result.Err("previous_response_id is not supported: this gateway stores no responses. Send the full conversation in `input` with store=false.")
+    }
+    let declared_tools = resp_declarations(req.clone())
+    let (tools, tm, custom_tools) = match resp_build_tools(move declared_tools) {
+        .Ok(triple) => triple,
+        .Err(e) => return Result.Err(e),
+    }
+
+    let messages = Vec.new<std.json.Value>()
+    if kiro_core.json_get(req.clone(), "instructions") is .Some(ins) && json_value_truthy(ins.clone()) {
+        messages.push(json_obj2("role", kiro_core.json_str("system"), "content", move ins))
+    }
+    let input_msgs = resp_convert_input(kiro_core.json_get(req.clone(), "input"), tm.clone())
+    for m in move input_msgs { messages.push(move m) }
+    if messages.is_empty() {
+        return Result.Err("`input` must contain at least one message")
+    }
+
+    let model = kiro_core.json_get_str(req.clone(), "model") ?? ""
+    let payload = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut payload, "model", kiro_core.json_str(model.clone()))
+    kiro_core.json_obj_set(mut payload, "messages", kiro_core.json_list(move messages))
+    kiro_core.json_obj_set(mut payload, "stream", kiro_core.json_bool(json_is_truthy(kiro_core.json_get(req.clone(), "stream"))))
+
+    if !tools.is_empty() {
+        kiro_core.json_obj_set(mut payload, "tools", kiro_core.json_list(move tools))
+    }
+
+    if kiro_core.json_get(req.clone(), "tool_choice") is .Some(tc) {
+        if tc.as_str() is .Some(s) {
+            kiro_core.json_obj_set(mut payload, "tool_choice", kiro_core.json_str(s))
+        } else if tc.is_object() {
+            let kind = kiro_core.json_get_str(tc.clone(), "type") ?? ""
+            let name_val: Option<std.json.Value> = match kiro_core.json_get(tc.clone(), "name") {
+                .Some(v) if json_value_truthy(v.clone()) => .Some(v),
+                _ => match kiro_core.json_pointer(tc.clone(), "/function/name") {
+                    .Some(v) if json_value_truthy(v.clone()) => .Some(v),
+                    _ => .None,
+                },
+            }
+            if (kind == "function" || kind == "custom") && name_val is .Some(nv) {
+                let ns = resp_namespace_of(tc.clone())
+                let local_name = py_str(nv)
+                let upstream = match tm.choice_name(ns, local_name) {
+                    .Ok(u) => u,
+                    .Err(e) => return Result.Err(e),
+                }
+                let mapped = json_obj2(
+                    "type", kiro_core.json_str("function"),
+                    "function", json_obj1("name", kiro_core.json_str(upstream)),
+                )
+                kiro_core.json_obj_set(mut payload, "tool_choice", move mapped)
+            } else {
+                kiro_core.json_obj_set(mut payload, "tool_choice", move tc)
+            }
+        }
+    }
+
+    let copy_keys: [str; 3] = ["parallel_tool_calls", "temperature", "top_p"]
+    for i in 0u64..3u64 {
+        let k = copy_keys[i]
+        if kiro_core.json_get(req.clone(), k) is .Some(v) && !v.is_null() {
+            kiro_core.json_obj_set(mut payload, k, move v)
+        }
+    }
+    if kiro_core.json_get(req.clone(), "max_output_tokens") is .Some(m) && json_value_truthy(m.clone()) {
+        kiro_core.json_obj_set(mut payload, "max_tokens", move m)
+    }
+    let effort_opt: Option<str> = match kiro_core.json_pointer(req.clone(), "/reasoning/effort") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    if responses_normalize_effort(effort_opt) is .Some(eff) {
+        kiro_core.json_obj_set(mut payload, "reasoning_effort", kiro_core.json_str(eff))
+    }
+
+    let fmt = resp_response_format(kiro_core.json_get(req, "text"))
+    let response_format_json = fmt is .Some(_)
+    if fmt is .Some(f) {
+        kiro_core.json_obj_set(mut payload, "response_format", move f)
+    }
+
+    let shape = ResponsesShape {
+        response_format_json,
+        tool_map: tm,
+        custom_tools,
+        model,
+    }
+    Result.Ok((payload, shape))
+}
+
+/// Translates a `/v1/responses` request into an OpenAI Chat Completions request.
+pub fn responses_request_to_chat(req: std.json.Value) -> Result<std.json.Value, str> needs { kiro_crypto.Native } {
+    match responses_request_to_chat_with_tools(req) {
+        .Ok((chat, _)) => Result.Ok(chat),
+        .Err(e) => Result.Err(e),
+    }
+}
+
+/// Formats a Responses API `usage` block from a chat completions `usage` object.
+pub fn responses_usage_block(usage: Option<std.json.Value>) -> std.json.Value {
+    let p: i64 = match usage.clone() {
+        .Some(u) => kiro_core.json_get_i64(u, "prompt_tokens") ?? 0i64,
+        .None => 0i64,
+    }
+    let c: i64 = match usage.clone() {
+        .Some(u) => kiro_core.json_get_i64(u, "completion_tokens") ?? 0i64,
+        .None => 0i64,
+    }
+    let total: i64 = match usage.clone() {
+        .Some(u) => match kiro_core.json_get_i64(u, "total_tokens") {
+            .Some(t) if t != 0i64 => t,
+            _ => p + c,
+        },
+        .None => p + c,
+    }
+    let cached: i64 = match usage {
+        .Some(u) => match kiro_core.json_pointer(u, "/prompt_tokens_details/cached_tokens") {
+            .Some(v) => v.as_i64() ?? 0i64,
+            .None => 0i64,
+        },
+        .None => 0i64,
+    }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "input_tokens", kiro_core.json_i64(p))
+    kiro_core.json_obj_set(mut obj, "input_tokens_details", json_obj1("cached_tokens", kiro_core.json_i64(cached)))
+    kiro_core.json_obj_set(mut obj, "output_tokens", kiro_core.json_i64(c))
+    kiro_core.json_obj_set(mut obj, "output_tokens_details", json_obj1("reasoning_tokens", kiro_core.json_i64(0i64)))
+    kiro_core.json_obj_set(mut obj, "total_tokens", kiro_core.json_i64(total))
+    obj
+}
+
+pub fn responses_message_item(text: str, id: str, status: str) -> std.json.Value {
+    let content_part = json_obj3(
+        "type", kiro_core.json_str("output_text"),
+        "text", kiro_core.json_str(text),
+        "annotations", kiro_core.json_empty_list(),
+    )
+    let parts = Vec.new<std.json.Value>()
+    parts.push(move content_part)
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "id", kiro_core.json_str(id))
+    kiro_core.json_obj_set(mut obj, "type", kiro_core.json_str("message"))
+    kiro_core.json_obj_set(mut obj, "role", kiro_core.json_str("assistant"))
+    kiro_core.json_obj_set(mut obj, "status", kiro_core.json_str(status))
+    kiro_core.json_obj_set(mut obj, "content", kiro_core.json_list(move parts))
+    obj
+}
+
+pub fn responses_reasoning_item(text: str, id: str) -> std.json.Value {
+    let summary = Vec.new<std.json.Value>()
+    if !text.is_empty() {
+        summary.push(json_obj2("type", kiro_core.json_str("summary_text"), "text", kiro_core.json_str(text)))
+    }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "id", kiro_core.json_str(id))
+    kiro_core.json_obj_set(mut obj, "type", kiro_core.json_str("reasoning"))
+    kiro_core.json_obj_set(mut obj, "summary", kiro_core.json_list(move summary))
+    kiro_core.json_obj_set(mut obj, "content", kiro_core.json_empty_list())
+    kiro_core.json_obj_set(mut obj, "encrypted_content", kiro_core.json_null())
+    obj
+}
+
+priv fn resp_args_string(arguments: Option<std.json.Value>) -> str {
+    match arguments {
+        .Some(v) => {
+            if v.as_str() is .Some(s) {
+                if !kiro_core.str_trim(s).is_empty() { s } else { "{}" }
+            } else if json_value_truthy(v.clone()) {
+                v.encode()
+            } else {
+                "{}"
+            }
+        },
+        .None => "{}",
+    }
+}
+
+/// Unwraps the single-field freeform JSON arguments object back to the raw `custom_tool_call` input string.
+pub fn responses_freeform_body(arguments: Option<std.json.Value>) -> str {
+    let args = resp_args_string(arguments)
+    let parsed = match json_parse_opt(args.clone()) {
+        .Some(v) => v,
+        .None => return args,
+    }
+    if parsed.as_str() is .Some(s) {
+        return s
+    }
+    if parsed.is_object() {
+        if kiro_core.json_get_str(parsed.clone(), FREEFORM_BODY_FIELD) is .Some(v) {
+            return v
+        }
+        let keys = json_obj_keys(parsed.clone())
+        if keys.len() == 1u64 {
+            if kiro_core.json_get_str(parsed, keys[0u64]) is .Some(v) {
+                return v
+            }
+        }
+    }
+    args
+}
+
+/// Converts a chat completions tool call into a Responses `function_call` or `custom_tool_call` item,
+/// restoring the local `name` and optional `namespace` via `ToolMap`.
+pub fn responses_output_item_for(call: std.json.Value, id: str, tools: ToolMap) -> std.json.Value needs { kiro_crypto.Native } {
+    let f = kiro_core.json_get(call.clone(), "function") ?? kiro_core.json_empty_obj()
+    let up_name = kiro_core.json_get_str(f.clone(), "name") ?? ""
+    let origin = tools.origin(up_name)
+    let cid = match kiro_core.json_get_str(call, "id") {
+        .Some(s) if !s.is_empty() => s,
+        _ => resp_random_item_id("call"),
+    }
+    let item = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut item, "id", kiro_core.json_str(id))
+    if origin.freeform {
+        kiro_core.json_obj_set(mut item, "type", kiro_core.json_str("custom_tool_call"))
+        kiro_core.json_obj_set(mut item, "status", kiro_core.json_str("completed"))
+        kiro_core.json_obj_set(mut item, "name", kiro_core.json_str(origin.name))
+        kiro_core.json_obj_set(mut item, "input", kiro_core.json_str(responses_freeform_body(kiro_core.json_get(f, "arguments"))))
+        kiro_core.json_obj_set(mut item, "call_id", kiro_core.json_str(cid))
+    } else {
+        kiro_core.json_obj_set(mut item, "type", kiro_core.json_str("function_call"))
+        kiro_core.json_obj_set(mut item, "status", kiro_core.json_str("completed"))
+        kiro_core.json_obj_set(mut item, "name", kiro_core.json_str(origin.name))
+        kiro_core.json_obj_set(mut item, "arguments", kiro_core.json_str(resp_args_string(kiro_core.json_get(f, "arguments"))))
+        kiro_core.json_obj_set(mut item, "call_id", kiro_core.json_str(cid))
+    }
+    if origin.ns is .Some(ns) {
+        kiro_core.json_obj_set(mut item, "namespace", kiro_core.json_str(ns))
+    }
+    item
+}
+
+pub fn responses_envelope(
+    response_id: str,
+    model: str,
+    status: str,
+    move output: Vec<std.json.Value>,
+    usage: Option<std.json.Value>,
+    created_at: i64,
+    move error: std.json.Value,
+) -> std.json.Value {
+    let env = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut env, "id", kiro_core.json_str(response_id))
+    kiro_core.json_obj_set(mut env, "object", kiro_core.json_str("response"))
+    kiro_core.json_obj_set(mut env, "created_at", kiro_core.json_i64(created_at))
+    kiro_core.json_obj_set(mut env, "status", kiro_core.json_str(status))
+    kiro_core.json_obj_set(mut env, "model", kiro_core.json_str(model))
+    kiro_core.json_obj_set(mut env, "output", kiro_core.json_list(move output))
+    kiro_core.json_obj_set(mut env, "parallel_tool_calls", kiro_core.json_bool(true))
+    kiro_core.json_obj_set(mut env, "tool_choice", kiro_core.json_str("auto"))
+    kiro_core.json_obj_set(mut env, "tools", kiro_core.json_empty_list())
+    kiro_core.json_obj_set(mut env, "metadata", kiro_core.json_empty_obj())
+    kiro_core.json_obj_set(mut env, "error", move error)
+    kiro_core.json_obj_set(mut env, "incomplete_details", kiro_core.json_null())
+    kiro_core.json_obj_set(mut env, "instructions", kiro_core.json_null())
+    if usage is .Some(u) {
+        kiro_core.json_obj_set(mut env, "usage", u.clone())
+    }
+    env
+}
+
+/// Converts a non-streaming OpenAI Chat Completions JSON body to a Responses API JSON response.
+pub fn chat_completion_to_responses(
+    body: std.json.Value,
+    model: str,
+    shape: ResponsesShape,
+    response_id: str,
+    created_at: i64,
+) -> std.json.Value needs { kiro_crypto.Native } {
+    let choice = kiro_core.json_pointer(body.clone(), "/choices/0") ?? kiro_core.json_empty_obj()
+    let message = kiro_core.json_get(choice.clone(), "message") ?? kiro_core.json_empty_obj()
+    let output = Vec.new<std.json.Value>()
+
+    let reasoning_val: Option<std.json.Value> = match kiro_core.json_get(message.clone(), "reasoning") {
+        .Some(v) if json_value_truthy(v.clone()) => .Some(v),
+        _ => match kiro_core.json_get(message.clone(), "reasoning_content") {
+            .Some(v) if json_value_truthy(v.clone()) => .Some(v),
+            _ => .None,
+        },
+    }
+    if reasoning_val is .Some(r) {
+        output.push(responses_reasoning_item(py_str(r), resp_random_item_id("rs")))
+    }
+
+    let text = match kiro_core.json_get(message.clone(), "content") {
+        .Some(v) if json_value_truthy(v.clone()) => py_str(v),
+        _ => "",
+    }
+    if !text.is_empty() {
+        output.push(responses_message_item(text.clone(), resp_random_item_id("msg"), "completed"))
+    }
+
+    if kiro_core.json_get(message, "tool_calls") is .Some(tcs) && tcs.is_array() {
+        let items = json_list_items(tcs)
+        for call in move items {
+            if !call.is_object() { continue }
+            output.push(responses_output_item_for(call, resp_random_item_id("fc"), shape.tool_map.clone()))
+        }
+    }
+
+    let finish = match kiro_core.json_get_str(choice, "finish_reason") {
+        .Some(f) if !f.is_empty() => f,
+        _ => "stop",
+    }
+    let status = if finish == "length" { "incomplete" } else { "completed" }
+    let final_model = match kiro_core.json_get_str(body.clone(), "model") {
+        .Some(m) if !m.is_empty() => m,
+        _ => model,
+    }
+    let body_created = match kiro_core.json_get_i64(body.clone(), "created") {
+        .Some(c) if c != 0i64 => c,
+        _ => created_at,
+    }
+    let env = responses_envelope(
+        response_id,
+        final_model,
+        status.clone(),
+        move output,
+        .Some(responses_usage_block(kiro_core.json_get(body, "usage"))),
+        body_created,
+        kiro_core.json_null(),
+    )
+    if status == "incomplete" {
+        kiro_core.json_obj_set(mut env, "incomplete_details", json_obj1("reason", kiro_core.json_str("max_output_tokens")))
+    }
+    kiro_core.json_obj_set(mut env, "output_text", kiro_core.json_str(text))
+    env
+}

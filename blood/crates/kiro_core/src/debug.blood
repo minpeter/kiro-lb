@@ -1,0 +1,1532 @@
+/// Failure capture, secret/content redaction, atomic 0600 bundle writing, and offline replay
+/// (`src/debug.rs`).
+///
+/// Capture is off unless `DEBUG_MODE` is set (`Errors` or `All`). Bundles are redacted by default,
+/// size-bounded (`DEBUG_CAPTURE_MAX_BYTES`), written atomically with `0600` permissions, and
+/// retained up to `DEBUG_CAPTURE_RETENTION`.
+namespace kiro_core
+
+/// Overall nesting budget shared across JSON documents decoded from strings.
+pub const MAX_SANITIZE_DEPTH: u64 = 64u64
+
+pub fn debug_enabled(cfg: Config) -> bool {
+    cfg.debug_mode != DebugMode.Off
+}
+
+// ----- UTF-8 & Base64 helpers (self-contained inside kiro_core) -----------------------------
+
+priv fn dbg_utf8_char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    let n = s.len()
+    for i in 0u64..n {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Standard Base64 encoder with `=` padding (RFC 4648 §4).
+pub fn debug_base64_encode(bytes: [u8]) -> str {
+    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let v: u32 = (bytes[i].to_u32() << 16u32)
+            | (bytes[i + 1u64].to_u32() << 8u32)
+            | bytes[i + 2u64].to_u32()
+        out.push_byte(table[((v >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 12u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 6u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[(v & 0x3fu32).to_u64()])
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let v: u32 = bytes[i].to_u32() << 16u32
+        out.push_byte(table[((v >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 12u32) & 0x3fu32).to_u64()])
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if rem == 2u64 {
+        let v: u32 = (bytes[i].to_u32() << 16u32) | (bytes[i + 1u64].to_u32() << 8u32)
+        out.push_byte(table[((v >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 12u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 6u32) & 0x3fu32).to_u64()])
+        out.push_byte('=')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn dbg_b64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { (b - 'A').to_i32() }
+    else if b >= 'a' && b <= 'z' { (b - 'a').to_i32() + 26i32 }
+    else if b >= '0' && b <= '9' { (b - '0').to_i32() + 52i32 }
+    else if b == '+' { 62i32 }
+    else if b == '/' { 63i32 }
+    else { -1i32 }
+}
+
+/// Strict RFC 4648 standard Base64 decoder.
+pub fn debug_base64_decode(s: str) -> Result<Vec<u8>, str> {
+    let n = s.len()
+    if n == 0u64 {
+        return .Ok(Vec.new<u8>())
+    }
+    if n % 4u64 != 0u64 {
+        return .Err("Invalid base64 length")
+    }
+    let out = Vec.with_capacity<u8>((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c0 = s.byte(i)
+        let c1 = s.byte(i + 1u64)
+        let c2 = s.byte(i + 2u64)
+        let c3 = s.byte(i + 3u64)
+        let v0 = dbg_b64_val(c0)
+        let v1 = dbg_b64_val(c1)
+        if v0 < 0i32 || v1 < 0i32 {
+            return .Err("Invalid base64 character")
+        }
+        if c2 == '=' {
+            if c3 != '=' || i + 4u64 != n {
+                return .Err("Invalid base64 padding")
+            }
+            out.push(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+        } else if c3 == '=' {
+            if i + 4u64 != n {
+                return .Err("Invalid base64 padding")
+            }
+            let v2 = dbg_b64_val(c2)
+            if v2 < 0i32 {
+                return .Err("Invalid base64 character")
+            }
+            out.push(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+            out.push((((v1 & 0x0fi32) << 4i32) | (v2 >> 2i32)).to_u8())
+        } else {
+            let v2 = dbg_b64_val(c2)
+            let v3 = dbg_b64_val(c3)
+            if v2 < 0i32 || v3 < 0i32 {
+                return .Err("Invalid base64 character")
+            }
+            out.push(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+            out.push((((v1 & 0x0fi32) << 4i32) | (v2 >> 2i32)).to_u8())
+            out.push((((v2 & 0x03i32) << 6i32) | v3).to_u8())
+        }
+        i += 4u64
+    }
+    .Ok(move out)
+}
+
+// ----- Secret pattern redaction (8 exact Rust regex equivalents, linear-time) ---------------
+
+priv fn dbg_is_word_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_'
+}
+
+priv fn dbg_word_boundary_before(s: str, pos: u64) -> bool {
+    pos == 0u64 || !dbg_is_word_char(s.byte(pos - 1u64))
+}
+
+priv fn dbg_is_ws_any(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+priv fn dbg_is_bearer_tok(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '~' || b == '+' || b == '/' || b == '='
+}
+
+priv fn dbg_is_id_tok(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn dbg_matches_ci_at(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() {
+        return false
+    }
+    for j in 0u64..lit.len() {
+        let a = s.byte(at + j)
+        let b = lit.byte(j)
+        if a >= 'A' && a <= 'Z' { a = a + 32u8 }
+        if b >= 'A' && b <= 'Z' { b = b + 32u8 }
+        if a != b { return false }
+    }
+    true
+}
+
+priv fn dbg_matches_exact_at(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() {
+        return false
+    }
+    for j in 0u64..lit.len() {
+        if s.byte(at + j) != lit.byte(j) { return false }
+    }
+    true
+}
+
+// 1. `(?i)\bbearer\s+[A-Za-z0-9._\-~+/=]+`
+priv fn dbg_redact_bearer(s: str) -> str {
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    let last: u64 = 0u64
+    while i < n {
+        if dbg_word_boundary_before(s, i) && dbg_matches_ci_at(s, i, "bearer") {
+            let p = i + 6u64
+            let ws_start = p
+            while p < n && dbg_is_ws_any(s.byte(p)) { p += 1u64 }
+            if p > ws_start {
+                let tok_start = p
+                while p < n && dbg_is_bearer_tok(s.byte(p)) { p += 1u64 }
+                if p > tok_start {
+                    out.push(s[last..i])
+                    out.push("[REDACTED]")
+                    i = p
+                    last = p
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.push(s[last..n])
+    out
+}
+
+// 2/3/4. `\b<prefix>[A-Za-z0-9_\-]{min_len,}`
+priv fn dbg_redact_prefixed_token(s: str, prefix: str, min_len: u64) -> str {
+    let n = s.len()
+    let plen = prefix.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    let last: u64 = 0u64
+    while i < n {
+        if dbg_word_boundary_before(s, i) && dbg_matches_exact_at(s, i, prefix) {
+            let p = i + plen
+            while p < n && dbg_is_id_tok(s.byte(p)) { p += 1u64 }
+            if p - (i + plen) >= min_len {
+                out.push(s[last..i])
+                out.push("[REDACTED]")
+                i = p
+                last = p
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out.push(s[last..n])
+    out
+}
+
+// 5. `\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}`
+priv fn dbg_redact_jwt(s: str) -> str {
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    let last: u64 = 0u64
+    while i < n {
+        if dbg_word_boundary_before(s, i) && dbg_matches_exact_at(s, i, "eyJ") {
+            let p = i + 3u64
+            let s1 = p
+            while p < n && dbg_is_id_tok(s.byte(p)) { p += 1u64 }
+            if p - s1 >= 10u64 && p < n && s.byte(p) == '.' {
+                p += 1u64
+                let s2 = p
+                while p < n && dbg_is_id_tok(s.byte(p)) { p += 1u64 }
+                if p - s2 >= 5u64 && p < n && s.byte(p) == '.' {
+                    p += 1u64
+                    let s3 = p
+                    while p < n && dbg_is_id_tok(s.byte(p)) { p += 1u64 }
+                    if p - s3 >= 5u64 {
+                        out.push(s[last..i])
+                        out.push("[REDACTED]")
+                        i = p
+                        last = p
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.push(s[last..n])
+    out
+}
+
+// 6. `(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`
+priv fn dbg_match_pem_marker(s: str, at: u64, tag: str) -> Option<u64> {
+    if !dbg_matches_exact_at(s, at, tag) {
+        return .None
+    }
+    let p = at + tag.len()
+    let n = s.len()
+    while p < n && (is_ascii_upper(s.byte(p)) || s.byte(p) == ' ') {
+        p += 1u64
+    }
+    if dbg_matches_exact_at(s, p, "PRIVATE KEY-----") {
+        .Some(p + 16u64)
+    } else {
+        .None
+    }
+}
+
+priv fn dbg_redact_pem_private_key(s: str) -> str {
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    let last: u64 = 0u64
+    while i < n {
+        if dbg_match_pem_marker(s, i, "-----BEGIN ") is .Some(after_begin) {
+            let scan = after_begin
+            let found_end: Option<u64> = .None
+            while scan < n {
+                if dbg_match_pem_marker(s, scan, "-----END ") is .Some(after_end) {
+                    found_end = .Some(after_end)
+                    break
+                }
+                scan += 1u64
+            }
+            if found_end is .Some(end_pos) {
+                out.push(s[last..i])
+                out.push("[REDACTED]")
+                i = end_pos
+                last = end_pos
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out.push(s[last..n])
+    out
+}
+
+// 7. `(?i)[?&](?:key|token|signature|credential)=[^&#\s"'<>\\{}\[\],]+`
+priv fn dbg_is_query_val_char(b: u8) -> bool {
+    if dbg_is_ws_any(b) { return false }
+    b != '&' && b != '#' && b != '"' && b != '\'' && b != '<' && b != '>'
+        && b != '\\' && b != '{' && b != '}' && b != '[' && b != ']' && b != ','
+}
+
+priv fn dbg_redact_query_secrets(s: str) -> str {
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    let last: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '?' || b == '&' {
+            let name_end: Option<u64> = if dbg_matches_ci_at(s, i + 1u64, "key=") {
+                .Some(i + 5u64)
+            } else if dbg_matches_ci_at(s, i + 1u64, "token=") {
+                .Some(i + 7u64)
+            } else if dbg_matches_ci_at(s, i + 1u64, "signature=") {
+                .Some(i + 11u64)
+            } else if dbg_matches_ci_at(s, i + 1u64, "credential=") {
+                .Some(i + 12u64)
+            } else {
+                .None
+            }
+            if name_end is .Some(val_start) {
+                let p = val_start
+                while p < n && dbg_is_query_val_char(s.byte(p)) { p += 1u64 }
+                if p > val_start {
+                    out.push(s[last..i])
+                    out.push("[REDACTED]")
+                    i = p
+                    last = p
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.push(s[last..n])
+    out
+}
+
+// 8. `arn:aws:codewhisperer:[a-z0-9-]+:\d+:profile/[A-Za-z0-9]+`
+priv fn dbg_redact_profile_arn(s: str) -> str {
+    let prefix = "arn:aws:codewhisperer:"
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    let last: u64 = 0u64
+    while i < n {
+        if dbg_matches_exact_at(s, i, prefix) {
+            let p = i + prefix.len()
+            let r_start = p
+            while p < n && (is_ascii_lower(s.byte(p)) || is_ascii_digit(s.byte(p)) || s.byte(p) == '-') {
+                p += 1u64
+            }
+            if p > r_start && p < n && s.byte(p) == ':' {
+                p += 1u64
+                let a_start = p
+                while p < n && is_ascii_digit(s.byte(p)) { p += 1u64 }
+                if p > a_start && dbg_matches_exact_at(s, p, ":profile/") {
+                    p += 9u64
+                    let id_start = p
+                    while p < n && is_ascii_alnum(s.byte(p)) { p += 1u64 }
+                    if p > id_start {
+                        out.push(s[last..i])
+                        out.push("[REDACTED]")
+                        i = p
+                        last = p
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.push(s[last..n])
+    out
+}
+
+/// Redacts Bearer tokens, API keys, JWTs, PEM private keys, query secrets, and Kiro profile ARNs.
+pub fn redact_patterns(text: str) -> str {
+    let s = dbg_redact_bearer(text)
+    s = dbg_redact_prefixed_token(s, "klb_", 8u64)
+    s = dbg_redact_prefixed_token(s, "apik_", 8u64)
+    s = dbg_redact_prefixed_token(s, "aoa", 20u64)
+    s = dbg_redact_jwt(s)
+    s = dbg_redact_pem_private_key(s)
+    s = dbg_redact_query_secrets(s)
+    dbg_redact_profile_arn(s)
+}
+
+// ----- Structural & sensitive-key JSON sanitizer --------------------------------------------
+
+priv fn dbg_normalize_key(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len())
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        if is_ascii_upper(b) {
+            out.push_byte(b + 32u8)
+        } else if is_ascii_lower(b) || is_ascii_digit(b) {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn dbg_is_sensitive(key: str) -> bool {
+    let k = dbg_normalize_key(key)
+    let exact: [str; 18] = [
+        "authorization",
+        "proxyauthorization",
+        "xapikey",
+        "apikey",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "clientsecret",
+        "cookie",
+        "setcookie",
+        "signature",
+        "thinkingsignature",
+        "profilearn",
+        "password",
+        "token",
+        "secret",
+        "credential",
+        "privatekey",
+    ]
+    for i in 0u64..18u64 {
+        if k == exact[i] { return true }
+    }
+    let suffixes: [str; 11] = [
+        "token",
+        "secret",
+        "password",
+        "credential",
+        "privatekey",
+        "accesskey",
+        "accesskeyid",
+        "secretaccesskey",
+        "session",
+        "sessionid",
+        "sessionkey",
+    ]
+    for i in 0u64..11u64 {
+        if strip_suffix(k, suffixes[i]).is_some() { return true }
+    }
+    false
+}
+
+priv fn dbg_is_structural_key(k: str) -> bool {
+    let keys: [str; 18] = [
+        "type",
+        "role",
+        "model",
+        "modelid",
+        "name",
+        "id",
+        "tooluseid",
+        "toolcallid",
+        "callid",
+        "stopreason",
+        "finishreason",
+        "status",
+        "format",
+        "origin",
+        "chattriggertype",
+        "agentmode",
+        "event",
+        "object",
+    ]
+    for i in 0u64..18u64 {
+        if k == keys[i] { return true }
+    }
+    false
+}
+
+priv fn dbg_protocol_container(key: str, val: std.json.Value, root: bool) -> bool {
+    if key == "input" {
+        return root && val.is_array()
+    }
+    if key == "content" || key == "system" {
+        return val.is_array()
+    }
+    let containers: [str; 24] = [
+        "messages",
+        "history",
+        "conversationstate",
+        "currentmessage",
+        "userinputmessage",
+        "assistantresponsemessage",
+        "userinputmessagecontext",
+        "tools",
+        "function",
+        "toolspecification",
+        "tooluses",
+        "toolcalls",
+        "toolresults",
+        "images",
+        "source",
+        "choices",
+        "delta",
+        "message",
+        "contentblock",
+        "usage",
+        "response",
+        "output",
+        "item",
+        "part",
+    ]
+    for i in 0u64..24u64 {
+        if key == containers[i] { return true }
+    }
+    false
+}
+
+priv fn dbg_redacted_text(s: str) -> std.json.Value {
+    let obj = json_empty_obj()
+    json_obj_set(mut obj, "$$redacted_text", json_bool(true))
+    json_obj_set(mut obj, "chars", json_u64(dbg_utf8_char_count(s)))
+    obj
+}
+
+priv fn dbg_is_binary(s: str) -> bool {
+    if s.len() < 256u64 {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_alnum(b) && b != '+' && b != '/' && b != '=' && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dbg_sanitize_at(
+    v: std.json.Value,
+    keep_content: bool,
+    key: Option<str>,
+    protocol: bool,
+    depth: u64,
+) -> std.json.Value {
+    let normalized: str = match key.clone() {
+        .Some(k) => {
+            if dbg_is_sensitive(k.clone()) {
+                return json_str("[REDACTED]")
+            }
+            dbg_normalize_key(k)
+        },
+        .None => "",
+    }
+    if depth >= MAX_SANITIZE_DEPTH {
+        return json_str("[REDACTED_DEPTH]")
+    }
+    match v {
+        .Object { keys, values } => {
+            if !keep_content && !protocol {
+                return json_str("[REDACTED]")
+            }
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let nk = std.buf.new<str>()
+            let nv = std.buf.new<std.json.Value>()
+            let is_root = key.is_none()
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                let x = values.get(i).clone()
+                let kn = dbg_normalize_key(k.clone())
+                let structural = protocol
+                    && if x.is_object() || x.is_array() {
+                        dbg_protocol_container(kn, x.clone(), is_root)
+                    } else {
+                        dbg_is_structural_key(kn)
+                    }
+                nk.push(redact_patterns(k.clone()))
+                nv.push(dbg_sanitize_at(x, keep_content, .Some(k), structural, depth + 1u64))
+            }
+            std.json.Value.Object { keys: nk, values: nv }
+        },
+        .List { items } => {
+            let n = items.len()
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..n {
+                out.push(dbg_sanitize_at(items.get(i).clone(), keep_content, key.clone(), protocol, depth + 1u64))
+            }
+            std.json.Value.List { items: out }
+        },
+        .Str { value } => {
+            if dbg_is_binary(value.clone()) && (normalized == "data" || normalized == "bytes") {
+                return json_str("[REDACTED_BINARY]")
+            }
+            if !keep_content {
+                return if protocol && dbg_is_structural_key(normalized) {
+                    json_str(redact_patterns(value))
+                } else {
+                    dbg_redacted_text(value)
+                }
+            }
+            let parsed_inner: Option<std.json.Value> = try {
+                .Some(std.json.Value.parse(value.clone())?)
+            } catch {
+                _ => .None,
+            }
+            if parsed_inner is .Some(inner) && (inner.is_object() || inner.is_array()) {
+                let cleaned = dbg_sanitize_at(inner, keep_content, .None, false, depth + 1u64)
+                return json_str(cleaned.encode())
+            }
+            json_str(redact_patterns(value))
+        },
+        other => other.clone(),
+    }
+}
+
+/// Sanitizes a JSON value for debug capture (redacting secrets always, and content when `!keep_content`).
+pub fn sanitize_debug_value(v: std.json.Value, keep_content: bool) -> std.json.Value {
+    dbg_sanitize_at(v, keep_content, .None, true, 0u64)
+}
+
+/// Sanitizes an error message under the same content policy as request fields.
+pub fn sanitize_debug_error(error: str, keep_content: bool) -> std.json.Value {
+    if error.is_empty() || keep_content {
+        json_str(redact_patterns(error))
+    } else {
+        dbg_redacted_text(error)
+    }
+}
+
+// ----- Per-request DebugCapture buffer & atomic 0600 file writer ----------------------------
+
+priv struct DebugChunk {
+    kind: str,
+    data: Vec<u8>,
+}
+
+priv struct DebugCaptureState {
+    cfg: Config,
+    request: Option<std.json.Value>,
+    kiro_request: Option<std.json.Value>,
+    chunks: Vec<DebugChunk>,
+    bytes: u64,
+    truncated: bool,
+}
+
+/// Thread-safe per-request debug capture handle (`src/debug.rs::Capture`).
+pub struct DebugCapture {
+    priv inner: std.sync.Shared<std.sync.Mutex<DebugCaptureState>>,
+}
+
+pub fn DebugCapture.new(cfg: Config) -> Option<DebugCapture> {
+    if !debug_enabled(cfg) {
+        return .None
+    }
+    let st = DebugCaptureState {
+        cfg: cfg.clone(),
+        request: .None,
+        kiro_request: .None,
+        chunks: Vec.new<DebugChunk>(),
+        bytes: 0u64,
+        truncated: false,
+    }
+    .Some(DebugCapture {
+        inner: std.sync.Shared.new_mutex<DebugCaptureState>(move st),
+    })
+}
+
+pub fn DebugCapture.share(c: DebugCapture) -> DebugCapture {
+    DebugCapture {
+        inner: std.sync.Shared.share<std.sync.Mutex<DebugCaptureState>>(c.inner),
+    }
+}
+
+pub fn DebugCapture.release(move c: DebugCapture) {
+    let DebugCapture { inner } = move c
+    std.sync.Shared.release_mutex<DebugCaptureState>(move inner)
+}
+
+pub fn DebugCapture.request(c: DebugCapture, v: std.json.Value) {
+    std.sync.Shared.with_mutex<DebugCaptureState, ()>(c.inner, |mut st| {
+        st.request = .Some(sanitize_debug_value(v.clone(), st.cfg.debug_capture_content))
+    })
+}
+
+pub fn DebugCapture.kiro_request(c: DebugCapture, v: std.json.Value) {
+    std.sync.Shared.with_mutex<DebugCaptureState, ()>(c.inner, |mut st| {
+        st.kiro_request = .Some(sanitize_debug_value(v.clone(), st.cfg.debug_capture_content))
+    })
+}
+
+pub fn DebugCapture.chunk(c: DebugCapture, kind: str, data: [u8]) {
+    std.sync.Shared.with_mutex<DebugCaptureState, ()>(c.inner, |mut st| {
+        let max_b: u64 = if st.cfg.debug_capture_max_bytes > 0i64 {
+            st.cfg.debug_capture_max_bytes.to_u64()
+        } else {
+            0u64
+        }
+        if st.bytes + data.len() > max_b {
+            st.truncated = true
+            return
+        }
+        st.bytes += data.len()
+        let copy = Vec.with_capacity<u8>(data.len())
+        for i in 0u64..data.len() {
+            copy.push(data[i])
+        }
+        st.chunks.push(DebugChunk { kind: kind.clone(), data: move copy })
+    })
+}
+
+/// Builds the serialized version-1 capture JSON bundle without touching disk.
+pub fn DebugCapture.build_bundle(
+    c: DebugCapture,
+    status: u16,
+    error: str,
+    captured_at: f64,
+) -> std.json.Value {
+    std.sync.Shared.with_mutex<DebugCaptureState, std.json.Value>(c.inner, |mut st| {
+        let keep = st.cfg.debug_capture_content
+        let records = Vec.with_capacity<std.json.Value>(st.chunks.len())
+        for i in 0u64..st.chunks.len() {
+            let ch = st.chunks[i].clone()
+            let payload_str: str = if keep {
+                let text = std.text.from_utf8_lossy(ch.data.view_of())
+                redact_patterns(text)
+            } else {
+                "[${ch.data.len()} bytes]"
+            }
+            let payload_bytes = Vec.with_capacity<u8>(payload_str.len())
+            for j in 0u64..payload_str.len() {
+                payload_bytes.push(payload_str.byte(j))
+            }
+            let rec = json_empty_obj()
+            json_obj_set(mut rec, "kind", json_str(ch.kind))
+            json_obj_set(mut rec, "payload_base64", json_str(debug_base64_encode(payload_bytes.view_of())))
+            records.push(move rec)
+        }
+        let bundle = json_empty_obj()
+        json_obj_set(mut bundle, "version", json_i64(1i64))
+        json_obj_set(mut bundle, "status", json_u64(status.to_u64()))
+        json_obj_set(mut bundle, "error", sanitize_debug_error(error.clone(), keep))
+        json_obj_set(mut bundle, "capturedAt", json_f64(captured_at))
+        json_obj_set(mut bundle, "request", st.request.clone() ?? json_null())
+        json_obj_set(mut bundle, "kiroRequest", st.kiro_request.clone() ?? json_null())
+        json_obj_set(mut bundle, "records", json_list(move records))
+        json_obj_set(mut bundle, "truncated", json_bool(st.truncated))
+        bundle
+    })
+}
+
+priv fn dbg_sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = xs[i].clone()
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > cur {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = cur
+        i += 1u64
+    }
+}
+
+/// Atomically writes `bundle` with `0600` permissions into `dir/capture-<ts>-<id>.json`,
+/// enforces retention, and cleans stale `.tmp` files older than 1 hour.
+pub fn write_debug_bundle(
+    dir: str,
+    retention: i64,
+    bundle: std.json.Value,
+) -> Result<str, str> needs { kiro_crypto.Native, std.sys.Fs, std.sys.Clock } {
+    let mk_res: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Ok(())
+    } catch {
+        _ => .Err("failed to create debug directory '$dir'")
+    }
+    match mk_res {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    let uid = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "00000000" }
+    let short_uid = if uid.len() >= 8u64 { uid[0u64..8u64].clone() } else { uid }
+    let name = "capture-${now_i64()}-$short_uid.json"
+    let tmp_path = "$dir/.$name.tmp"
+    let final_path = "$dir/$name"
+
+    let pretty = std.json.encode_pretty<std.json.Value>(bundle)
+    let payload_bytes = Vec.with_capacity<u8>(pretty.len())
+    for i in 0u64..pretty.len() {
+        payload_bytes.push(pretty.byte(i))
+    }
+
+    // Create temp file directly with mode 0600 (384u32) before writing or renaming.
+    let open_res: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(tmp_path.clone()),
+            std.sys.OpenHow.ReadWriteCreateTrunc,
+            384u32,
+        )?)
+    } catch {
+        _ => .Err("failed to open temp debug capture '$tmp_path'")
+    }
+    let fd = match move open_res {
+        .Ok(f) => move f,
+        .Err(e) => return .Err(e),
+    }
+    let write_res: Result<(), str> = try {
+        std.sys.Fs.write_all(fd, payload_bytes.view_of())?
+        .Ok(())
+    } catch {
+        _ => .Err("failed to write temp debug capture '$tmp_path'")
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match write_res {
+        .Ok(()) => {},
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+            return .Err(e)
+        },
+    }
+    let ren_res: Result<(), str> = try {
+        std.sys.Fs.rename(tmp_path.clone(), final_path.clone())?
+        .Ok(())
+    } catch {
+        _ => .Err("failed to rename debug capture to '$final_path'")
+    }
+    match ren_res {
+        .Ok(()) => {},
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+            return .Err(e)
+        },
+    }
+
+    // Enforce retention cap on `capture-*` files and remove stale `.tmp` files (> 3600s old).
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        _ => .None
+    }
+    if entries_opt is .Some(entries) {
+        let captures = Vec.new<str>()
+        let now_ns = std.sys.Clock.wall().ns
+        for e in entries {
+            if strip_prefix(e.name, "capture-").is_some() {
+                captures.push(e.name.clone())
+            } else if strip_suffix(e.name, ".tmp").is_some() {
+                let p = "$dir/${e.name}"
+                let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(p.clone())?) } catch { _ => .None }
+                if st_opt is .Some(st) {
+                    if now_ns > st.modified.ns && (now_ns - st.modified.ns) > 3_600_000_000_000i64 {
+                        let _ = try { std.sys.Fs.remove(p)? } catch { _ => () }
+                    }
+                }
+            }
+        }
+        dbg_sort_strings(mut captures)
+        let keep_n: u64 = if retention > 1i64 { retention.to_u64() } else { 1u64 }
+        if captures.len() > keep_n {
+            let drop_n = captures.len() - keep_n
+            for i in 0u64..drop_n {
+                let old_path = "$dir/${captures[i]}"
+                let _ = try { std.sys.Fs.remove(old_path)? } catch { _ => () }
+            }
+        }
+    }
+    .Ok(final_path)
+}
+
+/// Flushes the captured bundle to `cfg.debug_dir` if capture policy applies to `status`.
+/// Returns `.Ok(.Some(path))` when written, `.Ok(.None)` when skipped by policy.
+pub fn DebugCapture.flush(
+    c: DebugCapture,
+    status: u16,
+    error: str,
+) -> Result<Option<str>, str> needs { kiro_crypto.Native, std.sys.Fs, std.sys.Clock } {
+    let cfg = std.sync.Shared.with_mutex<DebugCaptureState, Config>(c.inner, |mut st| {
+        st.cfg.clone()
+    })
+    if cfg.debug_mode == DebugMode.Off
+        || (status < 400u16 && !cfg.debug_capture_success && cfg.debug_mode != DebugMode.All)
+    {
+        return .Ok(.None)
+    }
+    let bundle = c.build_bundle(status, error, now_f64())
+    match write_debug_bundle(cfg.debug_dir, cfg.debug_capture_retention, bundle) {
+        .Ok(path) => .Ok(.Some(path)),
+        .Err(e) => .Err(e),
+    }
+}
+
+// ----- Capture loading, sanitization, SSE validation & replay CLI ---------------------------
+
+/// Loads and parses a debug capture JSON bundle from disk.
+pub fn load_debug_bundle(path: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let raw_res: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => .Err("Could not read capture file '$path'")
+    }
+    let raw = match raw_res {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let parsed_res: Result<std.json.Value, str> = try {
+        .Ok(std.json.Value.parse(raw)?)
+    } catch {
+        _ => .Err("Invalid capture JSON in '$path'")
+    }
+    parsed_res
+}
+
+priv fn dbg_split_lines(text: str) -> Vec<str> {
+    let raw_lines = str_split_byte(text, '\n')
+    let out = Vec.with_capacity<str>(raw_lines.len())
+    for i in 0u64..raw_lines.len() {
+        let line = raw_lines[i].clone()
+        if i + 1u64 == raw_lines.len() && line.is_empty() {
+            continue
+        }
+        let cleaned = strip_suffix(line.clone(), "\r") ?? line
+        out.push(cleaned)
+    }
+    out
+}
+
+/// Reassembles and UTF-8 decodes all `"client"` records from a capture bundle.
+pub fn debug_client_text(bundle: std.json.Value) -> Result<str, str> {
+    let records = match json_get(bundle, "records") {
+        .Some(.List { items }) => items,
+        _ => return .Err("Missing capture records"),
+    }
+    let bytes = Vec.new<u8>()
+    for i in 0u64..records.len() {
+        let r = records.get(i).clone()
+        if json_get_str(r.clone(), "kind") != .Some("client") {
+            continue
+        }
+        let encoded = match json_get_str(r, "payload_base64") {
+            .Some(s) => s,
+            .None => return .Err("Invalid client payload"),
+        }
+        match debug_base64_decode(encoded) {
+            .Ok(chunk) => {
+                for b in chunk { bytes.push(b) }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+    let text: str = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        _ => return .Err("Client payload is not valid UTF-8")
+    }
+    let has_data = false
+    for line in dbg_split_lines(text.clone()) {
+        if strip_prefix(line, "data:").is_some() {
+            has_data = true
+            break
+        }
+    }
+    if !has_data {
+        return .Err("Capture has no replayable client data (content may be disabled)")
+    }
+    .Ok(text)
+}
+
+/// Removes private content from a capture bundle while preserving replayable SSE framing
+/// and structural protocol fields.
+pub fn sanitize_bundle(bundle: std.json.Value) -> Result<std.json.Value, str> {
+    let text = match debug_client_text(bundle.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let stream = std.text.with_capacity(text.len())
+    for line in dbg_split_lines(text) {
+        if strip_prefix(line.clone(), "data:") is .Some(data) {
+            stream.push("data: ")
+            let trimmed = str_trim(data)
+            if trimmed == "[DONE]" {
+                stream.push("[DONE]")
+            } else {
+                let parsed: std.json.Value = try {
+                    std.json.Value.parse(trimmed)?
+                } catch {
+                    _ => return .Err("Invalid SSE JSON")
+                }
+                stream.push(sanitize_debug_value(parsed, false).encode())
+            }
+            stream.push("\n")
+        } else if strip_prefix(line.clone(), "event:").is_some() {
+            stream.push(redact_patterns(line))
+            stream.push("\n")
+        } else if line.is_empty() {
+            stream.push("\n")
+        }
+    }
+    let out = sanitize_debug_value(bundle.clone(), false)
+    if json_get(bundle.clone(), "request") is .Some(rv) {
+        json_obj_set(mut out, "request", sanitize_debug_value(rv, false))
+    }
+    if json_get(bundle, "kiroRequest") is .Some(kv) {
+        json_obj_set(mut out, "kiroRequest", sanitize_debug_value(kv, false))
+    }
+    let stream_bytes = Vec.with_capacity<u8>(stream.len())
+    for i in 0u64..stream.len() {
+        stream_bytes.push(stream.byte(i))
+    }
+    let rec = json_empty_obj()
+    json_obj_set(mut rec, "kind", json_str("client"))
+    json_obj_set(mut rec, "payload_base64", json_str(debug_base64_encode(stream_bytes.view_of())))
+    let recs = Vec.new<std.json.Value>()
+    recs.push(move rec)
+    json_obj_set(mut out, "records", json_list(move recs))
+    .Ok(move out)
+}
+
+// Self-contained SSE stream validators mirroring `stream_core::{AnthropicValidator, OpenAIValidator}`.
+
+priv struct DbgAnthropicValidator {
+    started: bool,
+    active_index: Option<i64>,
+    active_type: Option<str>,
+    last_index: i64,
+    delta_seen: bool,
+    stopped: bool,
+}
+
+priv fn dbg_anth_new() -> DbgAnthropicValidator {
+    DbgAnthropicValidator {
+        started: false,
+        active_index: .None,
+        active_type: .None,
+        last_index: -1i64,
+        delta_seen: false,
+        stopped: false,
+    }
+}
+
+priv fn dbg_anth_accept(
+    mut v: DbgAnthropicValidator,
+    event: str,
+    data: std.json.Value,
+) -> Result<(), str> {
+    let bad = "Invalid assistant content event order"
+    if v.stopped { return .Err(bad) }
+    if event == "ping" || event == "error" {
+        if event == "error" { v.stopped = true }
+        return .Ok(())
+    }
+    if v.delta_seen && event != "message_stop" { return .Err(bad) }
+    if event == "message_start" {
+        if v.started { return .Err(bad) }
+        v.started = true
+        return .Ok(())
+    }
+    if !v.started { return .Err(bad) }
+    if event == "content_block_start" {
+        let idx = json_get_i64(data.clone(), "index")
+        let expected = v.last_index + 1i64
+        if v.active_index.is_some() || idx != .Some(expected) {
+            return .Err(bad)
+        }
+        v.active_index = idx
+        v.active_type = match json_pointer(data, "/content_block/type") {
+            .Some(tv) => tv.as_str(),
+            .None => .None,
+        }
+        v.last_index = expected
+        return .Ok(())
+    }
+    if event == "content_block_delta" {
+        let idx = json_get_i64(data.clone(), "index")
+        if idx != v.active_index { return .Err(bad) }
+        let delta_type = match json_pointer(data, "/delta/type") {
+            .Some(tv) => tv.as_str() ?? "",
+            .None => "",
+        }
+        if delta_type == "signature_delta" && v.active_type != .Some("thinking") {
+            return .Err(bad)
+        }
+        return .Ok(())
+    }
+    if event == "content_block_stop" {
+        let idx = json_get_i64(data, "index")
+        if idx != v.active_index { return .Err(bad) }
+        v.active_index = .None
+        v.active_type = .None
+        return .Ok(())
+    }
+    if event == "message_delta" {
+        if v.active_index.is_some() || v.delta_seen { return .Err(bad) }
+        v.delta_seen = true
+        return .Ok(())
+    }
+    if event == "message_stop" {
+        if v.active_index.is_some() || !v.delta_seen { return .Err(bad) }
+        v.stopped = true
+        return .Ok(())
+    }
+    .Ok(())
+}
+
+priv struct DbgOpenAIValidator {
+    terminal: bool,
+    done: bool,
+}
+
+priv fn dbg_oai_accept(
+    mut v: DbgOpenAIValidator,
+    payload: Option<std.json.Value>,
+    done: bool,
+) -> Result<(), str> {
+    let bad = "Invalid assistant content event order"
+    if v.done { return .Err(bad) }
+    if done {
+        if !v.terminal { return .Err(bad) }
+        v.done = true
+        return .Ok(())
+    }
+    let p = match payload {
+        .Some(val) => val,
+        .None => return .Ok(()),
+    }
+    if json_get(p, "choices") is .Some(.List { items }) {
+        if v.terminal && items.len() > 0u64 {
+            return .Err(bad)
+        }
+        for i in 0u64..items.len() {
+            let c = items.get(i).clone()
+            if json_pointer(c.clone(), "/delta/tool_calls") is .Some(.List { items: tcs }) {
+                for j in 0u64..tcs.len() {
+                    let tc = tcs.get(j).clone()
+                    let idx_ok = match json_get(tc, "index") {
+                        .Some(iv) => iv.as_i64().is_some() || iv.as_u64().is_some(),
+                        .None => false,
+                    }
+                    if !idx_ok { return .Err(bad) }
+                }
+            }
+            let has_finish = match json_get(c, "finish_reason") {
+                .Some(fr) if !fr.is_null() => true,
+                _ => false,
+            }
+            if has_finish {
+                if v.terminal { return .Err(bad) }
+                v.terminal = true
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn dbg_parse_anthropic_sse(text: str) -> Result<Vec<(str, std.json.Value)>, str> {
+    let out = Vec.new<(str, std.json.Value)>()
+    let pending_event: Option<str> = .None
+    for line in dbg_split_lines(text) {
+        if strip_prefix(line.clone(), "event:") is .Some(e) {
+            pending_event = .Some(str_trim(e))
+        } else if strip_prefix(line, "data:") is .Some(d) {
+            let ev_opt: Option<str> = match pending_event {
+                .Some(e) => .Some(e.clone()),
+                .None => .None,
+            }
+            if ev_opt is .Some(ev) {
+                pending_event = .None
+                let parsed: std.json.Value = try {
+                    std.json.Value.parse(str_trim(d))?
+                } catch {
+                    _ => return .Err("Invalid SSE JSON")
+                }
+                out.push((ev.clone(), move parsed))
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Validates an in-memory capture bundle against the Anthropic or OpenAI SSE state machine.
+pub fn validate_bundle_value(bundle: std.json.Value) -> Result<str, str> {
+    let rec_count: u64 = match json_get(bundle.clone(), "records") {
+        .Some(.List { items }) => items.len(),
+        _ => 0u64,
+    }
+    let text = match debug_client_text(bundle) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let has_event = false
+    for line in dbg_split_lines(text.clone()) {
+        if strip_prefix(line, "event:").is_some() {
+            has_event = true
+            break
+        }
+    }
+    if has_event {
+        let v = dbg_anth_new()
+        let events = match dbg_parse_anthropic_sse(text) {
+            .Ok(es) => es,
+            .Err(e) => return .Err(e),
+        }
+        for pair in events {
+            match dbg_anth_accept(mut v, pair.0, pair.1) {
+                .Ok(()) => {},
+                .Err(e) => return .Err(e),
+            }
+        }
+        return .Ok("anthropic stream valid ($rec_count records)")
+    }
+    let v = DbgOpenAIValidator { terminal: false, done: false }
+    for line in dbg_split_lines(text) {
+        if strip_prefix(line, "data:") is .Some(raw_d) {
+            let trimmed = str_trim(raw_d)
+            if trimmed == "[DONE]" {
+                match dbg_oai_accept(mut v, .None, true) {
+                    .Ok(()) => {},
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                let parsed: std.json.Value = try {
+                    std.json.Value.parse(trimmed)?
+                } catch {
+                    _ => return .Err("Invalid SSE JSON")
+                }
+                match dbg_oai_accept(mut v, .Some(move parsed), false) {
+                    .Ok(()) => {},
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+    }
+    .Ok("openai stream valid ($rec_count records)")
+}
+
+/// Loads a capture bundle from disk and validates its client SSE stream.
+pub fn validate_bundle(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bundle = match load_debug_bundle(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    validate_bundle_value(bundle)
+}
+
+/// Structured result of `kirolb replay <capture.json | capture-dir> [--export out.json]`.
+/// Callers in `kiro_server` print `stdout_lines` / `stderr_lines` and exit with `exit_code`.
+pub struct ReplayReport {
+    pub exit_code: i32,
+    pub stdout_lines: Vec<str>,
+    pub stderr_lines: Vec<str>,
+}
+
+/// Executes `kirolb replay` validation and optional `--export <out.json>` sanitized fixture export.
+pub fn replay_cli(args: [str]) -> ReplayReport needs { std.sys.Fs } {
+    let stdout_lines = Vec.new<str>()
+    let stderr_lines = Vec.new<str>()
+    if args.is_empty() {
+        stderr_lines.push("usage: kirolb replay <capture.json | capture-dir> [--export out.json]")
+        return ReplayReport { exit_code: 2i32, stdout_lines, stderr_lines }
+    }
+    let target = args[0u64].clone()
+    let files = Vec.new<str>()
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(target.clone())?)
+    } catch {
+        _ => .None
+    }
+    let is_dir = match st_opt {
+        .Some(st) => st.kind is .Dir,
+        .None => false,
+    }
+    if is_dir {
+        let listed: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(target.clone())?)
+        } catch {
+            _ => .None
+        }
+        if listed is .Some(entries) {
+            for e in entries {
+                if strip_suffix(e.name, ".json").is_some() {
+                    files.push("$target/${e.name}")
+                }
+            }
+            dbg_sort_strings(mut files)
+        }
+    } else {
+        files.push(target)
+    }
+
+    let failed: i32 = 0i32
+    for f in files {
+        match validate_bundle(f.clone()) {
+            .Ok(msg) => stdout_lines.push("$f: $msg"),
+            .Err(e) => {
+                failed += 1i32
+                stdout_lines.push("$f: INVALID - $e")
+            },
+        }
+    }
+
+    // Handle optional `--export <out.json>`.
+    let export_idx: Option<u64> = .None
+    for i in 0u64..args.len() {
+        if args[i] == "--export" {
+            export_idx = .Some(i)
+            break
+        }
+    }
+    if export_idx is .Some(ei) && ei + 1u64 < args.len() && !files.is_empty() {
+        let out_path = args[ei + 1u64].clone()
+        let first_file = files[0u64].clone()
+        let export_res: Result<(), str> = match load_debug_bundle(first_file) {
+            .Err(e) => .Err(e),
+            .Ok(bundle) => match sanitize_bundle(bundle) {
+                .Err(e) => .Err(e),
+                .Ok(sanitized) => {
+                    let pretty = std.json.encode_pretty<std.json.Value>(sanitized)
+                    let bytes = Vec.with_capacity<u8>(pretty.len())
+                    for i in 0u64..pretty.len() {
+                        bytes.push(pretty.byte(i))
+                    }
+                    try {
+                        std.sys.Fs.write(out_path.clone(), bytes)?
+                        .Ok(())
+                    } catch {
+                        _ => .Err("Failed to write exported fixture '$out_path'")
+                    }
+                },
+            },
+        }
+        match export_res {
+            .Ok(()) => stdout_lines.push("exported sanitized fixture to $out_path"),
+            .Err(e) => {
+                failed += 1i32
+                stderr_lines.push("Could not export capture: $e")
+            },
+        }
+    }
+
+    ReplayReport {
+        exit_code: if failed > 0i32 { 1i32 } else { 0i32 },
+        stdout_lines,
+        stderr_lines,
+    }
+}
+
+// ----- Unit tests (ported from src/debug.rs) ------------------------------------------------
+
+priv fn dbg_has_sentinel(v: std.json.Value) -> bool {
+    let text = v.encode()
+    str_contains(text, "PRIVATE_A")
+        || str_contains(text, "PRIVATE_B")
+        || str_contains(text, "PRIVATE_C")
+        || str_contains(text, "PRIVATE_D")
+        || str_contains(text, "PRIVATE_E")
+}
+
+test "debug redacts secrets and content" {
+    let v: std.json.Value = try {
+        std.json.Value.parse("{\"headers\":{\"Authorization\":\"Bearer abc\"},\"accessToken\":\"t\",\"messages\":[{\"content\":\"hello\"}],\"note\":\"key klb_ABCDEFGHIJKLMNOP\"}")?
+    } catch {
+        _ => { assert false; return }
+    }
+    let s = sanitize_debug_value(v.clone(), false)
+    assert json_get_str(s.clone(), "headers") == .Some("[REDACTED]")
+    assert json_get_str(s.clone(), "accessToken") == .Some("[REDACTED]")
+    assert json_pointer(s.clone(), "/messages/0/content/$$redacted_text") == .Some(json_bool(true))
+    assert json_pointer(s.clone(), "/messages/0/content/chars") == .Some(json_u64(5u64))
+    assert json_pointer(s, "/note/chars") == .Some(json_u64(24u64))
+
+    let kept = sanitize_debug_value(v, true)
+    assert json_pointer(kept.clone(), "/headers/Authorization") == .Some(json_str("[REDACTED]"))
+    assert json_get_str(kept.clone(), "note") == .Some("key [REDACTED]")
+    assert json_get_str(kept, "accessToken") == .Some("[REDACTED]")
+}
+
+test "debug content off redacts every non-structural string and preserves protocol keys" {
+    let s0: std.json.Value = try {
+        std.json.Value.parse("{\"model\":\"claude-sonnet-4.5\",\"input\":\"PRIVATE_A\",\"instructions\":\"PRIVATE_B\",\"metadata\":{\"note\":\"PRIVATE_C\",\"tags\":[\"PRIVATE_D\"]}}")?
+    } catch {
+        _ => { assert false; return }
+    }
+    let r0 = sanitize_debug_value(s0, false)
+    assert !dbg_has_sentinel(r0.clone())
+    assert json_get_str(r0, "model") == .Some("claude-sonnet-4.5")
+
+    let s1: std.json.Value = try {
+        std.json.Value.parse("{\"model\":\"m\",\"metadata\":{\"name\":\"PRIVATE_A\",\"PRIVATE_B\":\"value\"},\"input\":[{\"role\":\"user\",\"content\":\"{\\\"name\\\":\\\"PRIVATE_C\\\",\\\"PRIVATE_D\\\":42}\"}],\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"lookup\",\"input\":{\"name\":\"PRIVATE_E\",\"id\":\"PRIVATE_A\"}}]}]}")?
+    } catch {
+        _ => { assert false; return }
+    }
+    let r1 = sanitize_debug_value(s1, false)
+    assert !dbg_has_sentinel(r1.clone())
+    assert json_get_str(r1.clone(), "model") == .Some("m")
+    assert json_pointer(r1.clone(), "/input/0/role") == .Some(json_str("user"))
+    assert json_pointer(r1.clone(), "/messages/0/content/0/name") == .Some(json_str("lookup"))
+    assert json_pointer(r1, "/messages/0/content/0/id") == .Some(json_str("t1"))
+}
+
+test "debug json encoded strings query redaction and error rule" {
+    let v: std.json.Value = try {
+        std.json.Value.parse("{\"arguments\":\"{\\\"query\\\":\\\"PRIVATE_A\\\",\\\"token\\\":\\\"x\\\",\\\"klb_ABCDEFGHIJKLMNOP\\\":\\\"value\\\"}\"}")?
+    } catch {
+        _ => { assert false; return }
+    }
+    let off = sanitize_debug_value(v.clone(), false)
+    assert !dbg_has_sentinel(off.clone())
+    assert json_pointer(off, "/arguments/$$redacted_text") == .Some(json_bool(true))
+
+    let on = sanitize_debug_value(v, true)
+    assert !str_contains(on.encode(), "klb_ABCDEFGHIJKLMNOP")
+    let inner_str = json_get_str(on, "arguments") ?? ""
+    let inner: std.json.Value = try { std.json.Value.parse(inner_str)? } catch { _ => { assert false; return } }
+    assert json_get_str(inner.clone(), "query") == .Some("PRIVATE_A")
+    assert json_get_str(inner, "token") == .Some("[REDACTED]")
+
+    // Query redaction keeps serialized JSON frames valid and parseable.
+    let frame_str = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"fetch\",\"input\":{\"url\":\"https://example.test/?token=PRIVATE_A&next=ok\"}}}"
+    let red = redact_patterns(frame_str)
+    assert !str_contains(red, "PRIVATE_A")
+    let parsed: std.json.Value = try { std.json.Value.parse(red)? } catch { _ => { assert false; return } }
+    assert json_pointer(parsed, "/content_block/input/url") == .Some(json_str("https://example.test/[REDACTED]&next=ok"))
+
+    // Error text rule.
+    let err_off = sanitize_debug_error("upstream said PRIVATE_A", false)
+    assert json_get_bool(err_off.clone(), "$$redacted_text") == .Some(true)
+    assert json_get_u64(err_off, "chars") == .Some(23u64)
+    assert sanitize_debug_error("Bearer abcdef123 failed", true) == json_str("[REDACTED] failed")
+    assert sanitize_debug_error("", false) == json_str("")
+}
+
+test "debug capture buffer redaction and truncation" {
+    provide { std.sys.Host } {
+        let cfg = Config.from_env()
+        cfg.debug_mode = DebugMode.Off
+        match DebugCapture.new(cfg.clone()) {
+            .None => {},
+            .Some(dc) => { dc.release(); assert false },
+        }
+
+        cfg.debug_mode = DebugMode.Errors
+        cfg.debug_capture_content = false
+        cfg.debug_capture_max_bytes = 8i64
+        let cap = match DebugCapture.new(cfg) {
+            .Some(c) => c,
+            .None => { assert false; return },
+        }
+        defer cap.release()
+
+        let req_v = json_empty_obj()
+        json_obj_set(mut req_v, "model", json_str("claude-sonnet-4.5"))
+        json_obj_set(mut req_v, "secretToken", json_str("PRIVATE_A"))
+        cap.request(req_v)
+        cap.chunk("client", b"hello")
+        cap.chunk("client", b"overflow!")
+
+        let bundle = cap.build_bundle(500u16, "Bearer secret_tok", 1234.0)
+        assert json_get_u64(bundle.clone(), "status") == .Some(500u64)
+        assert json_get_bool(bundle.clone(), "truncated") == .Some(true)
+        assert json_pointer(bundle.clone(), "/request/model") == .Some(json_str("claude-sonnet-4.5"))
+        assert json_pointer(bundle.clone(), "/request/secretToken") == .Some(json_str("[REDACTED]"))
+        assert !dbg_has_sentinel(bundle)
+    }
+}
+
+test "debug bundle sanitization and stream replay validation" {
+    // Valid OpenAI stream split into single-byte chunks (including multibyte UTF-8).
+    let oai_stream = "data: {\"choices\":[{\"delta\":{\"content\":\"PRIVATE_A한글 event: error\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let recs = Vec.new<std.json.Value>()
+    for i in 0u64..oai_stream.len() {
+        let single: [u8; 1] = [oai_stream.byte(i)]
+        let rec = json_empty_obj()
+        json_obj_set(mut rec, "kind", json_str("client"))
+        json_obj_set(mut rec, "payload_base64", json_str(debug_base64_encode(single)))
+        recs.push(move rec)
+    }
+    let req_obj = json_empty_obj()
+    json_obj_set(mut req_obj, "model", json_str("m"))
+    json_obj_set(mut req_obj, "input", json_str("PRIVATE_E"))
+    let bundle = json_empty_obj()
+    json_obj_set(mut bundle, "version", json_i64(1i64))
+    json_obj_set(mut bundle, "request", move req_obj)
+    json_obj_set(mut bundle, "records", json_list(move recs))
+
+    assert validate_bundle_value(bundle.clone()).is_ok()
+    let sanitized = match sanitize_bundle(bundle) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert !dbg_has_sentinel(sanitized.clone())
+    assert validate_bundle_value(sanitized.clone()).is_ok()
+    assert json_pointer(sanitized, "/request/model") == .Some(json_str("m"))
+
+    // Valid Anthropic stream with thinking + signature_delta.
+    let anth_stream = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"PRIVATE_B\"}}\n\nevent: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"PRIVATE_C\"}}\n\nevent: content_block_stop\ndata: {\"index\":0}\n\nevent: message_delta\ndata: {}\n\nevent: message_stop\ndata: {}\n\n"
+    let anth_bytes = Vec.with_capacity<u8>(anth_stream.len())
+    for i in 0u64..anth_stream.len() { anth_bytes.push(anth_stream.byte(i)) }
+    let a_rec = json_empty_obj()
+    json_obj_set(mut a_rec, "kind", json_str("client"))
+    json_obj_set(mut a_rec, "payload_base64", json_str(debug_base64_encode(anth_bytes.view_of())))
+    let a_recs = Vec.new<std.json.Value>()
+    a_recs.push(move a_rec)
+    let a_bundle = json_empty_obj()
+    json_obj_set(mut a_bundle, "version", json_i64(1i64))
+    json_obj_set(mut a_bundle, "records", json_list(move a_recs))
+    assert validate_bundle_value(a_bundle.clone()).is_ok()
+    let a_san = match sanitize_bundle(a_bundle) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert !dbg_has_sentinel(a_san.clone())
+    assert validate_bundle_value(a_san).is_ok()
+
+    // Invalid stream: [DONE] without finish_reason.
+    let bad_stream = "data: [DONE]\n\n"
+    let bad_bytes = Vec.with_capacity<u8>(bad_stream.len())
+    for i in 0u64..bad_stream.len() { bad_bytes.push(bad_stream.byte(i)) }
+    let b_rec = json_empty_obj()
+    json_obj_set(mut b_rec, "kind", json_str("client"))
+    json_obj_set(mut b_rec, "payload_base64", json_str(debug_base64_encode(bad_bytes.view_of())))
+    let b_recs = Vec.new<std.json.Value>()
+    b_recs.push(move b_rec)
+    let b_bundle = json_empty_obj()
+    json_obj_set(mut b_bundle, "version", json_i64(1i64))
+    json_obj_set(mut b_bundle, "records", json_list(move b_recs))
+    assert validate_bundle_value(b_bundle).is_err()
+}

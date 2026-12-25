@@ -1,0 +1,1611 @@
+/// Dashboard persistence: request log, API keys (OpenSSL scrypt, fail-closed policy cache),
+/// batched token usage flushing, account usage cache, rate observations, and InferX state.
+///
+/// Never stores prompts, completions, or raw client keys.
+/// Security boundary: ALL scrypt, SHA-256, CSPRNG, and constant-time equality calls use `kiro_crypto.*`.
+namespace kiro_pool
+
+pub const MAX_ALLOWED_MODELS: u64 = 500u64
+pub const MAX_KEY_LIMIT: i64 = 9_007_199_254_740_991i64
+pub const KEY_CACHE_TTL_NS: u64 = 300_000_000_000u64
+pub const KEY_CACHE_NEGATIVE_TTL_NS: u64 = 30_000_000_000u64
+pub const KEY_CACHE_MAX: u64 = 512u64
+pub const POLICY_TTL_NS: u64 = 30_000_000_000u64
+
+/// Truncates UTF-8 string `s` to at most `max_bytes` bytes without splitting a multi-byte char.
+priv fn dash_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn dash_opt_str_sql(v: Option<str>) -> kiro_sqlite.SqlValue {
+    match v {
+        .Some(s) => .Text(s.clone()),
+        .None => .Null,
+    }
+}
+
+priv fn dash_opt_i64_sql(v: Option<i64>) -> kiro_sqlite.SqlValue {
+    match v {
+        .Some(n) => .Int(n),
+        .None => .Null,
+    }
+}
+
+priv fn dash_opt_f64_sql(v: Option<f64>) -> kiro_sqlite.SqlValue {
+    match v {
+        .Some(f) => .Real(f),
+        .None => .Null,
+    }
+}
+
+priv fn dash_json_opt_str(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => kiro_core.json_str(s),
+        .None => kiro_core.json_null(),
+    }
+}
+
+priv fn dash_json_opt_i64(v: Option<i64>) -> std.json.Value {
+    match v {
+        .Some(n) => kiro_core.json_i64(n),
+        .None => kiro_core.json_null(),
+    }
+}
+
+priv fn dash_json_opt_f64(v: Option<f64>) -> std.json.Value {
+    match v {
+        .Some(f) => kiro_core.json_f64(f),
+        .None => kiro_core.json_null(),
+    }
+}
+
+// ----- Request logs & rate observations -----------------------------------------------------
+
+pub struct RequestRecord {
+    pub route: str,
+    pub model: Option<str> = .None,
+    pub status: u16,
+    pub latency_ms: i64,
+    pub client_ip: Option<str> = .None,
+    pub user_agent: Option<str> = .None,
+    pub input_tokens: Option<i64> = .None,
+    pub output_tokens: Option<i64> = .None,
+    pub credits: Option<f64> = .None,
+    pub generation_ms: Option<i64> = .None,
+    pub ttft_ms: Option<i64> = .None,
+    pub effort: Option<str> = .None,
+    pub upstream_cut: Option<str> = .None,
+}
+
+pub struct RateObservation {
+    pub account_id: str,
+    pub at: f64,
+    pub rpm: i64,
+    pub rejected: bool,
+    pub outcome: str,
+}
+
+pub fn record_request(store: Store, r: RequestRecord) -> Result<(), str> needs { kiro_sqlite.Native, std.sys.Clock } {
+    let ua: Option<str> = match r.user_agent {
+        .Some(u) if !u.is_empty() => .Some(dash_truncate_utf8(u, 200u64)),
+        _ => .None,
+    }
+    let now = now_i64()
+    let model_norm = r.model ?? ""
+    let status_i64 = r.status.to_i64()
+    std.sync.Shared.with_mutex<StoreState, Result<(), str>>(store.inner, |mut st| {
+        if store_tx_begin(st.conn) is .Err(e) { return .Err(e.clone()) }
+        let conn = st.conn
+        let params: Vec<kiro_sqlite.SqlValue> = [
+            .Int(now),
+            .Text(r.route.clone()),
+            dash_opt_str_sql(r.model.clone()),
+            .Int(status_i64),
+            .Int(r.latency_ms),
+            dash_opt_str_sql(r.client_ip.clone()),
+            dash_opt_str_sql(ua.clone()),
+            dash_opt_f64_sql(r.credits),
+            dash_opt_i64_sql(r.input_tokens),
+            dash_opt_i64_sql(r.output_tokens),
+            dash_opt_i64_sql(r.generation_ms),
+            dash_opt_i64_sql(r.ttft_ms),
+            dash_opt_str_sql(r.effort.clone()),
+            dash_opt_str_sql(r.upstream_cut.clone()),
+        ]
+        let ins_res: Result<i64, str> = try {
+            .Ok(conn.execute(
+                "INSERT INTO request_logs(created_at, route, model, status_code, latency_ms, client_ip, user_agent, credits, input_tokens, output_tokens, generation_ms, ttft_ms, effort, upstream_cut)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params.view_of(),
+            )?)
+        } catch {
+            e => .Err(e.message)
+        }
+        if ins_res is .Err(e) {
+            store_tx_rollback(conn)
+            return .Err(e.clone())
+        }
+        // Check whether the `rollup_request_log` SQLite trigger already updated the rollup
+        // tables during the INSERT above; if the trigger is absent on an existing/test DB,
+        // update `request_metric_rollups` and `request_latency_rollups` directly here so
+        // cumulative Prometheus counters never drop on `prune_request_logs` AND never double-count.
+        let empty: Vec<kiro_sqlite.SqlValue> = []
+        let trig_res: Result<Vec<kiro_sqlite.SqlRow>, str> = try {
+            .Ok(conn.query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'rollup_request_log'",
+                empty.view_of(),
+            )?)
+        } catch {
+            _ => .Err("")
+        }
+        let has_trigger: bool = match trig_res {
+            .Ok(rows) => !rows.is_empty(),
+            .Err(_) => false,
+        }
+        if !has_trigger {
+            let rp: Vec<kiro_sqlite.SqlValue> = [
+                .Text(r.route.clone()),
+                .Text(model_norm.clone()),
+                .Int(status_i64),
+            ]
+            let r1: Result<i64, str> = try {
+                .Ok(conn.execute(
+                    "INSERT INTO request_metric_rollups(route, model, status_code, requests)
+                     VALUES (?1, ?2, ?3, 1)
+                     ON CONFLICT(route, model, status_code) DO UPDATE SET requests = requests + 1",
+                    rp.view_of(),
+                )?)
+            } catch {
+                e => .Err(e.message)
+            }
+            if r1 is .Err(e) {
+                store_tx_rollback(conn)
+                return .Err(e.clone())
+            }
+            if status_i64 >= 200i64 && status_i64 <= 399i64 {
+                let lp: Vec<kiro_sqlite.SqlValue> = [
+                    .Text(r.route.clone()),
+                    .Text(model_norm.clone()),
+                    .Int(r.latency_ms),
+                ]
+                let r2: Result<i64, str> = try {
+                    .Ok(conn.execute(
+                        "INSERT INTO request_latency_rollups(route, model, requests, latency_ms)
+                         VALUES (?1, ?2, 1, ?3)
+                         ON CONFLICT(route, model) DO UPDATE SET
+                            requests = requests + 1,
+                            latency_ms = latency_ms + excluded.latency_ms",
+                        lp.view_of(),
+                    )?)
+                } catch {
+                    e => .Err(e.message)
+                }
+                if r2 is .Err(e) {
+                    store_tx_rollback(conn)
+                    return .Err(e.clone())
+                }
+            }
+        }
+        store_tx_commit(conn)
+    })
+}
+
+pub fn prune_request_logs(store: Store, retention_days: i64) -> i64 needs { kiro_sqlite.Native, std.sys.Clock } {
+    let cutoff = now_i64() - retention_days * 86_400i64
+    let params: Vec<kiro_sqlite.SqlValue> = [.Int(cutoff)]
+    match store.execute("DELETE FROM request_logs WHERE created_at < ?1", params.view_of()) {
+        .Ok(n) => n,
+        .Err(_) => 0i64,
+    }
+}
+
+/// Queries recent request logs with optional pagination (`limit`, `offset`).
+pub fn query_request_logs(
+    store: Store,
+    limit: i64 = 100i64,
+    offset: i64 = 0i64,
+) -> Vec<std.json.Value> needs { kiro_sqlite.Native } {
+    let lim = if limit < 1i64 { 1i64 } else if limit > 1000i64 { 1000i64 } else { limit }
+    let off = if offset < 0i64 { 0i64 } else { offset }
+    let params: Vec<kiro_sqlite.SqlValue> = [.Int(lim), .Int(off)]
+    let rows = match store.query(
+        "SELECT id, created_at, route, model, status_code, latency_ms, client_ip, user_agent, credits, input_tokens, output_tokens, generation_ms, ttft_ms, effort, upstream_cut
+         FROM request_logs ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return [],
+    }
+    let out = Vec.with_capacity<std.json.Value>(rows.len())
+    for r in rows {
+        let obj = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut obj, "id", dash_json_opt_i64(r.get_i64(0u64)))
+        kiro_core.json_obj_set(mut obj, "createdAt", dash_json_opt_i64(r.get_i64(1u64)))
+        kiro_core.json_obj_set(mut obj, "route", dash_json_opt_str(r.get_str(2u64)))
+        kiro_core.json_obj_set(mut obj, "model", dash_json_opt_str(r.get_str(3u64)))
+        kiro_core.json_obj_set(mut obj, "statusCode", dash_json_opt_i64(r.get_i64(4u64)))
+        kiro_core.json_obj_set(mut obj, "latencyMs", dash_json_opt_i64(r.get_i64(5u64)))
+        kiro_core.json_obj_set(mut obj, "clientIp", dash_json_opt_str(r.get_str(6u64)))
+        kiro_core.json_obj_set(mut obj, "userAgent", dash_json_opt_str(r.get_str(7u64)))
+        kiro_core.json_obj_set(mut obj, "credits", dash_json_opt_f64(r.get_f64(8u64)))
+        kiro_core.json_obj_set(mut obj, "inputTokens", dash_json_opt_i64(r.get_i64(9u64)))
+        kiro_core.json_obj_set(mut obj, "outputTokens", dash_json_opt_i64(r.get_i64(10u64)))
+        kiro_core.json_obj_set(mut obj, "generationMs", dash_json_opt_i64(r.get_i64(11u64)))
+        kiro_core.json_obj_set(mut obj, "ttftMs", dash_json_opt_i64(r.get_i64(12u64)))
+        kiro_core.json_obj_set(mut obj, "effort", dash_json_opt_str(r.get_str(13u64)))
+        kiro_core.json_obj_set(mut obj, "upstreamCut", dash_json_opt_str(r.get_str(14u64)))
+        out.push(move obj)
+    }
+    out
+}
+
+/// Queries a paginated, filterable page of request logs matching `src/routes_dashboard.rs:request_logs`.
+pub fn query_request_logs_page(
+    store: Store,
+    limit: i64,
+    offset: i64,
+    model_filter: Option<str>,
+    oldest_first: bool,
+) -> Result<std.json.Value, str> needs { kiro_sqlite.Native } {
+    let lim = if limit < 1i64 { 1i64 } else if limit > 250i64 { 250i64 } else { limit }
+    let off = if offset < 0i64 { 0i64 } else { offset }
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let model_rows = match store.query(
+        "SELECT DISTINCT model FROM request_logs WHERE model IS NOT NULL ORDER BY model",
+        empty.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let known = Vec.with_capacity<str>(model_rows.len())
+    for r in model_rows {
+        if r.get_str(0u64) is .Some(m) { known.push(m) }
+    }
+    let wanted: Option<str> = match model_filter {
+        .Some(s) if !s.is_empty() => .Some(s.clone()),
+        _ => .None,
+    }
+    let where_sql: str = ""
+    let params = Vec.new<kiro_sqlite.SqlValue>()
+    if wanted is .Some(wm) {
+        let spellings = spellings_of(wm, known.view_of())
+        if !spellings.is_empty() {
+            let ph = std.text.with_capacity(spellings.len() * 4u64 + 16u64)
+            ph.push(" WHERE model IN (")
+            for i in 0u64..spellings.len() {
+                if i > 0u64 { ph.push(",") }
+                ph.push("?${i + 1u64}")
+                params.push(.Text(spellings[i].clone()))
+            }
+            ph.push(")")
+            where_sql = move ph
+        }
+    }
+    let total_rows = match store.query(
+        "SELECT COUNT(*) FROM request_logs$where_sql",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let total: i64 = if !total_rows.is_empty() { total_rows[0u64].get_i64(0u64) ?? 0i64 } else { 0i64 }
+    let dir = if oldest_first { "ASC" } else { "DESC" }
+    let sql = "SELECT id, created_at, route, model, status_code, latency_ms, client_ip, credits, output_tokens, generation_ms, effort, upstream_cut FROM request_logs$where_sql ORDER BY id $dir LIMIT $lim OFFSET $off"
+    let rows = match store.query(sql, params.view_of()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let logs = Vec.with_capacity<std.json.Value>(rows.len())
+    for r in rows {
+        let output = r.get_i64(8u64)
+        let gen_ms = r.get_i64(9u64)
+        let tps: Option<f64> = match (output, gen_ms) {
+            (.Some(o), .Some(g)) => tokens_per_second(o, g),
+            _ => .None,
+        }
+        let obj = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut obj, "id", dash_json_opt_i64(r.get_i64(0u64)))
+        kiro_core.json_obj_set(mut obj, "created_at", dash_json_opt_i64(r.get_i64(1u64)))
+        kiro_core.json_obj_set(mut obj, "route", dash_json_opt_str(r.get_str(2u64)))
+        kiro_core.json_obj_set(mut obj, "model", dash_json_opt_str(r.get_str(3u64)))
+        kiro_core.json_obj_set(mut obj, "status_code", dash_json_opt_i64(r.get_i64(4u64)))
+        kiro_core.json_obj_set(mut obj, "latency_ms", dash_json_opt_i64(r.get_i64(5u64)))
+        kiro_core.json_obj_set(mut obj, "client_ip", dash_json_opt_str(r.get_str(6u64)))
+        kiro_core.json_obj_set(mut obj, "credits", dash_json_opt_f64(r.get_f64(7u64)))
+        kiro_core.json_obj_set(mut obj, "tokens_per_second", dash_json_opt_f64(tps))
+        kiro_core.json_obj_set(mut obj, "effort", dash_json_opt_str(r.get_str(10u64)))
+        kiro_core.json_obj_set(mut obj, "upstream_cut", dash_json_opt_str(r.get_str(11u64)))
+        logs.push(move obj)
+    }
+    let grouped = grouped_models(known.view_of())
+    let m_json = Vec.with_capacity<std.json.Value>(grouped.len())
+    for gm in grouped { m_json.push(kiro_core.json_str(gm)) }
+    let n_returned = logs.len().to_i64()
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "logs", kiro_core.json_list(move logs))
+    kiro_core.json_obj_set(mut root, "total", kiro_core.json_i64(total))
+    kiro_core.json_obj_set(mut root, "limit", kiro_core.json_i64(lim))
+    kiro_core.json_obj_set(mut root, "offset", kiro_core.json_i64(off))
+    kiro_core.json_obj_set(mut root, "hasMore", kiro_core.json_bool(off + n_returned < total))
+    kiro_core.json_obj_set(mut root, "models", kiro_core.json_list(move m_json))
+    kiro_core.json_obj_set(mut root, "order", kiro_core.json_str(if oldest_first { "oldest" } else { "newest" }))
+    .Ok(move root)
+}
+
+/// Returns a single request log row in full camelCase detail shape (`GET /api/dashboard/request-logs/{id}`).
+pub fn request_log_detail(store: Store, id: i64) -> Option<std.json.Value> needs { kiro_sqlite.Native } {
+    let params: Vec<kiro_sqlite.SqlValue> = [.Int(id)]
+    let rows = match store.query(
+        "SELECT id, created_at, route, model, status_code, latency_ms, client_ip, user_agent, input_tokens, output_tokens, credits, generation_ms, ttft_ms, effort, upstream_cut
+         FROM request_logs WHERE id = ?1",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if rows.is_empty() { return .None }
+    let r = rows[0u64]
+    let model = r.get_str(3u64)
+    let input = r.get_i64(8u64)
+    let output = r.get_i64(9u64)
+    let gen_ms = r.get_i64(11u64)
+    let ttft_ms = r.get_i64(12u64)
+    let tps: Option<f64> = match (output, gen_ms) {
+        (.Some(o), .Some(g)) => tokens_per_second(o, g),
+        _ => .None,
+    }
+    let mult: Option<f64> = match model.clone() {
+        .Some(m) => kiro_core.multiplier_for(m, input),
+        .None => .None,
+    }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "id", dash_json_opt_i64(r.get_i64(0u64)))
+    kiro_core.json_obj_set(mut obj, "createdAt", dash_json_opt_i64(r.get_i64(1u64)))
+    kiro_core.json_obj_set(mut obj, "route", dash_json_opt_str(r.get_str(2u64)))
+    kiro_core.json_obj_set(mut obj, "model", dash_json_opt_str(model))
+    kiro_core.json_obj_set(mut obj, "statusCode", dash_json_opt_i64(r.get_i64(4u64)))
+    kiro_core.json_obj_set(mut obj, "latencyMs", dash_json_opt_i64(r.get_i64(5u64)))
+    kiro_core.json_obj_set(mut obj, "clientIp", dash_json_opt_str(r.get_str(6u64)))
+    kiro_core.json_obj_set(mut obj, "userAgent", dash_json_opt_str(r.get_str(7u64)))
+    kiro_core.json_obj_set(mut obj, "inputTokens", dash_json_opt_i64(input))
+    kiro_core.json_obj_set(mut obj, "outputTokens", dash_json_opt_i64(output))
+    kiro_core.json_obj_set(mut obj, "creditsSpent", dash_json_opt_f64(r.get_f64(10u64)))
+    kiro_core.json_obj_set(mut obj, "modelMultiplier", dash_json_opt_f64(mult))
+    kiro_core.json_obj_set(mut obj, "generationMs", dash_json_opt_i64(gen_ms))
+    kiro_core.json_obj_set(mut obj, "tokensPerSecond", dash_json_opt_f64(tps))
+    kiro_core.json_obj_set(mut obj, "ttftMs", dash_json_opt_i64(ttft_ms))
+    kiro_core.json_obj_set(mut obj, "effort", dash_json_opt_str(r.get_str(13u64)))
+    kiro_core.json_obj_set(mut obj, "upstreamCut", dash_json_opt_str(r.get_str(14u64)))
+    .Some(move obj)
+}
+
+/// Returns `(requests_24h, successes_24h, avg_latency_ms)` across generation routes only.
+pub fn overview_24h_stats(store: Store) -> (i64, i64, i64) needs { kiro_sqlite.Native, std.sys.Clock } {
+    let since = now_i64() - 86_400i64
+    let params: Vec<kiro_sqlite.SqlValue> = [.Int(since)]
+    match store.query(
+        "SELECT COUNT(*), COALESCE(SUM(status_code BETWEEN 200 AND 399), 0), COALESCE(AVG(latency_ms), 0)
+         FROM request_logs
+         WHERE created_at >= ?1 AND route IN ('/v1/chat/completions', '/v1/messages', '/v1/responses')",
+        params.view_of(),
+    ) {
+        .Ok(rows) if !rows.is_empty() => {
+            let r = rows[0u64]
+            let reqs = r.get_i64(0u64) ?? 0i64
+            let ok = r.get_i64(1u64) ?? 0i64
+            let avg = r.get_f64(2u64) ?? 0.0
+            (reqs, ok, std.f64.round(avg).to_i64())
+        },
+        _ => (0i64, 0i64, 0i64),
+    }
+}
+
+/// Returns `(request_logs_count, oldest_log_at)` for `GET /api/dashboard/data`.
+pub fn data_overview_counts(store: Store) -> (i64, Option<i64>) needs { kiro_sqlite.Native } {
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    match store.query("SELECT COUNT(*), MIN(created_at) FROM request_logs", empty.view_of()) {
+        .Ok(rows) if !rows.is_empty() => (rows[0u64].get_i64(0u64) ?? 0i64, rows[0u64].get_i64(1u64)),
+        _ => (0i64, .None),
+    }
+}
+
+/// Clears either `"logs"` (request logs + rollups) or `"usage"` (key + account model usage).
+pub fn clear_data_scope(store: Store, scope: str) -> Result<i64, str> needs { kiro_sqlite.Native } {
+    if scope != "logs" && scope != "usage" {
+        return .Err("scope must be \"logs\" or \"usage\"")
+    }
+    std.sync.Shared.with_mutex<StoreState, Result<i64, str>>(store.inner, |mut st| {
+        if store_tx_begin(st.conn) is .Err(e) { return .Err(e.clone()) }
+        let conn = st.conn
+        let empty: Vec<kiro_sqlite.SqlValue> = []
+        let affected_res: Result<i64, str> = try {
+            if scope == "logs" {
+                let n = conn.execute("DELETE FROM request_logs", empty.view_of())?
+                let _ = conn.execute("DELETE FROM request_metric_rollups", empty.view_of())?
+                let _ = conn.execute("DELETE FROM request_latency_rollups", empty.view_of())?
+                Result.Ok<i64, str>(n)
+            } else {
+                let n1 = conn.execute("DELETE FROM key_model_usage", empty.view_of())?
+                let n2 = conn.execute("DELETE FROM account_model_usage", empty.view_of())?
+                Result.Ok<i64, str>(n1 + n2)
+            }
+        } catch {
+            e => Result.Err<i64, str>(e.message)
+        }
+        match affected_res {
+            .Ok(n) => match store_tx_commit(conn) {
+                .Ok(()) => .Ok(n),
+                .Err(e) => .Err(e),
+            },
+            .Err(e) => {
+                store_tx_rollback(conn)
+                .Err(e)
+            },
+        }
+    })
+}
+
+/// Deletes cached `account_usage` and `rate_observations` rows when removing an account.
+pub fn delete_account_telemetry(store: Store, account_id: str) -> Result<(), str> needs { kiro_sqlite.Native } {
+    let p1: Vec<kiro_sqlite.SqlValue> = [.Text(account_id.clone())]
+    let _ = store.execute("DELETE FROM account_usage WHERE account_id = ?1", p1.view_of())?
+    let p2: Vec<kiro_sqlite.SqlValue> = [.Text(account_id.clone())]
+    let _ = store.execute("DELETE FROM rate_observations WHERE account_id = ?1", p2.view_of())?
+    .Ok(())
+}
+
+pub fn record_rate_observations(store: Store, rows: [RateObservation]) -> bool needs { kiro_sqlite.Native } {
+    if rows.is_empty() {
+        return true
+    }
+    let res = std.sync.Shared.with_mutex<StoreState, Result<(), str>>(store.inner, |mut st| {
+        if store_tx_begin(st.conn) is .Err(e) { return .Err(e.clone()) }
+        let conn = st.conn
+        for i in 0u64..rows.len() {
+            let r = rows[i]
+            let rej_i: i64 = if r.rejected { 1i64 } else { 0i64 }
+            let params: Vec<kiro_sqlite.SqlValue> = [
+                .Text(r.account_id.clone()),
+                .Real(r.at),
+                .Int(r.rpm),
+                .Int(rej_i),
+                .Text(r.outcome.clone()),
+            ]
+            let exec_res: Result<i64, str> = try {
+                .Ok(conn.execute(
+                    "INSERT INTO rate_observations(account_id, observed_at, rpm, rejected, outcome) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params.view_of(),
+                )?)
+            } catch {
+                e => .Err(e.message)
+            }
+            if exec_res is .Err(e) {
+                store_tx_rollback(conn)
+                return .Err(e.clone())
+            }
+        }
+        store_tx_commit(conn)
+    })
+    res.is_ok()
+}
+
+pub fn load_rate_observations(store: Store, since: f64) -> Vec<RateObservation> needs { kiro_sqlite.Native } {
+    let params: Vec<kiro_sqlite.SqlValue> = [.Real(since)]
+    let rows = match store.query(
+        "SELECT account_id, observed_at, rpm, rejected, outcome FROM rate_observations WHERE observed_at >= ?1 ORDER BY observed_at",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return [],
+    }
+    let out = Vec.with_capacity<RateObservation>(rows.len())
+    for r in rows {
+        let aid = r.get_str(0u64) ?? ""
+        let at = r.get_f64(1u64) ?? 0.0
+        let rpm = r.get_i64(2u64) ?? 0i64
+        let rej = (r.get_i64(3u64) ?? 0i64) != 0i64
+        let outcome = r.get_str(4u64) ?? ""
+        out.push(RateObservation {
+            account_id: aid,
+            at,
+            rpm,
+            rejected: rej,
+            outcome,
+        })
+    }
+    out
+}
+
+pub fn prune_rate_observations(store: Store, retention_days: i64) -> i64 needs { kiro_sqlite.Native, std.sys.Clock } {
+    let cutoff = now_f64() - retention_days.to_f64() * 86_400.0
+    let params: Vec<kiro_sqlite.SqlValue> = [.Real(cutoff)]
+    match store.execute("DELETE FROM rate_observations WHERE observed_at < ?1", params.view_of()) {
+        .Ok(n) => n,
+        .Err(_) => 0i64,
+    }
+}
+
+// ----- Batched token usage flushing & queries -----------------------------------------------
+
+/// Persists a drained batch of `UsageRow` entries into `key_model_usage` and `account_model_usage`
+/// inside a single SQLite transaction. Called by `UsageTracker.flush`.
+pub fn flush_usage_batch(store: Store, rows: [UsageRow]) -> Result<u64, str> needs { kiro_sqlite.Native, std.sys.Clock } {
+    if rows.is_empty() {
+        return .Ok(0u64)
+    }
+    let now = now_i64()
+    let count = rows.len()
+    match std.sync.Shared.with_mutex<StoreState, Result<(), str>>(store.inner, |mut st| {
+        if store_tx_begin(st.conn) is .Err(e) { return .Err(e.clone()) }
+        let conn = st.conn
+        for i in 0u64..count {
+            let r = rows[i]
+            let has_key_delta = r.prompt_tokens != 0i64
+                || r.completion_tokens != 0i64
+                || r.requests != 0i64
+                || r.generation_ms != 0i64
+                || r.timed_completion_tokens != 0i64
+            if has_key_delta {
+                let kp: Vec<kiro_sqlite.SqlValue> = [
+                    .Text(r.key_id.clone()),
+                    .Text(r.model.clone()),
+                    .Int(r.prompt_tokens),
+                    .Int(r.completion_tokens),
+                    .Int(r.requests),
+                    .Int(r.generation_ms),
+                    .Int(r.timed_completion_tokens),
+                    .Int(now),
+                ]
+                let kr: Result<i64, str> = try {
+                    .Ok(conn.execute(
+                        "INSERT INTO key_model_usage(key_id, model, prompt_tokens, completion_tokens, requests, generation_ms, timed_completion_tokens, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                         ON CONFLICT(key_id, model) DO UPDATE SET
+                            prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                            completion_tokens = completion_tokens + excluded.completion_tokens,
+                            requests = requests + excluded.requests,
+                            generation_ms = generation_ms + excluded.generation_ms,
+                            timed_completion_tokens = timed_completion_tokens + excluded.timed_completion_tokens,
+                            updated_at = excluded.updated_at",
+                        kp.view_of(),
+                    )?)
+                } catch {
+                    e => .Err(e.message)
+                }
+                if kr is .Err(e) {
+                    store_tx_rollback(conn)
+                    return .Err(e.clone())
+                }
+            }
+            let ap: Vec<kiro_sqlite.SqlValue> = [
+                .Text(r.key_id.clone()),
+                .Text(r.account_id.clone()),
+                .Text(r.model.clone()),
+                .Int(r.prompt_tokens),
+                .Int(r.completion_tokens),
+                .Int(r.requests),
+                .Int(r.generation_ms),
+                .Int(r.timed_completion_tokens),
+                dash_opt_f64_sql(r.credits),
+                .Int(now),
+            ]
+            let ar: Result<i64, str> = try {
+                .Ok(conn.execute(
+                    "INSERT INTO account_model_usage(key_id, account_id, model, prompt_tokens, completion_tokens, requests, generation_ms, timed_completion_tokens, credits, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(key_id, account_id, model) DO UPDATE SET
+                        prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                        completion_tokens = completion_tokens + excluded.completion_tokens,
+                        requests = requests + excluded.requests,
+                        generation_ms = generation_ms + excluded.generation_ms,
+                        timed_completion_tokens = timed_completion_tokens + excluded.timed_completion_tokens,
+                        credits = CASE
+                            WHEN account_model_usage.credits IS NULL AND excluded.credits IS NULL THEN NULL
+                            ELSE COALESCE(account_model_usage.credits, 0) + COALESCE(excluded.credits, 0)
+                        END,
+                        updated_at = excluded.updated_at",
+                    ap.view_of(),
+                )?)
+            } catch {
+                e => .Err(e.message)
+            }
+            if ar is .Err(e) {
+                store_tx_rollback(conn)
+                return .Err(e.clone())
+            }
+        }
+        store_tx_commit(conn)
+    }) {
+        .Ok(()) => .Ok(count),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn dash_usage_view(
+    model: str,
+    prompt: i64,
+    completion: i64,
+    requests: i64,
+    generation_ms: i64,
+    timed: i64,
+    updated_at: i64,
+) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "model", kiro_core.json_str(model))
+    kiro_core.json_obj_set(mut obj, "promptTokens", kiro_core.json_i64(prompt))
+    kiro_core.json_obj_set(mut obj, "completionTokens", kiro_core.json_i64(completion))
+    kiro_core.json_obj_set(mut obj, "totalTokens", kiro_core.json_i64(prompt + completion))
+    kiro_core.json_obj_set(mut obj, "requests", kiro_core.json_i64(requests))
+    kiro_core.json_obj_set(mut obj, "generationSeconds", kiro_core.json_f64(generation_ms.to_f64() / 1000.0))
+    if generation_ms > 0i64 {
+        kiro_core.json_obj_set(
+            mut obj,
+            "tokensPerSecond",
+            kiro_core.json_f64(timed.to_f64() / (generation_ms.to_f64() / 1000.0)),
+        )
+    } else {
+        kiro_core.json_obj_set(mut obj, "tokensPerSecond", kiro_core.json_null())
+    }
+    kiro_core.json_obj_set(mut obj, "updatedAt", kiro_core.json_i64(updated_at))
+    obj
+}
+
+pub fn key_model_usage(store: Store) -> std.Map<str, Vec<std.json.Value>> needs { kiro_sqlite.Native } {
+    let out = std.Map.new<str, Vec<std.json.Value>>()
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let rows = match store.query(
+        "SELECT key_id, model, prompt_tokens, completion_tokens, requests, generation_ms, timed_completion_tokens, updated_at
+         FROM key_model_usage ORDER BY prompt_tokens + completion_tokens DESC",
+        empty.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return out,
+    }
+    for r in rows {
+        let key_id = r.get_str(0u64) ?? ""
+        let model = r.get_str(1u64) ?? ""
+        let prompt = r.get_i64(2u64) ?? 0i64
+        let completion = r.get_i64(3u64) ?? 0i64
+        let requests = r.get_i64(4u64) ?? 0i64
+        let gen_ms = r.get_i64(5u64) ?? 0i64
+        let timed = r.get_i64(6u64) ?? 0i64
+        let updated = r.get_i64(7u64) ?? 0i64
+        let view_obj = dash_usage_view(model, prompt, completion, requests, gen_ms, timed, updated)
+        match out.index_of_opt(key_id) {
+            .Some(idx) => {
+                let list = out.values_view()[idx].clone()
+                list.push(move view_obj)
+                out.insert(key_id, move list)
+            },
+            .None => {
+                let list = Vec.new<std.json.Value>()
+                list.push(move view_obj)
+                out.insert(key_id, move list)
+            },
+        }
+    }
+    out
+}
+
+pub fn account_model_usage(store: Store) -> Vec<(str, Vec<std.json.Value>)> needs { kiro_sqlite.Native } {
+    let out = Vec.new<(str, Vec<std.json.Value>)>()
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let rows = match store.query(
+        "SELECT account_id, model, SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens,
+                SUM(requests) AS requests, SUM(generation_ms) AS generation_ms,
+                SUM(timed_completion_tokens) AS timed_completion_tokens, SUM(credits) AS credits,
+                MAX(updated_at) AS updated_at
+         FROM account_model_usage GROUP BY account_id, model ORDER BY SUM(prompt_tokens) + SUM(completion_tokens) DESC",
+        empty.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return out,
+    }
+    let idx_map = std.Map.new<str, u64>()
+    for r in rows {
+        let aid = r.get_str(0u64) ?? ""
+        let model = r.get_str(1u64) ?? ""
+        let prompt = r.get_i64(2u64) ?? 0i64
+        let completion = r.get_i64(3u64) ?? 0i64
+        let requests = r.get_i64(4u64) ?? 0i64
+        let gen_ms = r.get_i64(5u64) ?? 0i64
+        let timed = r.get_i64(6u64) ?? 0i64
+        let credits = r.get_f64(7u64)
+        let updated = r.get_i64(8u64) ?? 0i64
+        let view_obj = dash_usage_view(model, prompt, completion, requests, gen_ms, timed, updated)
+        kiro_core.json_obj_set(mut view_obj, "credits", dash_json_opt_f64(credits))
+        match idx_map.index_of_opt(aid) {
+            .Some(mi) => {
+                let slot = idx_map.values_view()[mi]
+                let pair = out[slot].clone()
+                let list = pair.1
+                list.push(move view_obj)
+                out[slot] = (pair.0, move list)
+            },
+            .None => {
+                let slot = out.len()
+                idx_map.insert(aid.clone(), slot)
+                let list = Vec.new<std.json.Value>()
+                list.push(move view_obj)
+                out.push((aid, move list))
+            },
+        }
+    }
+    out
+}
+
+pub fn account_emails(store: Store) -> std.Map<str, str> needs { kiro_sqlite.Native } {
+    let out = std.Map.new<str, str>()
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let rows = match store.query(
+        "SELECT u.account_id, u.email FROM account_usage u
+         JOIN account_sources s ON s.account_id = u.account_id AND s.login_identity = u.login_identity
+         WHERE u.email IS NOT NULL",
+        empty.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return out,
+    }
+    for r in rows {
+        match (r.get_str(0u64), r.get_str(1u64)) {
+            (.Some(aid), .Some(email)) => out.insert(aid, email),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn cached_usage(store: Store, account_id: str) -> std.json.Value needs { kiro_sqlite.Native } {
+    let params: Vec<kiro_sqlite.SqlValue> = [.Text(account_id.clone())]
+    let rows = match store.query(
+        "SELECT u.email, u.subscription_title, u.subscription_type, u.resource_type, u.current_usage,
+                u.usage_limit, u.usage_percent, u.unit, u.next_date_reset, u.days_until_reset,
+                u.overage_status, u.overage_used, u.updated_at, u.error
+         FROM account_usage u
+         JOIN account_sources s ON s.account_id = u.account_id AND s.login_identity = u.login_identity
+         WHERE u.account_id = ?1",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return kiro_core.json_null(),
+    }
+    if rows.is_empty() {
+        return kiro_core.json_null()
+    }
+    let r = rows[0u64]
+    let next_reset = if r.cols.len() > 8u64 {
+        sql_value_to_json(r.cols[8u64].clone())
+    } else {
+        kiro_core.json_null()
+    }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "email", dash_json_opt_str(r.get_str(0u64)))
+    kiro_core.json_obj_set(mut obj, "subscriptionTitle", dash_json_opt_str(r.get_str(1u64)))
+    kiro_core.json_obj_set(mut obj, "subscriptionType", dash_json_opt_str(r.get_str(2u64)))
+    kiro_core.json_obj_set(mut obj, "resourceType", dash_json_opt_str(r.get_str(3u64)))
+    kiro_core.json_obj_set(mut obj, "currentUsage", dash_json_opt_f64(r.get_f64(4u64)))
+    kiro_core.json_obj_set(mut obj, "usageLimit", dash_json_opt_f64(r.get_f64(5u64)))
+    kiro_core.json_obj_set(mut obj, "usagePercent", dash_json_opt_f64(r.get_f64(6u64)))
+    kiro_core.json_obj_set(mut obj, "unit", dash_json_opt_str(r.get_str(7u64)))
+    kiro_core.json_obj_set(mut obj, "nextDateReset", move next_reset)
+    kiro_core.json_obj_set(mut obj, "daysUntilReset", dash_json_opt_f64(r.get_f64(9u64)))
+    kiro_core.json_obj_set(mut obj, "overageStatus", dash_json_opt_str(r.get_str(10u64)))
+    kiro_core.json_obj_set(mut obj, "overageUsed", dash_json_opt_f64(r.get_f64(11u64)))
+    kiro_core.json_obj_set(mut obj, "updatedAt", dash_json_opt_i64(r.get_i64(12u64)))
+    kiro_core.json_obj_set(mut obj, "error", dash_json_opt_str(r.get_str(13u64)))
+    obj
+}
+
+pub fn save_account_usage(
+    store: Store,
+    account_id: str,
+    login_identity_val: str,
+    usage: std.json.Value,
+) -> bool needs { kiro_sqlite.Native, std.sys.Clock } {
+    let now = now_i64()
+    let reset: str = match kiro_core.json_get(usage.clone(), "nextDateReset") {
+        .None => "",
+        .Some(v) if v.is_null() => "",
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => match v.as_f64() {
+                .Some(f) => {
+                    let fl = std.f64.floor(f)
+                    if f == fl { "${fl.to_i64()}.0" } else { v.encode() }
+                },
+                .None => v.encode(),
+            },
+        },
+    }
+    let params: Vec<kiro_sqlite.SqlValue> = [
+        .Text(account_id.clone()),
+        .Text(login_identity_val.clone()),
+        dash_opt_str_sql(kiro_core.json_get_str(usage.clone(), "email")),
+        dash_opt_str_sql(kiro_core.json_get_str(usage.clone(), "subscriptionTitle")),
+        dash_opt_str_sql(kiro_core.json_get_str(usage.clone(), "subscriptionType")),
+        dash_opt_str_sql(kiro_core.json_get_str(usage.clone(), "resourceType")),
+        dash_opt_f64_sql(kiro_core.json_get_f64(usage.clone(), "currentUsage")),
+        dash_opt_f64_sql(kiro_core.json_get_f64(usage.clone(), "usageLimit")),
+        dash_opt_f64_sql(kiro_core.json_get_f64(usage.clone(), "usagePercent")),
+        dash_opt_str_sql(kiro_core.json_get_str(usage.clone(), "unit")),
+        .Text(reset),
+        dash_opt_f64_sql(kiro_core.json_get_f64(usage.clone(), "daysUntilReset")),
+        dash_opt_str_sql(kiro_core.json_get_str(usage.clone(), "overageStatus")),
+        dash_opt_f64_sql(kiro_core.json_get_f64(usage.clone(), "overageUsed")),
+        .Int(now),
+    ]
+    match store.execute(
+        "INSERT INTO account_usage(account_id, login_identity, email, subscription_title, subscription_type, resource_type, current_usage, usage_limit, usage_percent, unit, next_date_reset, days_until_reset, overage_status, overage_used, updated_at, error)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, NULL
+         WHERE EXISTS (SELECT 1 FROM account_sources WHERE account_id = ?1 AND login_identity = ?2)
+         ON CONFLICT(account_id) DO UPDATE SET login_identity=excluded.login_identity, email=excluded.email, subscription_title=excluded.subscription_title, subscription_type=CASE WHEN account_usage.login_identity=excluded.login_identity AND (excluded.subscription_type IS NULL OR trim(excluded.subscription_type)='' OR lower(trim(excluded.subscription_type))='unknown') THEN account_usage.subscription_type ELSE excluded.subscription_type END, resource_type=excluded.resource_type, current_usage=excluded.current_usage, usage_limit=excluded.usage_limit, usage_percent=excluded.usage_percent, unit=excluded.unit, next_date_reset=excluded.next_date_reset, days_until_reset=excluded.days_until_reset, overage_status=excluded.overage_status, overage_used=excluded.overage_used, updated_at=excluded.updated_at, error=NULL",
+        params.view_of(),
+    ) {
+        .Ok(n) => n > 0i64,
+        .Err(_) => false,
+    }
+}
+
+pub fn save_account_usage_error(
+    store: Store,
+    account_id: str,
+    login_identity_val: str,
+    error: str,
+) -> bool needs { kiro_sqlite.Native, std.sys.Clock } {
+    let now = now_i64()
+    let params: Vec<kiro_sqlite.SqlValue> = [
+        .Text(account_id.clone()),
+        .Text(login_identity_val.clone()),
+        .Int(now),
+        .Text(error.clone()),
+    ]
+    match store.execute(
+        "INSERT INTO account_usage(account_id, login_identity, updated_at, error)
+         SELECT ?1, ?2, ?3, ?4
+         WHERE EXISTS (SELECT 1 FROM account_sources WHERE account_id = ?1 AND login_identity = ?2)
+         ON CONFLICT(account_id) DO UPDATE SET
+            email=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.email END,
+            subscription_title=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.subscription_title END,
+            subscription_type=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.subscription_type END,
+            resource_type=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.resource_type END,
+            current_usage=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.current_usage END,
+            usage_limit=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.usage_limit END,
+            usage_percent=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.usage_percent END,
+            unit=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.unit END,
+            next_date_reset=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.next_date_reset END,
+            days_until_reset=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.days_until_reset END,
+            overage_status=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.overage_status END,
+            overage_used=CASE WHEN account_usage.login_identity=excluded.login_identity THEN account_usage.overage_used END,
+            login_identity=excluded.login_identity, updated_at=excluded.updated_at, error=excluded.error",
+        params.view_of(),
+    ) {
+        .Ok(n) => n > 0i64,
+        .Err(_) => false,
+    }
+}
+
+// ----- API keys, OpenSSL scrypt, and fail-closed policy cache -------------------------------
+
+/// OpenSSL EVP_PBE_scrypt matching Rust `scrypt::Params::new(14, 8, 1, 64)`.
+pub fn hash_api_key(value: str, salt: [u8]) -> Result<Vec<u8>, str> needs { kiro_crypto.Native } {
+    try {
+        .Ok(kiro_crypto.scrypt(value, salt, 16384u64, 8u64, 1u64, 64u64)?)
+    } catch {
+        e => .Err(e.message)
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct KeyLimits {
+    pub requests: Option<i64> = .None,
+    pub tokens: Option<i64> = .None,
+}
+
+pub struct KeyPatch {
+    pub name: Option<str> = .None,
+    pub requests: Option<Option<i64>> = .None,
+    pub tokens: Option<Option<i64>> = .None,
+    pub models: Option<Option<Vec<str>>> = .None,
+}
+
+/// What a key may do besides authenticate: its usage caps and allowed models.
+/// When `unreadable` is true (e.g., malformed `allowed_models` JSON), the key fails closed.
+pub struct KeyPolicy {
+    pub limits: KeyLimits = KeyLimits {},
+    pub models: Option<Vec<str>> = .None,
+    pub unreadable: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub enum LimitHit {
+    Requests { used: i64, limit: i64 },
+    Tokens { used: i64, limit: i64 },
+}
+
+priv struct CachedVerdict {
+    key_id: Option<str>,
+    expires_ns: u64,
+}
+
+priv struct ApiKeyCacheState {
+    verdicts: std.Map<str, CachedVerdict>,
+    policies: Option<std.Map<str, KeyPolicy>>,
+    policies_loaded_ns: u64,
+    policy_generation: u64,
+}
+
+/// Thread-safe API key verification verdict cache + fail-closed policy cache.
+/// `policy_generation` ensures a load racing a key edit never overwrites the invalidated cache.
+pub struct ApiKeyCache {
+    priv inner: std.sync.Shared<std.sync.Mutex<ApiKeyCacheState>>,
+}
+
+pub fn ApiKeyCache.new() -> ApiKeyCache {
+    let st = ApiKeyCacheState {
+        verdicts: std.Map.new<str, CachedVerdict>(),
+        policies: .None,
+        policies_loaded_ns: 0u64,
+        policy_generation: 0u64,
+    }
+    ApiKeyCache {
+        inner: std.sync.Shared.new_mutex<ApiKeyCacheState>(move st),
+    }
+}
+
+pub fn ApiKeyCache.share(c: ApiKeyCache) -> ApiKeyCache {
+    ApiKeyCache {
+        inner: std.sync.Shared.share<std.sync.Mutex<ApiKeyCacheState>>(c.inner),
+    }
+}
+
+pub fn ApiKeyCache.release(move c: ApiKeyCache) {
+    let ApiKeyCache { inner } = move c
+    std.sync.Shared.release_mutex<ApiKeyCacheState>(move inner)
+}
+
+pub fn ApiKeyCache.invalidate(c: ApiKeyCache) {
+    std.sync.Shared.with_mutex<ApiKeyCacheState, ()>(c.inner, |mut st| {
+        st.verdicts = std.Map.new<str, CachedVerdict>()
+        st.policy_generation += 1u64
+        st.policies = .None
+        st.policies_loaded_ns = 0u64
+    })
+}
+
+pub fn ApiKeyCache.policy_generation(c: ApiKeyCache) -> u64 {
+    std.sync.Shared.with_mutex<ApiKeyCacheState, u64>(c.inner, |mut st| { st.policy_generation })
+}
+
+pub fn ApiKeyCache.has_cached_policies(c: ApiKeyCache) -> bool {
+    std.sync.Shared.with_mutex<ApiKeyCacheState, bool>(c.inner, |mut st| { st.policies.is_some() })
+}
+
+/// Stores `loaded` only if no invalidation occurred since `generation` was captured.
+pub fn ApiKeyCache.publish_policies(
+    c: ApiKeyCache,
+    generation: u64,
+    move loaded: std.Map<str, KeyPolicy>,
+    now_ns: u64,
+) {
+    std.sync.Shared.with_mutex<ApiKeyCacheState, ()>(c.inner, |mut st| {
+        if st.policy_generation == generation {
+            st.policies = .Some(move loaded)
+            st.policies_loaded_ns = now_ns
+        }
+    })
+}
+
+/// Parses `allowedModels` JSON payload: `null` means all models; empty list is rejected.
+pub fn parse_allowed_models(value: std.json.Value) -> Result<Option<Vec<str>>, str> {
+    if value.is_null() {
+        return .Ok(.None)
+    }
+    let invalid = "allowedModels must be a list of 1 to $MAX_ALLOWED_MODELS model ids, or null for all models"
+    let list = match value {
+        .List { items } => items,
+        _ => return .Err(invalid),
+    }
+    if list.len() == 0u64 || list.len() > MAX_ALLOWED_MODELS {
+        return .Err(invalid)
+    }
+    let out = Vec.new<str>()
+    for i in 0u64..list.len() {
+        let item = list.get(i)
+        let raw = match item.as_str() {
+            .Some(s) => kiro_core.str_trim(s),
+            .None => return .Err(invalid),
+        }
+        if raw.is_empty() || raw.len() > 100u64 {
+            return .Err(invalid)
+        }
+        let key = kiro_core.listing_key(raw)
+        if !vec_contains_str(out.clone(), key) {
+            out.push(key)
+        }
+    }
+    .Ok(.Some(move out))
+}
+
+pub fn parse_limit(field: str, value: std.json.Value) -> Result<Option<i64>, str> {
+    if value.is_null() {
+        return .Ok(.None)
+    }
+    match value.as_i64() {
+        .Some(n) if n >= 1i64 && n <= MAX_KEY_LIMIT => .Ok(.Some(n)),
+        _ => .Err("$field must be a whole number from 1 to $MAX_KEY_LIMIT, or null for no limit"),
+    }
+}
+
+priv fn dash_models_to_json_str(models: Option<Vec<str>>) -> Option<str> {
+    match models {
+        .None => .None,
+        .Some(list) => {
+            let arr = Vec.with_capacity<std.json.Value>(list.len())
+            for s in list {
+                arr.push(kiro_core.json_str(s))
+            }
+            .Some(kiro_core.json_list(move arr).encode())
+        },
+    }
+}
+
+priv fn dash_parse_stored_models(raw: Option<str>) -> Result<Option<Vec<str>>, str> {
+    match raw {
+        .None => .Ok(.None),
+        .Some(text) => {
+            let parsed: Result<std.json.Value, str> = try {
+                .Ok(std.json.Value.parse(text)?)
+            } catch {
+                _ => .Err("malformed allowed_models json")
+            }
+            let val = match parsed {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let items = match val {
+                .List { items } => items,
+                _ => return .Err("allowed_models is not a JSON array"),
+            }
+            let out = Vec.with_capacity<str>(items.len())
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                match item.as_str() {
+                    .Some(s) => {
+                        let key = kiro_core.listing_key(s)
+                        if !vec_contains_str(out.clone(), key) {
+                            out.push(key)
+                        }
+                    },
+                    .None => return .Err("allowed_models contains non-string entry"),
+                }
+            }
+            .Ok(.Some(move out))
+        },
+    }
+}
+
+priv fn dash_check_policy(policy: KeyPolicy) -> Result<KeyPolicy, str> {
+    if policy.unreadable {
+        return .Err("API key policy unreadable; refusing request (fail closed)")
+    }
+    .Ok(policy.clone())
+}
+
+/// Reads the policy for `key_id` using the 30s generation-checked cache.
+/// Fails closed (`.Err(...)`) on DB error or malformed `allowed_models` JSON.
+pub fn get_key_policy(
+    store: Store,
+    cache: ApiKeyCache,
+    key_id: str,
+) -> Result<KeyPolicy, str> needs { kiro_sqlite.Native, std.sys.Clock } {
+    let now_ns = kiro_core.mono_ns()
+    let cached: Option<KeyPolicy> = std.sync.Shared.with_mutex<ApiKeyCacheState, Option<KeyPolicy>>(
+        cache.inner,
+        |mut st| {
+            match st.policies {
+                .Some(map) => {
+                    let fresh = now_ns >= st.policies_loaded_ns
+                        && (now_ns - st.policies_loaded_ns) < POLICY_TTL_NS
+                    if fresh {
+                        match map.index_of_opt(key_id) {
+                            .Some(idx) => .Some(map.values_view()[idx].clone()),
+                            .None => if key_id == ROOT_KEY_ID {
+                                .Some(KeyPolicy {})
+                            } else {
+                                .None
+                            },
+                        }
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        },
+    )
+    if cached is .Some(p) {
+        return dash_check_policy(p)
+    }
+
+    let generation = cache.policy_generation()
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let rows = match store.query(
+        "SELECT id, request_limit, token_limit, allowed_models FROM api_keys",
+        empty.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("Cannot read API key policies: $e"),
+    }
+    let loaded = std.Map.new<str, KeyPolicy>()
+    for r in rows {
+        let id = match r.get_str(0u64) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let req_lim = r.get_i64(1u64)
+        let tok_lim = r.get_i64(2u64)
+        let models_res = dash_parse_stored_models(r.get_str(3u64))
+        let policy = match models_res {
+            .Ok(m) => KeyPolicy {
+                limits: KeyLimits { requests: req_lim, tokens: tok_lim },
+                models: m,
+                unreadable: false,
+            },
+            .Err(_) => KeyPolicy {
+                limits: KeyLimits { requests: req_lim, tokens: tok_lim },
+                models: .None,
+                unreadable: true,
+            },
+        }
+        loaded.insert(id, move policy)
+    }
+    let found: KeyPolicy = match loaded.index_of_opt(key_id) {
+        .Some(idx) => loaded.values_view()[idx].clone(),
+        .None => KeyPolicy {},
+    }
+    cache.publish_policies(generation, loaded, now_ns)
+    dash_check_policy(found)
+}
+
+/// Checks whether `key_id` is allowed to invoke `model` (compared via `listing_key`).
+/// Fails closed if policies cannot be read.
+pub fn key_allows_model(
+    store: Store,
+    cache: ApiKeyCache,
+    key_id: str,
+    model: str,
+) -> Result<bool, str> needs { kiro_sqlite.Native, std.sys.Clock } {
+    let policy = match get_key_policy(store, cache, key_id) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    match policy.models {
+        .None => .Ok(true),
+        .Some(allowed) => .Ok(vec_contains_str(allowed, kiro_core.listing_key(model))),
+    }
+}
+
+/// Returns the key's allowed model set (canonical Kiro IDs) or `.None` if unrestricted.
+pub fn key_allowed_models(
+    store: Store,
+    cache: ApiKeyCache,
+    key_id: str,
+) -> Result<Option<Vec<str>>, str> needs { kiro_sqlite.Native, std.sys.Clock } {
+    let policy = match get_key_policy(store, cache, key_id) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(policy.models)
+}
+
+/// Reads total `(requests, tokens)` for `key_id` across SQLite + unflushed `UsageTracker` batch,
+/// holding `tracker.with_flush_gate` so a flush never creates a blind gap.
+pub fn key_usage_totals(
+    store: Store,
+    tracker: UsageTracker,
+    key_id: str,
+) -> Result<(i64, i64), str> needs { kiro_sqlite.Native } {
+    let fg = tracker.share_flush_gate()
+    let out = std.sync.Shared.with_mutex<i64, Result<(i64, i64), str>>(fg, |mut _g| {
+        let params: Vec<kiro_sqlite.SqlValue> = [.Text(key_id.clone())]
+        let rows = match store.query(
+            "SELECT COALESCE(SUM(requests), 0), COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM key_model_usage WHERE key_id = ?1",
+            params.view_of(),
+        ) {
+            .Ok(r) => r,
+            .Err(e) => return .Err("Cannot read API key usage: $e"),
+        }
+        let stored_reqs: i64 = if !rows.is_empty() { rows[0u64].get_i64(0u64) ?? 0i64 } else { 0i64 }
+        let stored_toks: i64 = if !rows.is_empty() { rows[0u64].get_i64(1u64) ?? 0i64 } else { 0i64 }
+        let pending = tracker.pending_for_key(key_id)
+        .Ok((
+            std.i64.saturating_add(stored_reqs, pending.0),
+            std.i64.saturating_add(stored_toks, pending.1),
+        ))
+    })
+    std.sync.Shared.release_mutex<i64>(move fg)
+    out
+}
+
+/// Returns the limit `key_id` has reached, `.Ok(.None)` if under limits, or `.Err(...)` (503) if
+/// policy or usage could not be read (fail closed).
+pub fn key_limit_hit(
+    store: Store,
+    cache: ApiKeyCache,
+    tracker: UsageTracker,
+    key_id: str,
+) -> Result<Option<LimitHit>, str> needs { kiro_sqlite.Native, std.sys.Clock } {
+    let policy = match get_key_policy(store, cache, key_id) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    if policy.limits.requests is .None && policy.limits.tokens is .None {
+        return .Ok(.None)
+    }
+    let totals = match key_usage_totals(store, tracker, key_id) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if policy.limits.tokens is .Some(lim) && totals.1 >= lim {
+        return .Ok(.Some(LimitHit.Tokens { used: totals.1, limit: lim }))
+    }
+    if policy.limits.requests is .Some(lim) && totals.0 >= lim {
+        return .Ok(.Some(LimitHit.Requests { used: totals.0, limit: lim }))
+    }
+    .Ok(.None)
+}
+
+/// Identifies a `/v1` API key: returns `.Some(ROOT_KEY_ID)` for the env `proxy_api_key`,
+/// `.Some(id)` for a matching `klb_*` scrypt-verified key, or `.None`.
+pub fn identify_data_api_key(
+    store: Store,
+    cache: ApiKeyCache,
+    proxy_api_key: str,
+    value: str,
+) -> Option<str> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    if !proxy_api_key.is_empty() && kiro_crypto.ct_eq_str(value, proxy_api_key) {
+        return .Some(ROOT_KEY_ID)
+    }
+    if kiro_core.strip_prefix(value, "klb_") is .None {
+        return .None
+    }
+    let fp: str = try { kiro_crypto.sha256_hex(value)? } catch { _ => return .None }
+    let now_ns = kiro_core.mono_ns()
+    let cached: Option<Option<str>> = std.sync.Shared.with_mutex<ApiKeyCacheState, Option<Option<str>>>(
+        cache.inner,
+        |mut st| {
+            match st.verdicts.index_of_opt(fp) {
+                .Some(idx) => {
+                    let v = st.verdicts.values_view()[idx].clone()
+                    if v.expires_ns > now_ns { .Some(v.key_id) } else { .None }
+                },
+                .None => .None,
+            }
+        },
+    )
+    if cached is .Some(verdict) {
+        return verdict
+    }
+
+    let prefix = dash_truncate_utf8(value, 12u64)
+    let params: Vec<kiro_sqlite.SqlValue> = [.Text(prefix)]
+    let rows = match store.query(
+        "SELECT id, salt, key_hash FROM api_keys WHERE key_prefix = ?1 AND revoked_at IS NULL",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let found: Option<str> = .None
+    for r in rows {
+        let id = match r.get_str(0u64) { .Some(s) => s, .None => continue }
+        let salt = match r.get_blob(1u64) { .Some(b) => b, .None => continue }
+        let expected_hash = match r.get_blob(2u64) { .Some(b) => b, .None => continue }
+        match hash_api_key(value, salt.view_of()) {
+            .Ok(derived) => {
+                if kiro_crypto.ct_eq(derived.view_of(), expected_hash.view_of()) {
+                    found = .Some(id)
+                    break
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    let ttl = if found.is_some() { KEY_CACHE_TTL_NS } else { KEY_CACHE_NEGATIVE_TTL_NS }
+    let expires_ns = now_ns + ttl
+    let found_copy = found.clone()
+    std.sync.Shared.with_mutex<ApiKeyCacheState, ()>(cache.inner, |mut st| {
+        if st.verdicts.len() >= KEY_CACHE_MAX {
+            st.verdicts = std.Map.new<str, CachedVerdict>()
+        }
+        st.verdicts.insert(fp, CachedVerdict { key_id: found_copy, expires_ns })
+    })
+    found
+}
+
+/// Creates a new `klb_*` API key using OpenSSL CSPRNG + scrypt, inserts into SQLite,
+/// and invalidates `cache`. Returns `(raw_key, metadata_json)`.
+pub fn create_data_api_key(
+    store: Store,
+    cache: ApiKeyCache,
+    name: str,
+    limits: KeyLimits = KeyLimits {},
+    models: Option<Vec<str>> = .None,
+) -> Result<(str, std.json.Value), str> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let raw_bytes: Vec<u8> = try { kiro_crypto.random_bytes(32u64)? } catch { e => return .Err(e.message) }
+    let raw_key = "klb_${kiro_crypto.base64url_encode_nopad(raw_bytes.view_of())}"
+    let id_bytes: Vec<u8> = try { kiro_crypto.random_bytes(12u64)? } catch { e => return .Err(e.message) }
+    let key_id = kiro_crypto.hex_encode(id_bytes.view_of())
+    let salt: Vec<u8> = try { kiro_crypto.random_bytes(16u64)? } catch { e => return .Err(e.message) }
+    let created = now_i64()
+    let prefix = dash_truncate_utf8(raw_key, 12u64)
+    let trimmed = kiro_core.str_trim(name)
+    let clean_name = if trimmed.is_empty() { "Unnamed key" } else { trimmed }
+    let key_hash = match hash_api_key(raw_key, salt.view_of()) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let models_str = dash_models_to_json_str(models.clone())
+    let params: Vec<kiro_sqlite.SqlValue> = [
+        .Text(key_id.clone()),
+        .Text(clean_name.clone()),
+        .Text(prefix.clone()),
+        .Blob(move salt),
+        .Blob(move key_hash),
+        .Int(created),
+        dash_opt_i64_sql(limits.requests),
+        dash_opt_i64_sql(limits.tokens),
+        dash_opt_str_sql(models_str),
+    ]
+    match store.execute(
+        "INSERT INTO api_keys(id, name, key_prefix, salt, key_hash, created_at, request_limit, token_limit, allowed_models)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params.view_of(),
+    ) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    cache.invalidate()
+    let meta = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut meta, "id", kiro_core.json_str(key_id))
+    kiro_core.json_obj_set(mut meta, "name", kiro_core.json_str(clean_name))
+    kiro_core.json_obj_set(mut meta, "prefix", kiro_core.json_str(prefix))
+    kiro_core.json_obj_set(mut meta, "createdAt", kiro_core.json_i64(created))
+    kiro_core.json_obj_set(mut meta, "revokedAt", kiro_core.json_null())
+    kiro_core.json_obj_set(mut meta, "requestLimit", dash_json_opt_i64(limits.requests))
+    kiro_core.json_obj_set(mut meta, "tokenLimit", dash_json_opt_i64(limits.tokens))
+    match models {
+        .Some(list) => {
+            let arr = Vec.with_capacity<std.json.Value>(list.len())
+            for m in list { arr.push(kiro_core.json_str(m)) }
+            kiro_core.json_obj_set(mut meta, "allowedModels", kiro_core.json_list(move arr))
+        },
+        .None => kiro_core.json_obj_set(mut meta, "allowedModels", kiro_core.json_null()),
+    }
+    .Ok((raw_key, move meta))
+}
+
+pub fn list_data_api_keys(store: Store) -> Vec<std.json.Value> needs { kiro_sqlite.Native } {
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let rows = match store.query(
+        "SELECT id, name, key_prefix, created_at, revoked_at, request_limit, token_limit, allowed_models FROM api_keys ORDER BY created_at DESC",
+        empty.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return [],
+    }
+    let out = Vec.with_capacity<std.json.Value>(rows.len())
+    for r in rows {
+        let obj = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut obj, "id", dash_json_opt_str(r.get_str(0u64)))
+        kiro_core.json_obj_set(mut obj, "name", dash_json_opt_str(r.get_str(1u64)))
+        kiro_core.json_obj_set(mut obj, "prefix", dash_json_opt_str(r.get_str(2u64)))
+        kiro_core.json_obj_set(mut obj, "createdAt", dash_json_opt_i64(r.get_i64(3u64)))
+        kiro_core.json_obj_set(mut obj, "revokedAt", dash_json_opt_i64(r.get_i64(4u64)))
+        kiro_core.json_obj_set(mut obj, "requestLimit", dash_json_opt_i64(r.get_i64(5u64)))
+        kiro_core.json_obj_set(mut obj, "tokenLimit", dash_json_opt_i64(r.get_i64(6u64)))
+        let models_val: std.json.Value = match r.get_str(7u64) {
+            .Some(raw) => try {
+                let parsed = std.json.Value.parse(raw)?
+                if parsed.is_array() { parsed } else { kiro_core.json_null() }
+            } catch {
+                _ => kiro_core.json_null()
+            },
+            .None => kiro_core.json_null(),
+        }
+        kiro_core.json_obj_set(mut obj, "allowedModels", move models_val)
+        out.push(move obj)
+    }
+    out
+}
+
+pub fn delete_data_api_key(store: Store, cache: ApiKeyCache, id: str) -> bool needs { kiro_sqlite.Native } {
+    let deleted = match std.sync.Shared.with_mutex<StoreState, Result<i64, str>>(store.inner, |mut st| {
+        if store_tx_begin(st.conn) is .Err(e) { return .Err(e.clone()) }
+        let conn = st.conn
+        let p: Vec<kiro_sqlite.SqlValue> = [.Text(id.clone())]
+        let n_res: Result<i64, str> = try {
+            .Ok(conn.execute("DELETE FROM api_keys WHERE id = ?1", p.view_of())?)
+        } catch {
+            e => .Err(e.message)
+        }
+        let n = match n_res {
+            .Ok(v) => v,
+            .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+        }
+        if n > 0i64 {
+            let p2: Vec<kiro_sqlite.SqlValue> = [.Text(id.clone())]
+            let r1: Result<i64, str> = try {
+                .Ok(conn.execute("DELETE FROM key_model_usage WHERE key_id = ?1", p2.view_of())?)
+            } catch {
+                e => .Err(e.message)
+            }
+            if r1 is .Err(e) { store_tx_rollback(conn); return .Err(e.clone()) }
+            let p3: Vec<kiro_sqlite.SqlValue> = [.Text(id.clone())]
+            let r2: Result<i64, str> = try {
+                .Ok(conn.execute("DELETE FROM account_model_usage WHERE key_id = ?1", p3.view_of())?)
+            } catch {
+                e => .Err(e.message)
+            }
+            if r2 is .Err(e) { store_tx_rollback(conn); return .Err(e.clone()) }
+        }
+        match store_tx_commit(conn) {
+            .Ok(()) => .Ok(n),
+            .Err(e) => .Err(e),
+        }
+    }) {
+        .Ok(n) => n,
+        .Err(_) => 0i64,
+    }
+    cache.invalidate()
+    deleted > 0i64
+}
+
+pub fn update_data_api_key(
+    store: Store,
+    cache: ApiKeyCache,
+    id: str,
+    patch: KeyPatch,
+) -> Result<bool, str> needs { kiro_sqlite.Native } {
+    let clean_name: Option<str> = match patch.name {
+        .None => .None,
+        .Some(raw) => {
+            let trimmed = kiro_core.str_trim(raw)
+            if trimmed.is_empty() {
+                return .Err("name cannot be empty")
+            }
+            if trimmed.len() > 80u64 {
+                return .Err("name must be 80 characters or fewer")
+            }
+            .Some(trimmed)
+        },
+    }
+    let has_any_field = clean_name.is_some()
+        || patch.requests.is_some()
+        || patch.tokens.is_some()
+        || patch.models.is_some()
+    let updated = match std.sync.Shared.with_mutex<StoreState, Result<i64, str>>(store.inner, |mut st| {
+        if store_tx_begin(st.conn) is .Err(e) { return .Err(e.clone()) }
+        let conn = st.conn
+        if !has_any_field {
+            let p: Vec<kiro_sqlite.SqlValue> = [.Text(id.clone())]
+            let exists_res: Result<Vec<kiro_sqlite.SqlRow>, str> = try {
+                Result.Ok<Vec<kiro_sqlite.SqlRow>, str>(
+                    conn.query("SELECT 1 FROM api_keys WHERE id = ?1", p.view_of())?
+                )
+            } catch {
+                e => Result.Err<Vec<kiro_sqlite.SqlRow>, str>(e.message)
+            }
+            let found: i64 = match exists_res {
+                .Ok(rows) => if !rows.is_empty() { 1i64 } else { 0i64 },
+                .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+            }
+            return match store_tx_commit(conn) {
+                .Ok(()) => .Ok(found),
+                .Err(e) => .Err(e),
+            }
+        }
+        let changed: i64 = 0i64
+        if clean_name is .Some(nm) {
+            let p: Vec<kiro_sqlite.SqlValue> = [.Text(nm.clone()), .Text(id.clone())]
+            let r: Result<i64, str> = try {
+                Result.Ok<i64, str>(conn.execute("UPDATE api_keys SET name = ?1 WHERE id = ?2", p.view_of())?)
+            } catch {
+                e => Result.Err<i64, str>(e.message)
+            }
+            match r {
+                .Ok(n) => { changed += n },
+                .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+            }
+        }
+        if patch.requests is .Some(req_lim) {
+            let p: Vec<kiro_sqlite.SqlValue> = [dash_opt_i64_sql(req_lim), .Text(id.clone())]
+            let r: Result<i64, str> = try {
+                Result.Ok<i64, str>(conn.execute("UPDATE api_keys SET request_limit = ?1 WHERE id = ?2", p.view_of())?)
+            } catch {
+                e => Result.Err<i64, str>(e.message)
+            }
+            match r {
+                .Ok(n) => { changed += n },
+                .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+            }
+        }
+        if patch.tokens is .Some(tok_lim) {
+            let p: Vec<kiro_sqlite.SqlValue> = [dash_opt_i64_sql(tok_lim), .Text(id.clone())]
+            let r: Result<i64, str> = try {
+                Result.Ok<i64, str>(conn.execute("UPDATE api_keys SET token_limit = ?1 WHERE id = ?2", p.view_of())?)
+            } catch {
+                e => Result.Err<i64, str>(e.message)
+            }
+            match r {
+                .Ok(n) => { changed += n },
+                .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+            }
+        }
+        if patch.models is .Some(m_opt) {
+            let m_json = dash_models_to_json_str(m_opt.clone())
+            let p: Vec<kiro_sqlite.SqlValue> = [dash_opt_str_sql(m_json), .Text(id.clone())]
+            let r: Result<i64, str> = try {
+                Result.Ok<i64, str>(conn.execute("UPDATE api_keys SET allowed_models = ?1 WHERE id = ?2", p.view_of())?)
+            } catch {
+                e => Result.Err<i64, str>(e.message)
+            }
+            match r {
+                .Ok(n) => { changed += n },
+                .Err(e) => { store_tx_rollback(conn); return .Err(e.clone()) },
+            }
+        }
+        match store_tx_commit(conn) {
+            .Ok(()) => .Ok(changed),
+            .Err(e) => .Err(e),
+        }
+    }) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    cache.invalidate()
+    .Ok(updated > 0i64)
+}
+
+// ----- Model filter helpers -----------------------------------------------------------------
+
+pub fn normalized_model_filter(model: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(model.clone())
+    let n = kiro_core.normalize_model_name(model)
+    if !n.is_empty() && n != model {
+        out.push(n)
+    }
+    out
+}
+
+pub fn spellings_of(model: str, known: [str]) -> Vec<str> {
+    let target = kiro_core.get_model_id_for_kiro(model)
+    let out = normalized_model_filter(model)
+    for i in 0u64..known.len() {
+        let k = known[i]
+        if kiro_core.get_model_id_for_kiro(k) == target && !vec_contains_str(out.clone(), k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn grouped_models(known: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..known.len() {
+        let pub_id = kiro_core.public_model_id(kiro_core.get_model_id_for_kiro(known[i]))
+        if !pub_id.is_empty() {
+            out.push(pub_id)
+        }
+    }
+    sort_strings(mut out)
+    dedup_sorted_strings(out)
+}

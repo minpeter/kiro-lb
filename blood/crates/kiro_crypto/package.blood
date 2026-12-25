@@ -1,0 +1,41 @@
+/// Audited OpenSSL FFI bindings (`libssl` + `libcrypto`) for kiro-lb:
+/// - SHA-256, HMAC-SHA256, scrypt (N=16384, r=8, p=1, dkLen=32 matching Rust `dashboard_store`)
+/// - CSPRNG (`RAND_bytes`), constant-time equality (`CRYPTO_memcmp`)
+/// - TLS 1.2/1.3 client sockets over OpenSSL (`SSL_CTX`, `SSL`, SNI, certificate verification, optional ALPN)
+Package {
+    name: "kiro_crypto"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "kiro_sha256",
+            "kiro_hmac_sha256",
+            "kiro_scrypt",
+            "kiro_rand_bytes",
+            "kiro_ct_eq",
+            "kiro_tls_ctx_new",
+            "kiro_tls_ctx_free",
+            "kiro_tls_connect_fd",
+            "kiro_tls_read",
+            "kiro_tls_write",
+            "kiro_tls_close",
+            "kiro_tls_alpn",
+            "kiro_tcp_connect",
+            "kiro_tcp_set_timeout",
+            "kiro_tcp_read",
+            "kiro_tcp_write",
+            "kiro_tcp_close",
+        ]
+        linux: Link {
+            c_sources: ["src/kiro_openssl_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["ssl", "crypto"]
+        }
+        macos: Link {
+            c_sources: ["src/kiro_openssl_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["ssl", "crypto"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+    }
+}

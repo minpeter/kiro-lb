@@ -1,0 +1,127 @@
+/// Python `json.dumps` wire formatting (`", "` / `": "` separators and `ensure_ascii` `\uXXXX`).
+namespace kiro_core
+
+pub fn pyjson_dumps(v: std.json.Value) -> str {
+    let out = std.text.with_capacity(64u64)
+    pyjson_write(mut out, v, false)
+    out
+}
+
+pub fn pyjson_dumps_sorted(v: std.json.Value) -> str {
+    let out = std.text.with_capacity(64u64)
+    pyjson_write(mut out, v, true)
+    out
+}
+
+priv fn pyjson_write(mut out: str, v: std.json.Value, sort: bool) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Number { value } => out.push(value.text),
+        .Str { value } => pyjson_write_str(mut out, value),
+        .List { items } => {
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(", ") }
+                pyjson_write(mut out, items.get(i), sort)
+            }
+            out.push("]")
+        },
+        .Object { keys, values } => {
+            out.push("{")
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let idxs = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { idxs.push(i) }
+            if sort && n > 1u64 {
+                // Insertion sort on indices by key string
+                let i: u64 = 1u64
+                while i < n {
+                    let cur = idxs[i]
+                    let cur_k = keys.get(cur)
+                    let j = i
+                    while j > 0u64 && keys.get(idxs[j - 1u64]) > cur_k {
+                        idxs[j] = idxs[j - 1u64]
+                        j -= 1u64
+                    }
+                    idxs[j] = cur
+                    i += 1u64
+                }
+            }
+            for k in 0u64..n {
+                if k > 0u64 { out.push(", ") }
+                let idx = idxs[k]
+                pyjson_write_str(mut out, keys.get(idx))
+                out.push(": ")
+                pyjson_write(mut out, values.get(idx), sort)
+            }
+            out.push("}")
+        },
+    }
+}
+
+priv fn pyjson_push_u16_hex(mut out: str, unit: u32) {
+    let digits = "0123456789abcdef"
+    out.push("\\u")
+    let d3 = ((unit >> 12u32) & 0xfu32).to_u64()
+    let d2 = ((unit >> 8u32) & 0xfu32).to_u64()
+    let d1 = ((unit >> 4u32) & 0xfu32).to_u64()
+    let d0 = (unit & 0xfu32).to_u64()
+    out.push(digits[d3..(d3 + 1u64)])
+    out.push(digits[d2..(d2 + 1u64)])
+    out.push(digits[d1..(d1 + 1u64)])
+    out.push(digits[d0..(d0 + 1u64)])
+}
+
+priv fn pyjson_write_str(mut out: str, s: str) {
+    out.push("\"")
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 0x80u8 {
+            if b0 == '"' { out.push("\\\"") }
+            else if b0 == '\\' { out.push("\\\\") }
+            else if b0 == '\n' { out.push("\\n") }
+            else if b0 == '\r' { out.push("\\r") }
+            else if b0 == '\t' { out.push("\\t") }
+            else if b0 == 0x08u8 { out.push("\\b") }
+            else if b0 == 0x0cu8 { out.push("\\f") }
+            else if b0 < 0x20u8 || b0 > 0x7eu8 {
+                pyjson_push_u16_hex(mut out, b0.to_u32())
+            } else {
+                out.push_byte(b0)
+            }
+            i += 1u64
+        } else {
+            // Decode UTF-8 scalar -> UTF-16 code units
+            let cp: u32 = 0xfffdu32
+            if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+                cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (s.byte(i + 1u64) & 0x3fu8).to_u32()
+                i += 2u64
+            } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+                cp = ((b0 & 0x0fu8).to_u32() << 12u32)
+                    | ((s.byte(i + 1u64) & 0x3fu8).to_u32() << 6u32)
+                    | (s.byte(i + 2u64) & 0x3fu8).to_u32()
+                i += 3u64
+            } else if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
+                cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                    | ((s.byte(i + 1u64) & 0x3fu8).to_u32() << 12u32)
+                    | ((s.byte(i + 2u64) & 0x3fu8).to_u32() << 6u32)
+                    | (s.byte(i + 3u64) & 0x3fu8).to_u32()
+                i += 4u64
+            } else {
+                i += 1u64
+            }
+            if cp <= 0xffffu32 {
+                pyjson_push_u16_hex(mut out, cp)
+            } else {
+                let adj = cp - 0x10000u32
+                let hi = 0xd800u32 + (adj >> 10u32)
+                let lo = 0xdc00u32 + (adj & 0x3ffu32)
+                pyjson_push_u16_hex(mut out, hi)
+                pyjson_push_u16_hex(mut out, lo)
+            }
+        }
+    }
+    out.push("\"")
+}

@@ -1,0 +1,631 @@
+/// Anthropic Messages request conversion to Kiro payloads (`src/convert_anthropic.rs`).
+namespace kiro_proto
+
+pub const MIN_THINKING_BUDGET_TOKENS: f64 = 1024.0
+
+priv fn an_content_to_text(content: std.json.Value) -> str {
+    if content.is_null() { return "" }
+    if content.as_bool() == .Some(false) { return "" }
+    if content.as_str() is .Some(s) { return s }
+    if content.is_array() {
+        let items = json_list_items(content)
+        let out = std.text.with_capacity(64u64)
+        for b in move items {
+            if kiro_core.json_get_str(b.clone(), "type") == .Some("text") {
+                out.push(kiro_core.json_get_str(b, "text") ?? "")
+            }
+        }
+        return out
+    }
+    content.encode()
+}
+
+priv fn an_reasoning(content: std.json.Value) -> Option<str> {
+    if !content.is_array() { return .None }
+    let items = json_list_items(content)
+    let parts = Vec.new<str>()
+    for b in move items {
+        if kiro_core.json_get_str(b.clone(), "type") == .Some("thinking") {
+            if kiro_core.json_get_str(b, "thinking") is .Some(t) && !t.is_empty() {
+                parts.push(t)
+            }
+        }
+    }
+    if parts.is_empty() { .None } else { .Some(kiro_core.str_join(parts.view_of(), "\n")) }
+}
+
+priv fn an_reasoning_signature(content: std.json.Value) -> Option<str> {
+    if !content.is_array() { return .None }
+    let items = json_list_items(content)
+    for b in move items {
+        if kiro_core.json_get_str(b.clone(), "type") == .Some("thinking") {
+            if kiro_core.json_get_str(b, "signature") is .Some(s) && !s.is_empty() {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+priv fn an_redacted_reasoning(content: std.json.Value) -> Option<str> {
+    if !content.is_array() { return .None }
+    let items = json_list_items(content)
+    for b in move items {
+        if kiro_core.json_get_str(b.clone(), "type") == .Some("redacted_thinking") {
+            if kiro_core.json_get_str(b, "data") is .Some(d) && !d.is_empty() {
+                return .Some(d)
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts Anthropic `system` (string or array of `{type: "text", text}` blocks).
+pub fn extract_anthropic_system_prompt(system: std.json.Value) -> str {
+    if system.is_null() { return "" }
+    if system.as_str() is .Some(s) { return s }
+    if system.is_array() {
+        let items = json_list_items(system)
+        let texts = Vec.new<str>()
+        for b in move items {
+            if kiro_core.json_get_str(b.clone(), "type") == .Some("text") {
+                texts.push(kiro_core.json_get_str(b, "text") ?? "")
+            }
+        }
+        return kiro_core.str_join(texts.view_of(), "\n")
+    }
+    system.encode()
+}
+
+priv fn an_tool_results(content: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if !content.is_array() { return out }
+    let items = json_list_items(content)
+    for b in move items {
+        if kiro_core.json_get_str(b.clone(), "type") != .Some("tool_result") {
+            continue
+        }
+        let id = match kiro_core.json_get_str(b.clone(), "tool_use_id") {
+            .Some(s) if !s.is_empty() => s,
+            _ => continue,
+        }
+        let raw = kiro_core.json_get(b.clone(), "content") ?? kiro_core.json_str("")
+        let text = if raw.is_array() {
+            extract_text_content(raw)
+        } else if raw.as_str() is .Some(s) {
+            s
+        } else if json_value_truthy(raw.clone()) {
+            raw.encode()
+        } else {
+            ""
+        }
+        let final_text = if text.is_empty() { "(empty result)" } else { text }
+        let is_err = json_is_truthy(kiro_core.json_get(b, "is_error"))
+        out.push(json_obj4(
+            "type", kiro_core.json_str("tool_result"),
+            "tool_use_id", kiro_core.json_str(id),
+            "content", kiro_core.json_str(final_text),
+            "is_error", kiro_core.json_bool(is_err),
+        ))
+    }
+    out
+}
+
+priv fn an_tool_result_images(content: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if !content.is_array() { return out }
+    let items = json_list_items(content)
+    for b in move items {
+        if kiro_core.json_get_str(b.clone(), "type") != .Some("tool_result") {
+            continue
+        }
+        if kiro_core.json_get(b, "content") is .Some(c) && c.is_array() {
+            let imgs = extract_images_from_content(c)
+            for im in move imgs { out.push(move im) }
+        }
+    }
+    out
+}
+
+priv fn an_tool_uses(content: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if !content.is_array() { return out }
+    let items = json_list_items(content)
+    for b in move items {
+        if kiro_core.json_get_str(b.clone(), "type") != .Some("tool_use") {
+            continue
+        }
+        let id = match kiro_core.json_get_str(b.clone(), "id") {
+            .Some(s) if !s.is_empty() => s,
+            _ => continue,
+        }
+        let name = match kiro_core.json_get_str(b.clone(), "name") {
+            .Some(s) if !s.is_empty() => s,
+            _ => continue,
+        }
+        let inp = kiro_core.json_get(b, "input") ?? kiro_core.json_empty_obj()
+        let func = json_obj2("name", kiro_core.json_str(name), "arguments", move inp)
+        out.push(json_obj3(
+            "id", kiro_core.json_str(id),
+            "type", kiro_core.json_str("function"),
+            "function", move func,
+        ))
+    }
+    out
+}
+
+/// Converts Anthropic `messages` into `UnifiedMessage` entries.
+pub fn anthropic_convert_messages(messages: [std.json.Value]) -> Vec<UnifiedMessage> {
+    let out = Vec.with_capacity<UnifiedMessage>(messages.len())
+    for m in messages {
+        let role = kiro_core.json_get_str(m.clone(), "role") ?? "user"
+        let content = kiro_core.json_get(m.clone(), "content") ?? kiro_core.json_null()
+        let msg = UnifiedMessage.text(role.clone(), an_content_to_text(content.clone()))
+        if role == "assistant" {
+            let uses = an_tool_uses(content.clone())
+            if !uses.is_empty() { msg.tool_calls = .Some(move uses) }
+            msg.reasoning = an_reasoning(content.clone())
+            msg.reasoning_signature = an_reasoning_signature(content.clone())
+            msg.redacted_reasoning = an_redacted_reasoning(content)
+        } else if role == "user" {
+            let trs = an_tool_results(content.clone())
+            if !trs.is_empty() { msg.tool_results = .Some(move trs) }
+            let imgs = extract_images_from_content(content.clone())
+            let tr_imgs = an_tool_result_images(content)
+            for im in move tr_imgs { imgs.push(move im) }
+            if !imgs.is_empty() { msg.images = .Some(move imgs) }
+        }
+        out.push(move msg)
+    }
+    out
+}
+
+priv fn ca_required_fields(schema: Option<std.json.Value>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let s = match schema {
+        .Some(v) if v.is_object() => v,
+        _ => return out,
+    }
+    let req = match kiro_core.json_get(s, "required") {
+        .Some(v) if v.is_array() => json_list_items(v),
+        _ => return out,
+    }
+    for item in move req {
+        if item.as_str() is .Some(name) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+priv fn ca_clip_sentence(text: str, limit: u64) -> str {
+    if str_char_count(text) <= limit {
+        return text.clone()
+    }
+    let cut = str_take_chars(text, limit)
+    match str_rfind_substr(cut.clone(), ". ") {
+        .Some(i) if i > limit / 3u64 => cut[0u64..(i + 1u64)].clone(),
+        _ => cut,
+    }
+}
+
+priv fn ca_first_non_empty_paragraph(description: str) -> str {
+    let pos: u64 = 0u64
+    let n = description.len()
+    while pos <= n {
+        match kiro_core.find_substr(description, "\n\n", pos) {
+            .Some(idx) => {
+                let seg = kiro_core.str_trim(description[pos..idx].clone())
+                if !seg.is_empty() {
+                    return seg
+                }
+                pos = idx + 2u64
+            },
+            .None => {
+                let seg = kiro_core.str_trim(description[pos..n].clone())
+                return seg
+            },
+        }
+    }
+    ""
+}
+
+/// Exact port of `src/prompt_filter.rs::shorten_description`: keeps the lead paragraph
+/// and every short line that names a required parameter or hard rule, cut at the last
+/// sentence boundary under `limit`, terminated by `kiro_core.SHORTENED_MARKER`.
+pub fn shorten_claude_code_description(
+    description: str,
+    required: [str],
+    limit: u64,
+) -> Option<str> {
+    if limit == 0u64 || str_char_count(description) <= limit {
+        return .None
+    }
+    let lead = ca_first_non_empty_paragraph(description.clone())
+    let kept = ca_clip_sentence(lead, limit)
+    let lines = str_lines(description.clone())
+    for i in 0u64..lines.len() {
+        let trimmed = kiro_core.str_trim(lines[i].clone())
+        if trimmed.is_empty()
+            || kiro_core.str_contains(kept.clone(), trimmed.clone())
+            || str_char_count(trimmed.clone()) > 240u64
+        {
+            continue
+        }
+        let mentions_required = false
+        for ri in 0u64..required.len() {
+            let r = required[ri]
+            if kiro_core.str_contains(trimmed.clone(), "`$r`")
+                || str_starts_with(trimmed.clone(), "- $r")
+            {
+                mentions_required = true
+                break
+            }
+        }
+        let is_hard_rule = str_starts_with(trimmed.clone(), "- IMPORTANT")
+            || str_starts_with(trimmed.clone(), "IMPORTANT:")
+            || str_starts_with(trimmed.clone(), "NEVER")
+        if (mentions_required || is_hard_rule)
+            && str_char_count(kept.clone()) + str_char_count(trimmed.clone()) + 1u64 < limit
+        {
+            kept.push("\n")
+            kept.push(trimmed)
+        }
+    }
+    kept.push(kiro_core.SHORTENED_MARKER)
+    if str_char_count(kept.clone()) < str_char_count(description) {
+        .Some(kept)
+    } else {
+        .None
+    }
+}
+
+/// True when the Anthropic request's `system` field contains a Claude Code system prompt
+/// (matching `src/convert_anthropic.rs::is_claude_code_request`).
+pub fn is_claude_code_request(req: std.json.Value) -> bool {
+    match kiro_core.json_get(req, "system") {
+        .Some(v) => {
+            if v.as_str() is .Some(s) {
+                return is_claude_code_prompt(s)
+            }
+            if v.is_array() {
+                let items = json_list_items(v)
+                for item in move items {
+                    if kiro_core.json_get_str(item, "text") is .Some(t) {
+                        if is_claude_code_prompt(t) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Converts Anthropic `tools` declarations into `UnifiedTool` entries with optional
+/// Claude Code description shortening and Write/Edit tool-description hints.
+/// Returns `(tools, shorten_stats, shortened_tool_names)`.
+pub fn anthropic_convert_tools_filtered(
+    tools: Option<std.json.Value>,
+    claude_code: bool,
+    shorten_tools: bool,
+    write_hint: bool,
+    shorten_threshold: u64,
+) -> (Option<Vec<UnifiedTool>>, Option<kiro_core.ShortenStats>, Vec<str>) {
+    let empty_names = Vec.new<str>()
+    let list_val = match tools {
+        .Some(v) if v.is_array() => v,
+        _ => return (.None, .None, empty_names),
+    }
+    let items = json_list_items(list_val)
+    if items.is_empty() { return (.None, .None, empty_names) }
+
+    let do_shorten = claude_code && shorten_tools
+    let do_write_hint = claude_code && write_hint
+    let stats = kiro_core.ShortenStats {}
+    let shortened_names = Vec.new<str>()
+    let out = Vec.with_capacity<UnifiedTool>(items.len())
+
+    for t in move items {
+        let name = kiro_core.json_get_str(t.clone(), "name") ?? ""
+        let desc = kiro_core.json_get_str(t.clone(), "description")
+        let schema: Option<std.json.Value> = match kiro_core.json_get(t.clone(), "input_schema") {
+            .Some(v) if !v.is_null() => .Some(v),
+            _ => .None,
+        }
+        let strict = kiro_core.json_get_bool(t, "strict")
+        let diags = Vec.new<Diagnostic>()
+
+        if do_shorten {
+            stats.tools_seen += 1u64
+            let before: u64 = match desc.clone() {
+                .Some(d) => d.len(),
+                .None => 0u64,
+            }
+            stats.bytes_before += before
+            if desc.clone() is .Some(d) {
+                let req_fields = ca_required_fields(schema.clone())
+                if shorten_claude_code_description(d, req_fields.view_of(), shorten_threshold) is .Some(short) {
+                    stats.tools_shortened += 1u64
+                    let after = short.len()
+                    shortened_names.push(name.clone())
+                    let bs = u64_to_str(before)
+                    let as_s = u64_to_str(after)
+                    diags.push(Diagnostic {
+                        path: "tools.${name}.description",
+                        code: "DESCRIPTION_SHORTENED",
+                        fidelity: Fidelity.Lossy,
+                        enforcement: Enforcement.Descriptive,
+                        distinction_lost: false,
+                        message: "Tool '$name' description shortened for Claude Code ($bs -> $as_s bytes)",
+                        action: "shortened_description",
+                    })
+                    desc = .Some(short)
+                }
+            }
+            let after_final: u64 = match desc.clone() {
+                .Some(d) => d.len(),
+                .None => 0u64,
+            }
+            stats.bytes_after += after_final
+        }
+
+        if do_write_hint {
+            let before_hint = desc.clone()
+            let updated = kiro_core.with_write_hint(name.clone(), desc)
+            let changed = match (before_hint, updated.clone()) {
+                (.Some(a), .Some(b)) => a != b,
+                (.None, .None) => false,
+                _ => true,
+            }
+            if changed {
+                diags.push(Diagnostic {
+                    path: "tools.${name}.description",
+                    code: "DESCRIPTION_WRITE_HINT_APPENDED",
+                    fidelity: Fidelity.Exact,
+                    enforcement: Enforcement.Descriptive,
+                    distinction_lost: false,
+                    message: "Appended Kiro chunked-write hint to tool '$name'",
+                    action: "appended_write_hint",
+                })
+            }
+            desc = updated
+        }
+
+        out.push(UnifiedTool {
+            name,
+            description: desc,
+            input_schema: schema,
+            strict,
+            diagnostics: diags,
+        })
+    }
+
+    let stats_opt: Option<kiro_core.ShortenStats> = if do_shorten { .Some(stats) } else { .None }
+    if out.is_empty() {
+        (.None, stats_opt, shortened_names)
+    } else {
+        (.Some(move out), stats_opt, shortened_names)
+    }
+}
+
+/// Converts Anthropic `tools` declarations into `UnifiedTool` entries without prompt filtering.
+pub fn anthropic_convert_tools(tools: Option<std.json.Value>) -> Option<Vec<UnifiedTool>> {
+    let (res, _, _) = anthropic_convert_tools_filtered(tools, false, false, false, 0u64)
+    res
+}
+
+/// True when `text` looks like a Claude Code system prompt.
+pub fn is_claude_code_prompt(text: str) -> bool {
+    if str_char_count(text) < 1500u64 { return false }
+    let low = kiro_core.to_ascii_lower(text)
+    let markers: [str; 8] = [
+        "you are an interactive agent that helps users with software engineering tasks",
+        "you are claude code",
+        "anthropic's official cli",
+        "# tone and style",
+        "# doing tasks",
+        "# using your tools",
+        "# delivering work",
+        "# harness",
+    ]
+    let hits: u64 = 0u64
+    for i in 0u64..8u64 {
+        if kiro_core.str_contains(low, markers[i]) {
+            hits += 1u64
+        }
+    }
+    hits >= 2u64
+}
+
+/// Translates Anthropic `thinking` + `output_config` + `max_tokens` into a Kiro reasoning effort level.
+pub fn effort_from_anthropic(
+    thinking: Option<std.json.Value>,
+    output_config: Option<std.json.Value>,
+    max_tokens: Option<i64>,
+) -> Option<str> {
+    if output_config is .Some(oc) {
+        if kiro_core.json_get_str(oc, "effort") is .Some(e) {
+            let low = kiro_core.to_ascii_lower(kiro_core.str_trim(e))
+            if low == "none" || low == "off" || low == "disabled" || low == "0" {
+                return .Some("none")
+            }
+            if normalize_thinking_effort(.Some(low)) is .Some(norm) {
+                return .Some(norm)
+            }
+        }
+    }
+    let th = match thinking {
+        .Some(v) if v.is_object() => v,
+        _ => return .None,
+    }
+    let ty = kiro_core.to_ascii_lower(kiro_core.str_trim(kiro_core.json_get_str(th.clone(), "type") ?? ""))
+    if ty == "disabled" {
+        return .Some("none")
+    }
+    if ty == "adaptive" {
+        return .Some("high")
+    }
+    if ty == "enabled" {
+        let bv = match kiro_core.json_get(th, "budget_tokens") {
+            .Some(v) if !v.is_bool() => v,
+            _ => return .None,
+        }
+        let budget = match bv.as_f64() {
+            .Some(n) => n,
+            .None => return .None,
+        }
+        if budget < MIN_THINKING_BUDGET_TOKENS {
+            return .None
+        }
+        let ceiling = match max_tokens {
+            .Some(m) if m > 0i64 => m,
+            _ => return .Some("high"),
+        }
+        let ratio = budget / ceiling.to_f64()
+        if ratio >= 0.9 { return .Some("max") }
+        if ratio >= 0.7 { return .Some("xhigh") }
+        if ratio >= 0.4 { return .Some("high") }
+        if ratio >= 0.2 { return .Some("medium") }
+        return .Some("low")
+    }
+    .None
+}
+
+/// Converts an Anthropic Messages request to a Kiro payload with explicit conversation context.
+pub fn anthropic_to_kiro_with_context(
+    req: std.json.Value,
+    model: str,
+    conversation_id: str,
+    profile_arn: str,
+    max_input_tokens: u64,
+    shorten_tools: bool,
+    write_hint: bool,
+    shorten_threshold: u64,
+    max_payload_tokens: i64,
+    max_payload_bytes: i64,
+    auto_trim: bool,
+    tool_description_max_length: u64 = 10_000u64,
+) -> Result<KiroPayloadResult, str> needs { kiro_tiktoken.Native } {
+    let _ = max_input_tokens
+    let msgs_val = kiro_core.json_get(req.clone(), "messages") ?? kiro_core.json_empty_list()
+    let raw_msgs = json_list_items(msgs_val)
+    let conversation = Vec.with_capacity<std.json.Value>(raw_msgs.len())
+    let inline_system = Vec.new<str>()
+
+    for m in move raw_msgs {
+        if kiro_core.json_get_str(m.clone(), "role") != .Some("system") {
+            conversation.push(move m)
+            continue
+        }
+        let text = extract_anthropic_system_prompt(kiro_core.json_get(m, "content") ?? kiro_core.json_null())
+        if text.is_empty() { continue }
+        if conversation.is_empty() {
+            inline_system.push(text)
+        } else {
+            conversation.push(in_place_system_message(text))
+        }
+    }
+
+    let unified = anthropic_convert_messages(conversation.view_of())
+
+    // Match `src/convert_anthropic.rs`: never drop `tools` on `tool_choice: {"type": "none"}`
+    // (dropping `tools` would trigger `cc_strip_all_tool_content` and wipe historical tool calls/results).
+    // Apply `shorten_tools` and `write_hint` ONLY on Claude Code requests (`is_claude_code_request`).
+    let claude_code = is_claude_code_request(req.clone())
+    let (tools, shorten_stats, shortened_tool_names) = anthropic_convert_tools_filtered(
+        kiro_core.json_get(req.clone(), "tools"),
+        claude_code,
+        shorten_tools,
+        write_hint,
+        shorten_threshold,
+    )
+
+    let top_sys = extract_anthropic_system_prompt(kiro_core.json_get(req.clone(), "system") ?? kiro_core.json_null())
+    let sys_parts = Vec.new<str>()
+    if !top_sys.is_empty() { sys_parts.push(top_sys) }
+    for s in inline_system {
+        if !s.is_empty() { sys_parts.push(s.clone()) }
+    }
+    let system_prompt = kiro_core.str_join(sys_parts.view_of(), "\n\n")
+
+    let raw_model = if !model.is_empty() {
+        model
+    } else {
+        kiro_core.json_get_str(req.clone(), "model") ?? ""
+    }
+    let model_id = kiro_core.get_model_id_for_kiro(raw_model)
+
+    // `max_payload_tokens == 0` disables the token guard (do NOT fall back to `max_input_tokens`).
+    let eff_token_cap = if max_payload_tokens > 0i64 {
+        max_payload_tokens
+    } else {
+        0i64
+    }
+
+    let res = match build_kiro_payload(
+        unified,
+        system_prompt,
+        model_id.clone(),
+        tools,
+        conversation_id,
+        profile_arn,
+        false,
+        false,
+        0u64,
+        eff_token_cap,
+        max_payload_bytes,
+        auto_trim,
+        tool_description_max_length,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return Result.Err(e),
+    }
+
+    res.shorten_stats = shorten_stats
+    res.shortened_tool_names = shortened_tool_names
+
+    let effort = effort_from_anthropic(
+        kiro_core.json_get(req.clone(), "thinking"),
+        kiro_core.json_get(req.clone(), "output_config"),
+        kiro_core.json_get_i64(req, "max_tokens"),
+    )
+    if effort is .Some(_) && supports_native_thinking(model_id.clone()) {
+        apply_native_thinking(mut res.payload, model_id, effort)
+        res.serialized = res.payload.encode()
+    }
+    Result.Ok(move res)
+}
+
+/// Converts an Anthropic Messages request to a Kiro payload.
+pub fn anthropic_to_kiro(
+    req: std.json.Value,
+    model: str,
+    max_input_tokens: u64,
+    shorten_tools: bool,
+    write_hint: bool,
+    shorten_threshold: u64,
+    max_payload_tokens: i64,
+    max_payload_bytes: i64,
+    auto_trim: bool,
+    tool_description_max_length: u64 = 10_000u64,
+) -> Result<KiroPayloadResult, str> needs { kiro_tiktoken.Native } {
+    let conv_id = kiro_core.json_get_str(req.clone(), "conversation_id")
+        ?? "00000000-0000-4000-8000-000000000000"
+    anthropic_to_kiro_with_context(
+        req,
+        model,
+        conv_id,
+        "",
+        max_input_tokens,
+        shorten_tools,
+        write_hint,
+        shorten_threshold,
+        max_payload_tokens,
+        max_payload_bytes,
+        auto_trim,
+        tool_description_max_length,
+    )
+}

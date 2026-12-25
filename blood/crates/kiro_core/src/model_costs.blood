@@ -1,0 +1,126 @@
+/// Published Kiro credit multipliers relative to `auto` at 1.0x (`src/model_costs.rs`).
+namespace kiro_core
+
+pub const BASELINE_MODEL: str = "auto"
+pub const GPT_LONG_THRESHOLD: u64 = 272_000u64
+
+@derive(std.Eq, std.Show)
+pub struct ModelCost {
+    pub model: str,
+    pub multiplier: f64,
+    pub context_tokens: u64,
+    pub long_multiplier: Option<f64> = .None,
+    pub long_threshold: Option<u64> = .None,
+}
+
+priv fn mc_c(model: str, multiplier: f64, context_tokens: u64) -> ModelCost {
+    ModelCost { model: model.clone(), multiplier, context_tokens }
+}
+
+priv fn mc_two(model: str, multiplier: f64, long: f64) -> ModelCost {
+    ModelCost {
+        model: model.clone(),
+        multiplier,
+        context_tokens: 1_000_000u64,
+        long_multiplier: .Some(long),
+        long_threshold: .Some(GPT_LONG_THRESHOLD),
+    }
+}
+
+pub fn all_model_costs() -> Vec<ModelCost> {
+    let out = Vec.with_capacity<ModelCost>(23u64)
+    out.push(mc_two("gpt-5.6-sol", 4.4, 8.8))
+    out.push(mc_two("gpt-5.6-terra", 2.2, 4.4))
+    out.push(mc_two("gpt-5.6-luna", 0.6, 1.2))
+    out.push(mc_c("claude-opus-5.5", 2.0, 1_000_000u64))
+    out.push(mc_c("claude-opus-5", 2.2, 1_000_000u64))
+    out.push(mc_c("claude-opus-4.8", 2.2, 1_000_000u64))
+    out.push(mc_c("claude-opus-4.7", 2.2, 1_000_000u64))
+    out.push(mc_c("claude-opus-4.6", 2.2, 1_000_000u64))
+    out.push(mc_c("claude-opus-4.5", 2.2, 200_000u64))
+    out.push(mc_c("claude-sonnet-5.5", 1.3, 1_000_000u64))
+    out.push(mc_c("claude-sonnet-5", 1.3, 1_000_000u64))
+    out.push(mc_c("claude-sonnet-4.6", 1.3, 1_000_000u64))
+    out.push(mc_c("claude-sonnet-4.5", 1.3, 200_000u64))
+    out.push(mc_c("claude-sonnet-4", 1.3, 200_000u64))
+    out.push(mc_c("auto", 1.0, 0u64))
+    out.push(mc_c("claude-haiku-4.5", 0.4, 200_000u64))
+    out.push(ModelCost {
+        model: "claude-haiku-5.5",
+        multiplier: 0.06,
+        context_tokens: 1_000_000u64,
+        long_multiplier: .Some(0.3),
+        long_threshold: .Some(100_000u64),
+    })
+    out.push(mc_c("kimi-k3", 2.4, 1_048_576u64))
+    out.push(mc_c("deepseek-3.2", 0.25, 164_000u64))
+    out.push(mc_c("minimax-m2.5", 0.25, 196_000u64))
+    out.push(mc_c("glm-5", 0.5, 200_000u64))
+    out.push(mc_c("minimax-m2.1", 0.15, 196_000u64))
+    out.push(mc_c("qwen3-coder-next", 0.05, 256_000u64))
+    out
+}
+
+pub fn cost_for(model: str) -> Option<ModelCost> {
+    let m = to_ascii_lower(str_trim(model))
+    if m.is_empty() { return .None }
+    let costs = all_model_costs()
+    for c in costs {
+        if c.model == m { return .Some(c.clone()) }
+    }
+    let resolved = to_ascii_lower(str_trim(get_model_id_for_kiro(model)))
+    for c in costs {
+        if c.model == resolved { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn multiplier_for(model_id: str, input_tokens: Option<i64> = .None) -> Option<f64> {
+    let c = match cost_for(model_id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match (c.long_multiplier, c.long_threshold, input_tokens) {
+        (.Some(l), .Some(t), .Some(i)) => {
+            if i > t.to_i64() { .Some(l) } else { .Some(c.multiplier) }
+        },
+        _ => .Some(c.multiplier),
+    }
+}
+
+pub fn model_costs_table() -> Vec<std.json.Value> {
+    let costs = all_model_costs()
+    // Insertion sort descending by multiplier.
+    let i: u64 = 1u64
+    while i < costs.len() {
+        let cur = costs[i].clone()
+        let j = i
+        while j > 0u64 && costs[j - 1u64].multiplier < cur.multiplier {
+            costs[j] = costs[j - 1u64].clone()
+            j -= 1u64
+        }
+        costs[j] = cur
+        i += 1u64
+    }
+    let out = Vec.with_capacity<std.json.Value>(costs.len())
+    for c in costs {
+        let obj = json_empty_obj()
+        json_obj_set(mut obj, "model", json_str(c.model.clone()))
+        json_obj_set(mut obj, "multiplier", json_f64(c.multiplier))
+        if c.context_tokens == 0u64 {
+            json_obj_set(mut obj, "contextTokens", json_null())
+        } else {
+            json_obj_set(mut obj, "contextTokens", json_u64(c.context_tokens))
+        }
+        match c.long_multiplier {
+            .Some(l) => json_obj_set(mut obj, "longMultiplier", json_f64(l)),
+            .None => json_obj_set(mut obj, "longMultiplier", json_null()),
+        }
+        match c.long_threshold {
+            .Some(t) => json_obj_set(mut obj, "longThresholdTokens", json_u64(t)),
+            .None => json_obj_set(mut obj, "longThresholdTokens", json_null()),
+        }
+        out.push(move obj)
+    }
+    out
+}

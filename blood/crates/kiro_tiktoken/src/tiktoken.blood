@@ -1,0 +1,50 @@
+/// Safe Blood wrapper over the exact OpenAI tiktoken (`cl100k_base` / `o200k_base`)
+/// C23 FFI engine (`libpcre2-8` + `libzstd` + embedded vocabularies).
+namespace kiro_tiktoken
+
+pub const ENC_CL100K: i32 = 0i32
+pub const ENC_O200K: i32 = 1i32
+
+pub shareable extern service Native {
+    priv fn raw_warm_up() -> i32 = "kiro_tiktoken_warm_up"
+    priv fn raw_count_raw(enc_id: i32, data: [u8]) -> i64 = "kiro_tiktoken_count_raw"
+    priv fn raw_count_corrected(enc_id: i32, data: [u8], cjk_factor: f64) -> i64 = "kiro_tiktoken_count_corrected"
+}
+
+/// Preloads both `cl100k_base` and `o200k_base` BPE tables into memory.
+pub fn warm_up() -> bool needs { Native } {
+    Native.raw_warm_up() == 0i32
+}
+
+/// Counts exact raw BPE tokens without CJK correction (matches `tiktoken_rs::CoreBPE::encode_ordinary().len()`).
+pub fn count_raw(enc_id: i32, text: str) -> u64 needs { Native } {
+    if text.is_empty() { return 0u64 }
+    let n = Native.raw_count_raw(enc_id, text)
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+/// Counts exact BPE tokens with script-aware Unicode `GeneralCategory::OtherLetter` CJK correction.
+/// Latin text is never modified (`cjk_ratio == 0.0`).
+pub fn count_corrected(enc_id: i32, text: str, cjk_factor: f64) -> u64 needs { Native } {
+    if text.is_empty() { return 0u64 }
+    let n = Native.raw_count_corrected(enc_id, text, cjk_factor)
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+test "tiktoken exact cl100k and o200k counts and CJK correction" {
+    provide { Native } {
+        assert warm_up()
+        // Known exact tiktoken values: "hello world" -> 2 tokens in both cl100k and o200k
+        assert count_raw(ENC_CL100K, "hello world") == 2u64
+        assert count_raw(ENC_O200K, "hello world") == 2u64
+        assert count_raw(ENC_CL100K, "") == 0u64
+        // Latin text is strictly unaffected by CJK correction (factor 1.15 -> 1.0 effective)
+        let en = "hello world, this is text"
+        assert count_corrected(ENC_CL100K, en, 1.15) == count_raw(ENC_CL100K, en)
+        // Korean text receives CJK correction when factor > 1.0
+        let ko = "안녕하세요 반갑습니다 안녕하세요 반갑습니다 안녕하세요 반갑습니다"
+        assert count_corrected(ENC_CL100K, ko, 1.15) > count_raw(ENC_CL100K, ko)
+        // GPT/o-series factor 1.0 never scales Korean
+        assert count_corrected(ENC_O200K, ko, 1.0) == count_raw(ENC_O200K, ko)
+    }
+}

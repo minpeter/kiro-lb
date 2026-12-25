@@ -1,0 +1,25 @@
+/// Exact OpenAI tiktoken (`cl100k_base` and `o200k_base`) BPE tokenizer FFI shim
+/// with Unicode 16.0.0 GeneralCategory::OtherLetter script-aware CJK correction.
+Package {
+    name: "kiro_tiktoken"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "kiro_tiktoken_warm_up",
+            "kiro_tiktoken_count_raw",
+            "kiro_tiktoken_count_corrected",
+        ]
+        linux: Link {
+            c_sources: ["src/kiro_tiktoken_shim.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-O2"]
+            libs: ["pcre2-8", "zstd", "pthread"]
+        }
+        macos: Link {
+            c_sources: ["src/kiro_tiktoken_shim.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["pcre2-8", "zstd", "pthread"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+    }
+}

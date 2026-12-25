@@ -1,0 +1,1351 @@
+/// Safe, reversible client configuration for Codex CLI and Claude Code (`src/client_setup.rs`):
+/// `kirolb client setup | diagnose | status | restore`
+///
+/// Maintains a Rust-compatible SHA-256 + POSIX-mode recovery journal at
+/// `${KIROLB_CLIENT_STATE_DIR:-~/.kirolb}/client-setup.json` (`{"version": 1, "clients": {...}}`),
+/// honors `CODEX_HOME` and `CLAUDE_CONFIG_DIR`, validates gateway health + `/v1/models` +
+/// runtime HTTP proxy bypasses BEFORE writing any files, rejects symlinks, and preserves
+/// POSIX permissions on restore.
+namespace kiro_server
+
+pub const CLIENT_SETUP_STATE_VERSION: i64 = 1i64
+pub const CLIENT_DEFAULT_BASE_URL: str = "http://127.0.0.1:8000"
+pub const CLIENT_DEFAULT_MODEL: str = "claude-sonnet-4.6"
+pub const CLIENT_DEFAULT_KEY_ENV: str = "KIROLB_API_KEY"
+pub const CLIENT_DIAG_HEALTH_TIMEOUT_MS: i32 = 5_000i32
+pub const CLIENT_DIAG_MODELS_TIMEOUT_MS: i32 = 20_000i32
+pub const CLIENT_DIAG_MAX_BYTES: u64 = 1_048_576u64
+pub const CLIENT_MAX_FILE_BYTES: u64 = 8_388_608u64
+
+// ----- Stdio Helpers ------------------------------------------------------------------------
+
+priv fn cli_stdout(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+}
+
+priv fn cli_stderr(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn cli_read_stdin_key() -> Result<str, str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let _ = try { std.sys.Stdio.read_in_max(mut buf, 16_384u64)? } catch {
+        e => return .Err("cannot read API key from stdin (${e.kind})")
+    }
+    let raw = std.bytes.Bytes.into_str_lossy(move buf)
+    let end = raw.len()
+    while end > 0u64 && (raw.byte(end - 1u64) == '\r' || raw.byte(end - 1u64) == '\n') {
+        end -= 1u64
+    }
+    .Ok(raw[0u64..end].clone())
+}
+
+// ----- Base URL, Loopback & Proxy Validation ------------------------------------------------
+
+priv fn is_loopback_host(host: str) -> bool {
+    let low = kiro_core.to_ascii_lower(kiro_core.str_trim(host))
+    if kiro_core.strip_prefix(low.clone(), "[") is .Some(inner) {
+        if kiro_core.strip_suffix(inner, "]") is .Some(s) {
+            low = s
+        }
+    }
+    if low == "localhost" || low == "::1" || low == "0:0:0:0:0:0:0:1" {
+        return true
+    }
+    if kiro_core.strip_prefix(low.clone(), "127.") is .Some(_) {
+        let parts = kiro_core.str_split_byte(low, '.')
+        if parts.len() == 4u64 {
+            for p in parts {
+                match kiro_core.parse_u64(p) {
+                    .Some(n) if n <= 255u64 => {},
+                    _ => return false,
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Validates and normalizes a client gateway base URL:
+/// - `http://` allowed only for loopback hosts (`localhost`, `127.x.x.x`, `[::1]`)
+/// - `https://` required for all non-loopback hosts
+/// - Rejects embedded credentials, query strings, fragments, and non-root paths other than `/v1`
+/// - Strips trailing `/` and trailing `/v1` so callers can append `/v1/...` or `/health` uniformly
+pub fn normalize_client_base_url(raw: str) -> Result<str, str> {
+    let s = kiro_core.str_trim(raw)
+    if s.is_empty() {
+        return .Err("base URL is not a valid URL")
+    }
+    if kiro_core.str_contains(s.clone(), "?") || kiro_core.str_contains(s.clone(), "#") {
+        return .Err("base URL must be an HTTP(S) origin without credentials, query, or fragment")
+    }
+    let parsed = match kiro_pool.parse_url(s.clone()) {
+        .Ok(u) => u,
+        .Err(_) => return .Err("base URL is not a valid URL"),
+    }
+    if parsed.userinfo.is_some() || parsed.host.is_empty() {
+        return .Err("base URL must be an HTTP(S) origin without credentials, query, or fragment")
+    }
+    if parsed.scheme == "http" {
+        if !is_loopback_host(parsed.host.clone()) {
+            return .Err("base URL must use HTTPS unless its host is localhost or a loopback address")
+        }
+    } else if parsed.scheme != "https" {
+        return .Err("base URL must be an HTTP(S) origin without credentials, query, or fragment")
+    }
+
+    let clean_path = parsed.path_and_query.clone()
+    while clean_path.len() > 1u64 && clean_path.byte(clean_path.len() - 1u64) == '/' {
+        clean_path = clean_path[0u64..(clean_path.len() - 1u64)].clone()
+    }
+    if clean_path != "/" && clean_path != "/v1" {
+        return .Err("base URL path must be empty, /, or /v1")
+    }
+
+    let authority = parsed.host_header()
+    .Ok("${parsed.scheme}://$authority")
+}
+
+/// Strict unambiguous `NO_PROXY` / `no_proxy` check matching `src/client_setup.rs::no_proxy_covers`:
+/// requires an exact comma-separated host match (rejects `*` and `host:port` ambiguity).
+pub fn no_proxy_covers(host: str, no_proxy: str) -> bool {
+    let target = kiro_core.str_trim(host)
+    if kiro_core.strip_prefix(target.clone(), "[") is .Some(inner) {
+        if kiro_core.strip_suffix(inner, "]") is .Some(stripped) {
+            target = stripped
+        }
+    }
+    if target.is_empty() { return false }
+    let entries = kiro_core.str_split_byte(no_proxy, ',')
+    for raw_entry in entries {
+        if kiro_core.str_trim(raw_entry) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn effective_client_env(
+    name: str,
+    configured_env: Option<std.json.Value>,
+) -> Result<Option<str>, str> needs { std.sys.Env } {
+    if configured_env is .Some(env_obj) {
+        if kiro_core.json_get(env_obj, name.clone()) is .Some(v) {
+            match v {
+                .Str { value } => return .Ok(.Some(value)),
+                _ => return .Err("existing Claude Code $name setting must be a string"),
+            }
+        }
+    }
+    .Ok(std.sys.Env.var(name))
+}
+
+/// Validates that an `http://` loopback gateway will not be intercepted by `HTTP_PROXY` /
+/// `http_proxy` / `ALL_PROXY` / `all_proxy` from either process env or Claude `settings.json` `env`.
+pub fn validate_runtime_proxy_for_client(
+    client_id: str,
+    base_url: str,
+    configured_env: Option<std.json.Value>,
+) -> Result<(), str> needs { std.sys.Env } {
+    let parsed = match kiro_pool.parse_url(base_url.clone()) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e),
+    }
+    if parsed.scheme != "http" {
+        return .Ok(())
+    }
+    let proxy_active = false
+    for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        let val = match effective_client_env(name, configured_env.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if val is .Some(s) && !kiro_core.str_trim(s).is_empty() {
+            proxy_active = true
+            break
+        }
+    }
+    if !proxy_active {
+        return .Ok(())
+    }
+    let np_upper = match effective_client_env("NO_PROXY", configured_env.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let np_lower = match effective_client_env("no_proxy", configured_env) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let any_present = np_upper.is_some() || np_lower.is_some()
+    let upper_ok = match np_upper {
+        .Some(v) => no_proxy_covers(parsed.host.clone(), v),
+        .None => true,
+    }
+    let lower_ok = match np_lower {
+        .Some(v) => no_proxy_covers(parsed.host.clone(), v),
+        .None => true,
+    }
+    if any_present && upper_ok && lower_ok {
+        return .Ok(())
+    }
+    .Err("$client_id runtime has an HTTP proxy without an unambiguous NO_PROXY/no_proxy entry for ${parsed.host}; unset the proxy or add this loopback host before setup and when starting the client")
+}
+
+/// Pure helper checking whether a supplied proxy value would intercept a loopback `base_url`.
+pub fn validate_client_runtime_proxy(
+    base_url: str,
+    proxy_env: Option<str>,
+    no_proxy_env: Option<str>,
+) -> Result<(), str> {
+    let proxy = match proxy_env {
+        .Some(p) if !kiro_core.str_trim(p).is_empty() => kiro_core.str_trim(p),
+        _ => return .Ok(()),
+    }
+    let parsed = match kiro_pool.parse_url(base_url.clone()) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e),
+    }
+    if parsed.scheme != "http" || !is_loopback_host(parsed.host.clone()) {
+        return .Ok(())
+    }
+    let np = match no_proxy_env {
+        .Some(v) => v,
+        .None => return .Err("Proxy ($proxy) would intercept loopback gateway $base_url; add '${parsed.host}' to NO_PROXY"),
+    }
+    if no_proxy_covers(parsed.host.clone(), np) {
+        return .Ok(())
+    }
+    .Err("Proxy ($proxy) would intercept loopback gateway $base_url; add '${parsed.host}' to NO_PROXY")
+}
+
+/// Counts usable model entries returned by `/v1/models` (`{"data": [...]}`).
+pub fn usable_model_count(models_doc: std.json.Value) -> Result<u64, str> {
+    match kiro_core.json_get(models_doc, "data") {
+        .Some(.List { items }) => {
+            let count: u64 = 0u64
+            for i in 0u64..items.len() {
+                let item = items.get(i).clone()
+                if kiro_core.json_get_str(item, "id") is .Some(id) && !id.is_empty() {
+                    count += 1u64
+                }
+            }
+            .Ok(count)
+        },
+        _ => .Err("gateway model discovery response has no data array"),
+    }
+}
+
+// ----- Pretty JSON Formatting ---------------------------------------------------------------
+
+priv fn json_indent_spaces(level: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(level * 2u64)
+    for _ in 0u64..(level * 2u64) {
+        out.push_byte(' ')
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Formats a `std.json.Value` with deterministic 2-space indentation for human-editable configs.
+pub fn format_json_pretty(v: std.json.Value, level: u64 = 0u64) -> str {
+    match v {
+        .Null | .Bool { value: _ } | .Number { value: _ } | .Str { value: _ } => v.encode(),
+        .List { items } => {
+            if items.len() == 0u64 { return "[]" }
+            let pad = json_indent_spaces(level)
+            let inner_pad = json_indent_spaces(level + 1u64)
+            let out = std.bytes.Bytes.new()
+            out.push_str("[\n")
+            for i in 0u64..items.len() {
+                out.push_str(inner_pad.clone())
+                out.push_str(format_json_pretty(items.get(i).clone(), level + 1u64))
+                if i + 1u64 < items.len() { out.push_str(",") }
+                out.push_str("\n")
+            }
+            out.push_str(pad)
+            out.push_str("]")
+            std.bytes.Bytes.into_str_lossy(move out)
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0u64 { return "{}" }
+            let pad = json_indent_spaces(level)
+            let inner_pad = json_indent_spaces(level + 1u64)
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\n")
+            for i in 0u64..keys.len() {
+                out.push_str(inner_pad.clone())
+                out.push_str(kiro_core.json_str(keys.get(i).clone()).encode())
+                out.push_str(": ")
+                out.push_str(format_json_pretty(values.get(i).clone(), level + 1u64))
+                if i + 1u64 < keys.len() { out.push_str(",") }
+                out.push_str("\n")
+            }
+            out.push_str(pad)
+            out.push_str("}")
+            std.bytes.Bytes.into_str_lossy(move out)
+        },
+    }
+}
+
+// ----- Codex & Claude Code Config Generators ------------------------------------------------
+
+priv fn toml_quoted(s: str) -> str {
+    kiro_core.json_str(s).encode()
+}
+
+/// Generates a Codex CLI TOML config (`kirolb.config.toml`) matching `src/client_setup.rs::codex_config`.
+pub fn generate_codex_config(
+    base_url: str,
+    key_env: str = CLIENT_DEFAULT_KEY_ENV,
+    model: str = CLIENT_DEFAULT_MODEL,
+) -> str {
+    let q_model = toml_quoted(model)
+    let q_base = toml_quoted("$base_url/v1")
+    let q_env = toml_quoted(key_env.clone())
+    let q_instr = toml_quoted("Set $key_env to a kiro-lb API key")
+    "# Generated by kirolb client setup for Codex 0.134.0 or later.\n# Use: codex --profile kirolb\nmodel = $q_model\nmodel_provider = \"kirolb\"\nweb_search = \"disabled\"\n\n[model_providers.kirolb]\nname = \"kiro-lb\"\nbase_url = $q_base\nenv_key = $q_env\nenv_key_instructions = $q_instr\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\nsupports_standalone_web_search = false\n"
+}
+
+/// Filters `authorization` and `x-api-key` headers out of `ANTHROPIC_CUSTOM_HEADERS` so they
+/// cannot collide with `ANTHROPIC_AUTH_TOKEN`, returning the filtered string (possibly `""`).
+pub fn effective_custom_headers(
+    existing: Option<std.json.Value>,
+    inherited: Option<str>,
+) -> Result<str, str> {
+    let source = match existing {
+        .Some(.Str { value }) => value,
+        .Some(_) => return .Err("existing Claude Code ANTHROPIC_CUSTOM_HEADERS setting must be a string"),
+        .None => inherited ?? "",
+    }
+    if source.is_empty() {
+        return .Ok("")
+    }
+    let kept = Vec.new<str>()
+    let lines = kiro_core.str_split_byte(source, '\n')
+    for i in 0u64..lines.len() {
+        let raw_line = lines[i]
+        let is_last = i + 1u64 == lines.len()
+        if is_last && raw_line.is_empty() { continue }
+        let line_no_cr = match kiro_core.strip_suffix(raw_line.clone(), "\r") {
+            .Some(s) => s,
+            .None => raw_line.clone(),
+        }
+        let drop_line = false
+        if kiro_core.str_split_once_byte(line_no_cr, ':') is .Some((name, _)) {
+            let low = kiro_core.to_ascii_lower(kiro_core.str_trim(name))
+            if low == "authorization" || low == "x-api-key" {
+                drop_line = true
+            }
+        }
+        if !drop_line {
+            let piece = if is_last { raw_line.clone() } else { "$raw_line\n" }
+            kept.push(piece)
+        }
+    }
+    let out = ""
+    for p in kept { out.push(p) }
+    .Ok(out)
+}
+
+/// Patches a Claude Code `settings.json` object to route through `kiro-lb`, matching
+/// `src/client_setup.rs::claude_config`: sets conflicting env keys (`ANTHROPIC_API_KEY`,
+/// `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, and
+/// filtered `ANTHROPIC_CUSTOM_HEADERS`) to `""` (empty string) rather than deleting them,
+/// so shell-inherited environment variables cannot override gateway routing.
+pub fn patch_claude_config(
+    original: std.json.Value,
+    base_url: str,
+    api_key: str,
+    inherited_custom_headers: Option<str> = .None,
+) -> Result<std.json.Value, str> {
+    let root = match original {
+        .Object { keys: _, values: _ } => original,
+        .Null => kiro_core.json_empty_obj(),
+        _ => return .Err("existing Claude Code settings must be a JSON object"),
+    }
+    let env_obj = match kiro_core.json_get(root.clone(), "env") {
+        .Some(e) => match e {
+            .Object { keys: _, values: _ } => e,
+            .Null => kiro_core.json_empty_obj(),
+            _ => return .Err("existing Claude Code env setting must be a JSON object"),
+        },
+        .None => kiro_core.json_empty_obj(),
+    }
+
+    let custom_headers = match effective_custom_headers(
+        kiro_core.json_get(env_obj.clone(), "ANTHROPIC_CUSTOM_HEADERS"),
+        inherited_custom_headers,
+    ) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+
+    let clean_base = base_url.clone()
+    while clean_base.len() > 1u64 && clean_base.byte(clean_base.len() - 1u64) == '/' {
+        clean_base = clean_base[0u64..(clean_base.len() - 1u64)].clone()
+    }
+    kiro_core.json_obj_set(mut env_obj, "ANTHROPIC_BASE_URL", kiro_core.json_str(clean_base))
+    kiro_core.json_obj_set(mut env_obj, "ANTHROPIC_API_KEY", kiro_core.json_str(""))
+    kiro_core.json_obj_set(mut env_obj, "ANTHROPIC_AUTH_TOKEN", kiro_core.json_str(api_key))
+    kiro_core.json_obj_set(mut env_obj, "CLAUDE_CODE_USE_BEDROCK", kiro_core.json_str(""))
+    kiro_core.json_obj_set(mut env_obj, "CLAUDE_CODE_USE_VERTEX", kiro_core.json_str(""))
+    kiro_core.json_obj_set(mut env_obj, "CLAUDE_CODE_USE_FOUNDRY", kiro_core.json_str(""))
+    kiro_core.json_obj_set(mut env_obj, "ANTHROPIC_CUSTOM_HEADERS", kiro_core.json_str(custom_headers))
+    kiro_core.json_obj_set(mut env_obj, "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", kiro_core.json_str("1"))
+
+    kiro_core.json_obj_set(mut root, "env", move env_obj)
+    .Ok(root)
+}
+
+// ----- Path Resolution, Symlink & Mode Inspection, Recovery Journal -------------------------
+
+priv fn is_absolute_path(p: str) -> bool {
+    if p.is_empty() { return false }
+    if p.byte(0u64) == '/' { return true }
+    if std.os.windows() && p.len() >= 3u64
+        && ((p.byte(0u64) >= 'A' && p.byte(0u64) <= 'Z')
+            || (p.byte(0u64) >= 'a' && p.byte(0u64) <= 'z'))
+        && p.byte(1u64) == ':'
+        && (p.byte(2u64) == '\\' || p.byte(2u64) == '/')
+    {
+        return true
+    }
+    false
+}
+
+priv fn client_home_dir() -> Result<str, str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) && is_absolute_path(h.clone()) {
+        return .Ok(h)
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(h) && is_absolute_path(h.clone()) {
+        return .Ok(h)
+    }
+    .Err("user home directory is not set to an absolute native path")
+}
+
+priv fn env_dir(variable: str, fallback: str) -> Result<str, str> needs { std.sys.Env } {
+    if std.sys.Env.var(variable.clone()) is .Some(val) {
+        if val.is_empty() {
+            return .Err("$variable is empty")
+        }
+        if !is_absolute_path(val.clone()) {
+            return .Err("$variable must be an absolute path")
+        }
+        return .Ok(val)
+    }
+    let home = match client_home_dir() {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(std.path.join(home, fallback))
+}
+
+/// Resolves the managed config path for `codex` or `claude`, honoring `CODEX_HOME` and
+/// `CLAUDE_CONFIG_DIR` environment overrides.
+pub fn target_config_path(target: str) -> Result<str, str> needs { std.sys.Env } {
+    if target == "codex" {
+        let dir = match env_dir("CODEX_HOME", ".codex") {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(std.path.join(dir, "kirolb.config.toml"))
+    }
+    if target == "claude" {
+        let dir = match env_dir("CLAUDE_CONFIG_DIR", ".claude") {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(std.path.join(dir, "settings.json"))
+    }
+    .Err("unknown client '$target'")
+}
+
+/// Resolves the recovery journal path, honoring `KIROLB_CLIENT_STATE_DIR`.
+pub fn state_journal_path() -> Result<str, str> needs { std.sys.Env } {
+    let dir = match env_dir("KIROLB_CLIENT_STATE_DIR", ".kirolb") {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(std.path.join(dir, "client-setup.json"))
+}
+
+priv fn inspect_file_if_exists(path: str) -> Result<(Option<str>, Option<u32>), str> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { _ => .None }
+    let st = match st_opt {
+        .Some(s) => s,
+        .None => return .Ok((.None, .None)),
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        return .Err("refusing to use symlink $path")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Err("$path is not a regular file")
+    }
+    if st.len > CLIENT_MAX_FILE_BYTES {
+        return .Err("$path is too large")
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        _ => return .Err("cannot read $path")
+    }
+    let mode: Option<u32> = if !std.os.windows() {
+        .Some((st.mode & 4095u16).to_u32())
+    } else {
+        .None
+    }
+    .Ok((.Some(text), mode))
+}
+
+priv fn sha256_text(text: str) -> Result<str, str> needs { kiro_crypto.Native } {
+    try {
+        .Ok(kiro_crypto.sha256_hex(text)?)
+    } catch {
+        e => .Err(e.message)
+    }
+}
+
+priv fn write_file_mode_atomic(path: str, content: str, mode: u32) -> Result<(), str> needs { std.sys.Fs, kiro_crypto.Native } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { _ => .None }
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            return .Err("refusing to use symlink $path")
+        }
+        if st.kind == std.sys.FileKind.Dir {
+            return .Err("$path is not a file")
+        }
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path.clone())?) } catch { _ => .None }
+    if parent_opt is .Some(dir) && !dir.is_empty() && dir != "." {
+        let pst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dir.clone())?) } catch { _ => .None }
+        if pst_opt is .Some(pst) && pst.kind == std.sys.FileKind.Symlink {
+            return .Err("refusing to use symlink directory $dir")
+        }
+        let mk_res: Result<(), str> = try {
+            std.sys.Fs.make_dir_all(dir.clone())?
+            .Ok(())
+        } catch {
+            e => .Err("cannot create $dir (${e.kind})")
+        }
+        if mk_res is .Err(e) { return .Err(e) }
+    }
+    let bytes = Vec.with_capacity<u8>(content.len())
+    for i in 0u64..content.len() { bytes.push(content.byte(i)) }
+    atomic_write_mode(path, bytes.view_of(), mode)
+}
+
+// ----- Rust-Compatible Recovery Journal (`{"version": 1, "clients": {...}}`) ----------------
+
+priv struct ClientSnapshot {
+    path: str,
+    original: Option<str>,
+    original_mode: Option<u32>,
+    installed_sha256: str,
+    installed_mode: Option<u32>,
+    recoverable_sha256: Vec<str>,
+}
+
+priv fn snapshot_to_json(snap: ClientSnapshot) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "path", kiro_core.json_str(snap.path.clone()))
+    kiro_core.json_obj_set(mut obj, "original", json_opt_str(snap.original.clone()))
+    match snap.original_mode {
+        .Some(m) => kiro_core.json_obj_set(mut obj, "original_mode", kiro_core.json_u64(m.to_u64())),
+        .None => kiro_core.json_obj_set(mut obj, "original_mode", kiro_core.json_null()),
+    }
+    kiro_core.json_obj_set(mut obj, "installed_sha256", kiro_core.json_str(snap.installed_sha256.clone()))
+    match snap.installed_mode {
+        .Some(m) => kiro_core.json_obj_set(mut obj, "installed_mode", kiro_core.json_u64(m.to_u64())),
+        .None => kiro_core.json_obj_set(mut obj, "installed_mode", kiro_core.json_null()),
+    }
+    let rec_list = Vec.with_capacity<std.json.Value>(snap.recoverable_sha256.len())
+    for h in snap.recoverable_sha256 {
+        rec_list.push(kiro_core.json_str(h.clone()))
+    }
+    kiro_core.json_obj_set(mut obj, "recoverable_sha256", kiro_core.json_list(move rec_list))
+    obj
+}
+
+priv fn snapshot_from_json(v: std.json.Value) -> Result<ClientSnapshot, str> {
+    if !v.is_object() {
+        return .Err("client setup restoration state is malformed")
+    }
+    let path = match kiro_core.json_get_str(v.clone(), "path") {
+        .Some(p) if !p.is_empty() => p,
+        _ => return .Err("client setup restoration state is malformed"),
+    }
+    let original: Option<str> = match kiro_core.json_get(v.clone(), "original") {
+        .Some(.Str { value }) => .Some(value),
+        .Some(.Null) | .None => .None,
+        _ => return .Err("client setup restoration state is malformed"),
+    }
+    let original_mode: Option<u32> = match kiro_core.json_get_u64(v.clone(), "original_mode") {
+        .Some(m) => .Some(m.to_u32()),
+        .None => .None,
+    }
+    let installed_sha256 = match kiro_core.json_get_str(v.clone(), "installed_sha256") {
+        .Some(h) => h,
+        .None => return .Err("client setup restoration state is malformed"),
+    }
+    let installed_mode: Option<u32> = match kiro_core.json_get_u64(v.clone(), "installed_mode") {
+        .Some(m) => .Some(m.to_u32()),
+        .None => .None,
+    }
+    let recoverable = Vec.new<str>()
+    match kiro_core.json_get(v, "recoverable_sha256") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                if items.get(i).clone() is .Str { value } {
+                    recoverable.push(value)
+                }
+            }
+        },
+        .Some(.Str { value }) if !value.is_empty() => recoverable.push(value),
+        _ => {},
+    }
+    .Ok(ClientSnapshot {
+        path,
+        original,
+        original_mode,
+        installed_sha256,
+        installed_mode,
+        recoverable_sha256: recoverable,
+    })
+}
+
+priv fn snapshot_mode_matches(expected: Option<u32>, current: Option<u32>) -> bool {
+    if std.os.windows() { return true }
+    match expected {
+        .Some(m) => current == .Some(m),
+        .None => true,
+    }
+}
+
+priv fn snapshot_matches_installed(snap: ClientSnapshot, current_hash: str, current_mode: Option<u32>) -> bool {
+    current_hash == snap.installed_sha256 && snapshot_mode_matches(snap.installed_mode, current_mode)
+}
+
+priv fn snapshot_accepts(
+    snap: ClientSnapshot,
+    current_hash: Option<str>,
+    current_mode: Option<u32>,
+) -> bool needs { kiro_crypto.Native } {
+    match current_hash {
+        .Some(value) => {
+            if snapshot_matches_installed(snap.clone(), value.clone(), current_mode) {
+                return true
+            }
+            if snapshot_mode_matches(snap.installed_mode, current_mode) {
+                for h in snap.recoverable_sha256 {
+                    if h == value { return true }
+                }
+            }
+            if snap.original is .Some(orig) {
+                if sha256_text(orig) is .Ok(oh) && oh == value
+                    && snapshot_mode_matches(snap.original_mode, current_mode)
+                {
+                    return true
+                }
+            }
+            false
+        },
+        .None => snap.original.is_none(),
+    }
+}
+
+priv fn load_setup_journal(journal_path: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let (raw_opt, _) = match inspect_file_if_exists(journal_path.clone()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    match raw_opt {
+        .None => {
+            let root = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut root, "version", kiro_core.json_i64(CLIENT_SETUP_STATE_VERSION))
+            kiro_core.json_obj_set(mut root, "clients", kiro_core.json_empty_obj())
+            .Ok(root)
+        },
+        .Some(raw) => {
+            let parsed: std.json.Value = try {
+                std.json.Value.parse(raw)?
+            } catch {
+                _ => return .Err("client setup restoration state is malformed")
+            }
+            let ver = kiro_core.json_get_i64(parsed.clone(), "version") ?? 0i64
+            if ver != CLIENT_SETUP_STATE_VERSION {
+                return .Err("client setup restoration state has an unsupported version")
+            }
+            if kiro_core.json_get(parsed.clone(), "clients").is_none() {
+                return .Err("client setup restoration state is malformed")
+            }
+            .Ok(parsed)
+        },
+    }
+}
+
+priv fn save_setup_journal(journal_path: str, doc: std.json.Value) -> Result<(), str> needs { std.sys.Fs, kiro_crypto.Native } {
+    write_file_mode_atomic(journal_path, "${format_json_pretty(doc)}\n", 384u32)
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if val.is_empty() { return }
+    for existing in xs {
+        if existing == val { return }
+    }
+    xs.push(val.clone())
+}
+
+// ----- Target Expansion & Gateway Diagnostics -----------------------------------------------
+
+priv fn expand_targets(raw: str) -> Result<Vec<str>, str> {
+    let t = kiro_core.str_trim(raw)
+    if t == "" || t == "all" {
+        return .Ok(["codex", "claude"])
+    }
+    if t == "codex" || t == "claude" {
+        return .Ok([t])
+    }
+    .Err("unknown client '$raw'")
+}
+
+/// Runs live HTTP `/health` (requiring JSON `status == "healthy"`) and `/v1/models`
+/// (requiring `usable_model_count > 0`) checks against `base_url` via `kiro_pool.HttpPool`.
+pub fn diagnose_gateway(
+    base_url: str,
+    api_key: str,
+) -> Result<u64, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let pool = match kiro_pool.HttpPool.new("", false) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err("cannot create diagnostic client: $e"),
+    }
+    defer pool.release()
+
+    let health_req = kiro_pool.HttpRequest {
+        method: "GET",
+        url: "$base_url/health",
+        headers: [kiro_core.HeaderPair { name: "Accept", value: "application/json" }],
+        body: [],
+        connect_timeout_ms: 3_000i32,
+        read_timeout_ms: CLIENT_DIAG_HEALTH_TIMEOUT_MS,
+        proxy_url: .None,
+    }
+    let (health_head, health_bytes) = match kiro_pool.send_request_buffered(pool, health_req, CLIENT_DIAG_MAX_BYTES) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("gateway health check failed: $e"),
+    }
+    if health_head.status < 200u16 || health_head.status >= 300u16 {
+        return .Err("gateway health check returned HTTP ${health_head.status}")
+    }
+    let health_text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move health_bytes))
+    let health_json: std.json.Value = try {
+        std.json.Value.parse(health_text)?
+    } catch {
+        _ => return .Err("gateway health check returned malformed JSON")
+    }
+    if kiro_core.json_get_str(health_json, "status") != .Some("healthy") {
+        return .Err("gateway health check did not report healthy status")
+    }
+
+    let model_headers: Vec<kiro_core.HeaderPair> = [
+        kiro_core.HeaderPair { name: "Accept", value: "application/json" },
+        kiro_core.HeaderPair { name: "Authorization", value: "Bearer $api_key" },
+    ]
+    let models_req = kiro_pool.HttpRequest {
+        method: "GET",
+        url: "$base_url/v1/models",
+        headers: model_headers,
+        body: [],
+        connect_timeout_ms: 3_000i32,
+        read_timeout_ms: CLIENT_DIAG_MODELS_TIMEOUT_MS,
+        proxy_url: .None,
+    }
+    let (models_head, models_bytes) = match kiro_pool.send_request_buffered(pool, models_req, CLIENT_DIAG_MAX_BYTES) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("gateway model discovery failed: $e"),
+    }
+    if models_head.status < 200u16 || models_head.status >= 300u16 {
+        return .Err("gateway model discovery returned HTTP ${models_head.status} (credential rejected or catalog unavailable)")
+    }
+    let models_text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move models_bytes))
+    let models_doc: std.json.Value = try {
+        std.json.Value.parse(models_text)?
+    } catch {
+        _ => return .Err("gateway model discovery returned malformed JSON")
+    }
+    let count = match usable_model_count(models_doc) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    if count == 0u64 {
+        return .Err("gateway model discovery returned no usable models; add a serving account first")
+    }
+    .Ok(count)
+}
+
+// ----- Option Parsing & Subcommand Implementations ------------------------------------------
+
+priv fn print_client_help() needs { std.sys.Stdio } {
+    cli_stdout("kirolb client setup [codex|claude|all] [--base-url URL] [--model MODEL] [--api-key-env NAME|--api-key-stdin]")
+    cli_stdout("kirolb client diagnose [--base-url URL] [--api-key-env NAME|--api-key-stdin]")
+    cli_stdout("kirolb client status [codex|claude|all]")
+    cli_stdout("kirolb client restore [codex|claude|all]")
+    cli_stdout("")
+    cli_stdout("setup and diagnose only call /health and /v1/models; they do not run inference.")
+    cli_stdout("Automatic setup and restore are supported on Linux only.")
+}
+
+priv struct ClientCliOpts {
+    target: str = "all",
+    base_url: str = CLIENT_DEFAULT_BASE_URL,
+    key_env: str = CLIENT_DEFAULT_KEY_ENV,
+    key_env_set: bool = false,
+    key_stdin: bool = false,
+    model: str = CLIENT_DEFAULT_MODEL,
+}
+
+priv fn validate_key_env_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !kiro_core.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn validate_model_name(model: str) -> bool {
+    if kiro_core.str_trim(model.clone()).is_empty() { return false }
+    for i in 0u64..model.len() {
+        let b = model.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn parse_client_opts(args: [str], start_idx: u64) -> Result<ClientCliOpts, str> {
+    let opts = ClientCliOpts {}
+    let client_set = false
+    let i = start_idx
+    while i < args.len() {
+        let a = args[i]
+        if a == "--base-url" || a == "--url" {
+            if i + 1u64 >= args.len() { return .Err("$a requires a value") }
+            opts.base_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--api-key-env" {
+            if i + 1u64 >= args.len() { return .Err("--api-key-env requires a value") }
+            opts.key_env = args[i + 1u64].clone()
+            opts.key_env_set = true
+            i += 2u64
+        } else if a == "--model" {
+            if i + 1u64 >= args.len() { return .Err("--model requires a value") }
+            opts.model = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--api-key-stdin" && !opts.key_stdin {
+            opts.key_stdin = true
+            i += 1u64
+        } else if !client_set && (a == "codex" || a == "claude" || a == "all") {
+            opts.target = a.clone()
+            client_set = true
+            i += 1u64
+        } else {
+            return .Err("unknown or repeated argument '$a'")
+        }
+    }
+    if opts.key_stdin && (opts.key_env_set || opts.key_env != CLIENT_DEFAULT_KEY_ENV) {
+        return .Err("--api-key-stdin and --api-key-env cannot be combined")
+    }
+    if !validate_model_name(opts.model.clone()) {
+        return .Err("model must be a non-empty single-line value")
+    }
+    if !validate_key_env_name(opts.key_env.clone()) {
+        return .Err("API key environment variable name is invalid")
+    }
+    let norm_url = match normalize_client_base_url(opts.base_url.clone()) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e),
+    }
+    opts.base_url = norm_url
+    .Ok(opts)
+}
+
+priv fn parse_clients_only(args: [str], start_idx: u64) -> Result<Vec<str>, str> {
+    let count = args.len() - start_idx
+    if count == 0u64 {
+        return expand_targets("all")
+    }
+    if count == 1u64 {
+        return expand_targets(args[start_idx])
+    }
+    .Err("expected at most one of codex, claude, or all")
+}
+
+priv fn resolve_client_api_key(opts: ClientCliOpts) -> Result<str, str> needs { std.sys.Env, std.sys.Stdio } {
+    let key = if opts.key_stdin {
+        match cli_read_stdin_key() {
+            .Ok(k) => k,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        match std.sys.Env.var(opts.key_env.clone()) {
+            .Some(v) => v,
+            .None => return .Err("${opts.key_env} is not set"),
+        }
+    }
+    if key.is_empty() || kiro_core.str_contains(key.clone(), "\r") || kiro_core.str_contains(key.clone(), "\n") {
+        return .Err("API key must be a non-empty single-line value")
+    }
+    .Ok(key)
+}
+
+priv struct PlannedClientWrite {
+    target: str,
+    content: str,
+    snapshot: ClientSnapshot,
+    claude_env: Option<std.json.Value>,
+}
+
+priv fn run_client_setup_cmd(opts: ClientCliOpts) -> Result<(), str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    kiro_crypto.Native,
+    std.sys.Clock,
+} {
+    if !std.os.linux() {
+        return .Err("automatic client setup and restore are supported only on Linux; diagnose and status remain available")
+    }
+    let targets = match expand_targets(opts.target.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let key = match resolve_client_api_key(opts.clone()) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    let model_count = match diagnose_gateway(opts.base_url.clone(), key.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    cli_stdout("Gateway is healthy; authentication succeeded; discovered $model_count model(s).")
+    cli_stdout("Diagnostic complete. No inference request was made.")
+
+    let journal_path = match state_journal_path() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let journal = match load_setup_journal(journal_path.clone()) {
+        .Ok(j) => j,
+        .Err(e) => return .Err(e),
+    }
+    let clients_obj = match kiro_core.json_get(journal.clone(), "clients") {
+        .Some(c) if c.is_object() => c,
+        _ => kiro_core.json_empty_obj(),
+    }
+    let inherited_headers = std.sys.Env.var("ANTHROPIC_CUSTOM_HEADERS")
+
+    // Plan all writes BEFORE mutating any file or journal.
+    let plans = Vec.new<PlannedClientWrite>()
+    for target in targets {
+        let cfg_path = match target_config_path(target.clone()) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        let (existing_text, existing_mode) = match inspect_file_if_exists(cfg_path.clone()) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        let current_hash: Option<str> = match existing_text.clone() {
+            .Some(cur) => match sha256_text(cur) {
+                .Ok(h) => .Some(h),
+                .Err(e) => return .Err(e),
+            },
+            .None => .None,
+        }
+
+        let original: Option<str> = existing_text.clone()
+        let original_mode: Option<u32> = existing_mode
+        let recoverable = Vec.new<str>()
+
+        if kiro_core.json_get(clients_obj.clone(), target.clone()) is .Some(prev_val) {
+            let prev = match snapshot_from_json(prev_val) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            if prev.path != cfg_path || !snapshot_accepts(prev.clone(), current_hash, existing_mode) {
+                return .Err("$target configuration changed after setup; restore or reconcile it manually before setup")
+            }
+            original = prev.original.clone()
+            original_mode = prev.original_mode
+            for h in prev.recoverable_sha256 {
+                push_unique_str(mut recoverable, h)
+            }
+            push_unique_str(mut recoverable, prev.installed_sha256)
+        }
+
+        let next_content = ""
+        let claude_env: Option<std.json.Value> = .None
+        if target == "codex" {
+            next_content = generate_codex_config(opts.base_url.clone(), opts.key_env.clone(), opts.model.clone())
+        } else {
+            // Re-running setup patches Claude from the saved `original` snapshot (never the already-patched file).
+            let base_doc: std.json.Value = match original.clone() {
+                .Some(raw) => try {
+                    std.json.Value.parse(raw)?
+                } catch {
+                    _ => return .Err("existing Claude Code settings contain malformed JSON")
+                },
+                .None => kiro_core.json_empty_obj(),
+            }
+            let patched = match patch_claude_config(base_doc, opts.base_url.clone(), key.clone(), inherited_headers.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            claude_env = kiro_core.json_get(patched.clone(), "env")
+            next_content = "${format_json_pretty(patched)}\n"
+        }
+
+        if next_content.len() > CLIENT_MAX_FILE_BYTES {
+            return .Err("$cfg_path is too large")
+        }
+        let installed_sha = match sha256_text(next_content.clone()) {
+            .Ok(h) => h,
+            .Err(e) => return .Err(e),
+        }
+        plans.push(PlannedClientWrite {
+            target: target.clone(),
+            content: next_content,
+            snapshot: ClientSnapshot {
+                path: cfg_path,
+                original,
+                original_mode,
+                installed_sha256: installed_sha,
+                installed_mode: .Some(384u32),
+                recoverable_sha256: recoverable,
+            },
+            claude_env,
+        })
+    }
+
+    // Validate runtime HTTP proxy settings for every planned client BEFORE writing anything.
+    for plan in plans {
+        let cfg_env: Option<std.json.Value> = if plan.target == "claude" { plan.claude_env.clone() } else { .None }
+        if validate_runtime_proxy_for_client(plan.target.clone(), opts.base_url.clone(), cfg_env) is .Err(e) {
+            return .Err(e)
+        }
+    }
+
+    // Write recovery journal with recoverable_sha256 populated BEFORE writing config files.
+    for plan in plans {
+        kiro_core.json_obj_set(mut clients_obj, plan.target.clone(), snapshot_to_json(plan.snapshot.clone()))
+    }
+    kiro_core.json_obj_set(mut journal, "clients", clients_obj.clone())
+    if save_setup_journal(journal_path.clone(), journal.clone()) is .Err(e) {
+        return .Err(e)
+    }
+
+    // Commit each planned client config with mode 0600.
+    for plan in plans {
+        if write_file_mode_atomic(plan.snapshot.path.clone(), plan.content.clone(), 384u32) is .Err(e) {
+            return .Err(e)
+        }
+    }
+
+    // Clear recoverable_sha256 after all writes succeeded and save final journal.
+    for plan in plans {
+        let finalized = plan.snapshot.clone()
+        finalized.recoverable_sha256 = []
+        kiro_core.json_obj_set(mut clients_obj, plan.target.clone(), snapshot_to_json(finalized))
+    }
+    kiro_core.json_obj_set(mut journal, "clients", move clients_obj)
+    if save_setup_journal(journal_path, journal) is .Err(e) {
+        return .Err(e)
+    }
+
+    cli_stdout("Client configuration installed. No inference request was made.")
+    cli_stdout("Run `kirolb client status` to inspect it or `kirolb client restore` to undo it.")
+    for target in targets {
+        if target == "codex" {
+            cli_stdout("Start Codex 0.134.0 or later with `codex --profile kirolb` and ${opts.key_env} set in its environment.")
+        } else if target == "claude" {
+            cli_stdout("Start Claude Code with `claude`; use `/status` to confirm routing.")
+        }
+    }
+    .Ok(())
+}
+
+priv fn run_client_diagnose_cmd(opts: ClientCliOpts) -> Result<(), str> needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    kiro_crypto.Native,
+    std.sys.Clock,
+} {
+    let key = match resolve_client_api_key(opts.clone()) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    let count = match diagnose_gateway(opts.base_url, key) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    cli_stdout("Gateway is healthy; authentication succeeded; discovered $count model(s).")
+    cli_stdout("Diagnostic complete. No inference request was made.")
+    .Ok(())
+}
+
+priv fn run_client_status_cmd(targets: Vec<str>) -> Result<(), str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    kiro_crypto.Native,
+} {
+    let journal_path = match state_journal_path() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let journal = match load_setup_journal(journal_path) {
+        .Ok(j) => j,
+        .Err(e) => return .Err(e),
+    }
+    let clients_obj = kiro_core.json_get(journal, "clients") ?? kiro_core.json_empty_obj()
+    for target in targets {
+        let expected_path = match target_config_path(target.clone()) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match kiro_core.json_get(clients_obj.clone(), target.clone()) {
+            .None => cli_stdout("$target: not managed"),
+            .Some(snap_val) => {
+                let snap = match snapshot_from_json(snap_val) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                if snap.path != expected_path {
+                    return .Err("$target restoration state does not match the current configuration directory")
+                }
+                let (cur_opt, cur_mode) = match inspect_file_if_exists(snap.path.clone()) {
+                    .Ok(r) => r,
+                    .Err(e) => return .Err(e),
+                }
+                let cur_hash: Option<str> = match cur_opt {
+                    .Some(txt) => match sha256_text(txt) {
+                        .Ok(h) => .Some(h),
+                        .Err(e) => return .Err(e),
+                    },
+                    .None => .None,
+                }
+                let state_str = match cur_hash.clone() {
+                    .Some(h) if snapshot_matches_installed(snap.clone(), h, cur_mode) => "installed",
+                    _ => if snapshot_accepts(snap.clone(), cur_hash, cur_mode) {
+                        "recovery pending"
+                    } else {
+                        "modified (restore blocked)"
+                    },
+                }
+                cli_stdout("$target: $state_str at ${snap.path}")
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn run_client_restore_cmd(targets: Vec<str>) -> Result<(), str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    kiro_crypto.Native,
+} {
+    if !std.os.linux() {
+        return .Err("automatic client setup and restore are supported only on Linux; diagnose and status remain available")
+    }
+    let journal_path = match state_journal_path() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let journal = match load_setup_journal(journal_path.clone()) {
+        .Ok(j) => j,
+        .Err(e) => return .Err(e),
+    }
+    let clients_obj = kiro_core.json_get(journal.clone(), "clients") ?? kiro_core.json_empty_obj()
+
+    let planned = Vec.new<(str, ClientSnapshot, bool)>()
+    for target in targets {
+        let expected_path = match target_config_path(target.clone()) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        let snap_val = match kiro_core.json_get(clients_obj.clone(), target.clone()) {
+            .Some(v) => v,
+            .None => {
+                cli_stdout("$target: nothing to restore")
+                continue
+            },
+        }
+        let snap = match snapshot_from_json(snap_val) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        if snap.path != expected_path {
+            return .Err("$target restoration state does not match the current configuration directory")
+        }
+        let (cur_opt, cur_mode) = match inspect_file_if_exists(snap.path.clone()) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        let cur_hash: Option<str> = match cur_opt.clone() {
+            .Some(txt) => match sha256_text(txt) {
+                .Ok(h) => .Some(h),
+                .Err(e) => return .Err(e),
+            },
+            .None => .None,
+        }
+        if !snapshot_accepts(snap.clone(), cur_hash, cur_mode) {
+            return .Err("$target configuration changed after setup; refusing destructive restore")
+        }
+        planned.push((target.clone(), snap, cur_opt.is_some()))
+    }
+
+    for (target, snap, file_exists) in planned {
+        match snap.original {
+            .Some(orig) => {
+                let restore_mode = snap.original_mode ?? 384u32
+                if write_file_mode_atomic(snap.path.clone(), orig, restore_mode) is .Err(e) {
+                    return .Err(e)
+                }
+            },
+            .None if file_exists => {
+                let rm_res: Result<(), str> = try {
+                    std.sys.Fs.remove(snap.path.clone())?
+                    .Ok(())
+                } catch {
+                    e => .Err("cannot remove ${snap.path} (${e.kind})")
+                }
+                if rm_res is .Err(e) { return .Err(e) }
+            },
+            .None => {},
+        }
+        kiro_core.json_obj_remove(mut clients_obj, target.clone())
+        cli_stdout("$target: restored")
+    }
+
+    kiro_core.json_obj_set(mut journal, "clients", move clients_obj)
+    save_setup_journal(journal_path, journal)
+}
+
+// ----- Public CLI Entrypoint ----------------------------------------------------------------
+
+/// Entrypoint for `kirolb client <setup|diagnose|status|restore>` (receives subcommand args after `client`).
+pub fn run_client_cli(args: [str]) -> i32 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    kiro_crypto.Native,
+    std.sys.Clock,
+} {
+    if args.is_empty() {
+        print_client_help()
+        cli_stderr("Client setup failed: missing client command")
+        return 1i32
+    }
+    let cmd = args[0u64]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        print_client_help()
+        return 0i32
+    }
+    let res: Result<(), str> = if cmd == "setup" {
+        match parse_client_opts(args, 1u64) {
+            .Ok(opts) => run_client_setup_cmd(opts),
+            .Err(e) => .Err(e),
+        }
+    } else if cmd == "diagnose" {
+        match parse_client_opts(args, 1u64) {
+            .Ok(opts) => run_client_diagnose_cmd(opts),
+            .Err(e) => .Err(e),
+        }
+    } else if cmd == "status" {
+        match parse_clients_only(args, 1u64) {
+            .Ok(targets) => run_client_status_cmd(targets),
+            .Err(e) => .Err(e),
+        }
+    } else if cmd == "restore" {
+        match parse_clients_only(args, 1u64) {
+            .Ok(targets) => run_client_restore_cmd(targets),
+            .Err(e) => .Err(e),
+        }
+    } else {
+        .Err("unknown client command '$cmd'")
+    }
+    match res {
+        .Ok(()) => 0i32,
+        .Err(err) => {
+            cli_stderr("Client setup failed: $err")
+            1i32
+        },
+    }
+}
+
+// ----- Unit Tests ---------------------------------------------------------------------------
+
+test "client_setup_url_proxy_and_config_patching" {
+    provide { kiro_crypto.Native, std.sys.Host } {
+        assert(normalize_client_base_url("http://127.0.0.1:8000/") == .Ok("http://127.0.0.1:8000"))
+        assert(normalize_client_base_url("http://localhost:8000/v1/") == .Ok("http://localhost:8000"))
+        assert(normalize_client_base_url("https://proxy.example.com/v1") == .Ok("https://proxy.example.com"))
+        assert(normalize_client_base_url("http://proxy.example.com").is_err())
+        assert(normalize_client_base_url("https://user:pass@proxy.example.com").is_err())
+        assert(normalize_client_base_url("https://proxy.example.com/api").is_err())
+
+        // Strict NO_PROXY exact host match (rejects "*" and "host:port").
+        assert(no_proxy_covers("localhost", "localhost,127.0.0.1"))
+        assert(no_proxy_covers("127.0.0.1", "localhost, 127.0.0.1"))
+        assert(!no_proxy_covers("127.0.0.1", "*"))
+        assert(!no_proxy_covers("127.0.0.1", "127.0.0.1:8000"))
+        assert(!no_proxy_covers("127.0.0.1", "example.com"))
+        assert(validate_client_runtime_proxy("http://127.0.0.1:8000", .Some("http://corp:8080"), .None).is_err())
+        assert(validate_client_runtime_proxy("http://127.0.0.1:8000", .Some("http://corp:8080"), .Some("*")).is_err())
+        assert(validate_client_runtime_proxy("http://127.0.0.1:8000", .Some("http://corp:8080"), .Some("127.0.0.1")).is_ok())
+
+        let codex = generate_codex_config("http://127.0.0.1:8000", "KIROLB_API_KEY", CLIENT_DEFAULT_MODEL)
+        assert(kiro_core.str_contains(codex.clone(), "model = \"claude-sonnet-4.6\""))
+        assert(kiro_core.str_contains(codex.clone(), "web_search = \"disabled\""))
+        assert(kiro_core.str_contains(codex.clone(), "base_url = \"http://127.0.0.1:8000/v1\""))
+        assert(kiro_core.str_contains(codex.clone(), "env_key = \"KIROLB_API_KEY\""))
+        assert(kiro_core.str_contains(codex.clone(), "env_key_instructions = \"Set KIROLB_API_KEY to a kiro-lb API key\""))
+        assert(kiro_core.str_contains(codex.clone(), "wire_api = \"responses\""))
+        assert(kiro_core.str_contains(codex.clone(), "requires_openai_auth = false"))
+        assert(kiro_core.str_contains(codex.clone(), "supports_websockets = false"))
+        assert(kiro_core.str_contains(codex, "supports_standalone_web_search = false"))
+
+        let existing = kiro_core.json_empty_obj()
+        let env = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut env, "ANTHROPIC_API_KEY", kiro_core.json_str("sk-old"))
+        kiro_core.json_obj_set(mut env, "CLAUDE_CODE_USE_BEDROCK", kiro_core.json_str("1"))
+        kiro_core.json_obj_set(mut env, "ANTHROPIC_CUSTOM_HEADERS", kiro_core.json_str("Authorization: Bearer stale\nX-Custom: keep"))
+        kiro_core.json_obj_set(mut env, "UNRELATED", kiro_core.json_str("stay"))
+        kiro_core.json_obj_set(mut existing, "env", move env)
+        kiro_core.json_obj_set(mut existing, "theme", kiro_core.json_str("dark"))
+
+        let patched = match patch_claude_config(existing, "http://127.0.0.1:8000", "kiro-key-123", .None) {
+            .Ok(v) => v,
+            .Err(_) => kiro_core.json_null(),
+        }
+        assert(kiro_core.json_get_str(patched.clone(), "theme") == .Some("dark"))
+        let penv = kiro_core.json_get(patched, "env") ?? kiro_core.json_null()
+        assert(kiro_core.json_get_str(penv.clone(), "ANTHROPIC_BASE_URL") == .Some("http://127.0.0.1:8000"))
+        assert(kiro_core.json_get_str(penv.clone(), "ANTHROPIC_AUTH_TOKEN") == .Some("kiro-key-123"))
+        assert(kiro_core.json_get_str(penv.clone(), "ANTHROPIC_API_KEY") == .Some(""))
+        assert(kiro_core.json_get_str(penv.clone(), "CLAUDE_CODE_USE_BEDROCK") == .Some(""))
+        assert(kiro_core.json_get_str(penv.clone(), "CLAUDE_CODE_USE_VERTEX") == .Some(""))
+        assert(kiro_core.json_get_str(penv.clone(), "CLAUDE_CODE_USE_FOUNDRY") == .Some(""))
+        assert(kiro_core.json_get_str(penv.clone(), "ANTHROPIC_CUSTOM_HEADERS") == .Some("X-Custom: keep"))
+        assert(kiro_core.json_get_str(penv, "UNRELATED") == .Some("stay"))
+
+        // Option validation: mutual exclusion and invalid env/model.
+        let bad_combo: Vec<str> = ["--api-key-stdin", "--api-key-env", "CUSTOM_KEY"]
+        assert(parse_client_opts(bad_combo.view_of(), 0u64).is_err())
+        let bad_env: Vec<str> = ["--api-key-env", "BAD-KEY"]
+        assert(parse_client_opts(bad_env.view_of(), 0u64).is_err())
+        let bad_model: Vec<str> = ["--model", "bad\nmodel"]
+        assert(parse_client_opts(bad_model.view_of(), 0u64).is_err())
+    }
+}

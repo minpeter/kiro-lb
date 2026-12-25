@@ -1,0 +1,623 @@
+/// Chat Completions SSE to OpenAI Responses API item-centered SSE sequence (`src/stream_responses.rs`).
+/// Translates serialized chat chunks so the chat stream validator stays intact.
+/// When `shape.response_format_json` is true, message text is buffered and emitted once
+/// with any markdown code fence stripped while reasoning still streams live.
+namespace kiro_proto
+
+priv fn sr_validate_accumulated_tool_call(call: std.json.Value) -> Result<(), str> {
+    if kiro_core.json_get(call.clone(), "_parse_error") is .Some(v) && !v.is_null() {
+        return Result.Err(MALFORMED_TOOL_INPUT)
+    }
+    let raw = match kiro_core.json_pointer(call, "/function/arguments") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if kiro_core.str_trim(raw).is_empty() {
+        return Result.Ok(())
+    }
+    let parsed = match json_parse_opt(raw) {
+        .Some(v) => v,
+        .None => return Result.Err(MALFORMED_TOOL_INPUT),
+    }
+    if !parsed.is_object() {
+        return Result.Err(MALFORMED_TOOL_INPUT)
+    }
+    Result.Ok(())
+}
+
+/// Returns a Responses API SSE keepalive comment frame (`": keepalive\n\n"`).
+pub fn responses_keepalive_sse() -> str {
+    ": keepalive\n\n"
+}
+
+/// Formats a Responses API SSE event frame (`event: <type>\ndata: <json>\n\n`),
+/// injecting `"type": event` into the JSON object payload.
+pub fn responses_sse(event: str, payload: std.json.Value) -> str {
+    let body = json_obj1("type", kiro_core.json_str(event.clone()))
+    if payload.is_object() {
+        let ks = json_obj_keys(payload.clone())
+        for i in 0u64..ks.len() {
+            let k = ks[i]
+            if kiro_core.json_get(payload.clone(), k) is .Some(v) {
+                kiro_core.json_obj_set(mut body, k, move v)
+            }
+        }
+    }
+    let enc = body.encode()
+    "event: $event\ndata: $enc\n\n"
+}
+
+/// Pure incremental state machine translating OpenAI Chat Completions SSE chunks
+/// into Responses API SSE frames.
+pub struct ResponsesStreamState {
+    pub model: str,
+    pub response_id: str,
+    pub created_at: i64,
+    pub shape: ResponsesShape,
+    pub failed: bool,
+    pub error: Option<str>,
+    priv seq: i64,
+    priv started: bool,
+    priv message_id: str,
+    priv reasoning_id: str,
+    priv text_parts: str,
+    priv reasoning_parts: str,
+    priv tool_calls: std.Map<u64, std.json.Value>,
+    priv usage: Option<std.json.Value>,
+    priv finish_reason: Option<str>,
+    priv reasoning_open: bool,
+    priv message_open: bool,
+    priv next_index: i64,
+    priv reasoning_index: i64,
+    priv message_index: i64,
+    priv buffer: str,
+}
+
+pub fn ResponsesStreamState.new(
+    model: str,
+    response_id: str,
+    created_at: i64,
+    shape: ResponsesShape,
+) -> ResponsesStreamState {
+    ResponsesStreamState {
+        model: model.clone(),
+        response_id: response_id.clone(),
+        created_at,
+        shape: shape.clone(),
+        failed: false,
+        error: .None,
+        seq: -1i64,
+        started: false,
+        message_id: "msg_$response_id",
+        reasoning_id: "rs_$response_id",
+        text_parts: "",
+        reasoning_parts: "",
+        tool_calls: std.Map.new<u64, std.json.Value>(),
+        usage: .None,
+        finish_reason: .None,
+        reasoning_open: false,
+        message_open: false,
+        next_index: 0i64,
+        reasoning_index: 0i64,
+        message_index: 0i64,
+        buffer: "",
+    }
+}
+
+priv fn sr_next_seq(mut s: ResponsesStreamState) -> i64 {
+    s.seq += 1i64
+    s.seq
+}
+
+/// Emits `response.created` and `response.in_progress`.
+pub fn ResponsesStreamState.start(mut s: ResponsesStreamState) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.started {
+        return out
+    }
+    s.started = true
+    let env1 = responses_envelope(
+        s.response_id.clone(),
+        s.model.clone(),
+        "in_progress",
+        Vec.new<std.json.Value>(),
+        .None,
+        s.created_at,
+        kiro_core.json_null(),
+    )
+    out.push(responses_sse(
+        "response.created",
+        json_obj2("sequence_number", kiro_core.json_i64(sr_next_seq(mut s)), "response", move env1),
+    ))
+    let env2 = responses_envelope(
+        s.response_id.clone(),
+        s.model.clone(),
+        "in_progress",
+        Vec.new<std.json.Value>(),
+        .None,
+        s.created_at,
+        kiro_core.json_null(),
+    )
+    out.push(responses_sse(
+        "response.in_progress",
+        json_obj2("sequence_number", kiro_core.json_i64(sr_next_seq(mut s)), "response", move env2),
+    ))
+    out
+}
+
+/// Emits a terminal `response.failed` SSE frame and marks the stream failed
+/// (matching `src/stream_responses.rs:64-73`).
+pub fn ResponsesStreamState.push_error(
+    mut s: ResponsesStreamState,
+    code: str,
+    message: str,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.failed {
+        return out
+    }
+    if !s.started {
+        let init = s.start()
+        for i in 0u64..init.len() { out.push(init[i].clone()) }
+    }
+    let err_obj = json_obj2(
+        "code", kiro_core.json_str(code.clone()),
+        "message", kiro_core.json_str(message.clone()),
+    )
+    let env = responses_envelope(
+        s.response_id.clone(),
+        s.model.clone(),
+        "failed",
+        Vec.new<std.json.Value>(),
+        .None,
+        s.created_at,
+        move err_obj,
+    )
+    out.push(responses_sse(
+        "response.failed",
+        json_obj2("sequence_number", kiro_core.json_i64(sr_next_seq(mut s)), "response", move env),
+    ))
+    s.failed = true
+    s.error = .Some("$code: $message")
+    out
+}
+
+/// Feeds an upstream Chat Completions SSE chunk into the Responses translator.
+pub fn ResponsesStreamState.push_chat_sse(mut s: ResponsesStreamState, chunk: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.failed {
+        return out
+    }
+    if !s.started {
+        let init = s.start()
+        for i in 0u64..init.len() { out.push(init[i].clone()) }
+    }
+    s.buffer.push(chunk)
+    loop {
+        let pos = match kiro_core.find_substr(s.buffer.clone(), "\n\n") {
+            .Some(p) => p,
+            .None => break,
+        }
+        let block = s.buffer[0u64..(pos + 2u64)].clone()
+        s.buffer = s.buffer[(pos + 2u64)..s.buffer.len()].clone()
+        let lines = str_lines(block)
+        for li in 0u64..lines.len() {
+            let line = kiro_core.str_trim(lines[li].clone())
+            let body = match kiro_core.strip_prefix(line, "data:") {
+                .Some(rest) => kiro_core.str_trim(rest),
+                .None => continue,
+            }
+            if body.is_empty() || body == "[DONE]" {
+                continue
+            }
+            let payload = match json_parse_opt(body) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if kiro_core.json_get(payload.clone(), "usage") is .Some(u) && !u.is_null() {
+                s.usage = .Some(u)
+            }
+            let choices = match kiro_core.json_get(payload, "choices") {
+                .Some(c) if c.is_array() => json_list_items(c),
+                _ => Vec.new<std.json.Value>(),
+            }
+            for ci in 0u64..choices.len() {
+                let choice = choices[ci].clone()
+                let delta = kiro_core.json_get(choice.clone(), "delta") ?? kiro_core.json_empty_obj()
+                let reasoning_opt: Option<str> = match kiro_core.json_get_str(delta.clone(), "reasoning") {
+                    .Some(r) if !r.is_empty() => .Some(r),
+                    _ => match kiro_core.json_get_str(delta.clone(), "reasoning_content") {
+                        .Some(r) if !r.is_empty() => .Some(r),
+                        _ => .None,
+                    },
+                }
+                if reasoning_opt is .Some(r) {
+                    if !s.reasoning_open {
+                        s.reasoning_open = true
+                        s.reasoning_index = s.next_index
+                        s.next_index += 1i64
+                        let item = json_obj3(
+                            "id", kiro_core.json_str(s.reasoning_id.clone()),
+                            "type", kiro_core.json_str("reasoning"),
+                            "summary", kiro_core.json_empty_list(),
+                        )
+                        out.push(responses_sse(
+                            "response.output_item.added",
+                            json_obj3(
+                                "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)),
+                                "output_index", kiro_core.json_i64(s.reasoning_index),
+                                "item", move item,
+                            ),
+                        ))
+                        let part = json_obj2(
+                            "type", kiro_core.json_str("summary_text"),
+                            "text", kiro_core.json_str(""),
+                        )
+                        let p_ev = kiro_core.json_empty_obj()
+                        kiro_core.json_obj_set(mut p_ev, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+                        kiro_core.json_obj_set(mut p_ev, "item_id", kiro_core.json_str(s.reasoning_id.clone()))
+                        kiro_core.json_obj_set(mut p_ev, "output_index", kiro_core.json_i64(s.reasoning_index))
+                        kiro_core.json_obj_set(mut p_ev, "summary_index", kiro_core.json_i64(0i64))
+                        kiro_core.json_obj_set(mut p_ev, "part", move part)
+                        out.push(responses_sse("response.reasoning_summary_part.added", p_ev))
+                    }
+                    s.reasoning_parts.push(r)
+                    let d_ev = kiro_core.json_empty_obj()
+                    kiro_core.json_obj_set(mut d_ev, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+                    kiro_core.json_obj_set(mut d_ev, "item_id", kiro_core.json_str(s.reasoning_id.clone()))
+                    kiro_core.json_obj_set(mut d_ev, "output_index", kiro_core.json_i64(s.reasoning_index))
+                    kiro_core.json_obj_set(mut d_ev, "summary_index", kiro_core.json_i64(0i64))
+                    kiro_core.json_obj_set(mut d_ev, "delta", kiro_core.json_str(r))
+                    out.push(responses_sse("response.reasoning_summary_text.delta", d_ev))
+                }
+
+                if kiro_core.json_get_str(delta.clone(), "content") is .Some(c) && !c.is_empty() {
+                    if s.shape.response_format_json {
+                        s.text_parts.push(c)
+                    } else {
+                        if s.reasoning_open {
+                            s.reasoning_open = false
+                            let rdone = kiro_core.json_empty_obj()
+                            kiro_core.json_obj_set(mut rdone, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+                            kiro_core.json_obj_set(mut rdone, "item_id", kiro_core.json_str(s.reasoning_id.clone()))
+                            kiro_core.json_obj_set(mut rdone, "output_index", kiro_core.json_i64(s.reasoning_index))
+                            kiro_core.json_obj_set(mut rdone, "summary_index", kiro_core.json_i64(0i64))
+                            kiro_core.json_obj_set(mut rdone, "text", kiro_core.json_str(s.reasoning_parts.clone()))
+                            out.push(responses_sse("response.reasoning_summary_text.done", rdone))
+                            out.push(responses_sse(
+                                "response.output_item.done",
+                                json_obj3(
+                                    "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)),
+                                    "output_index", kiro_core.json_i64(s.reasoning_index),
+                                    "item", responses_reasoning_item(s.reasoning_parts.clone(), s.reasoning_id.clone()),
+                                ),
+                            ))
+                        }
+                        if !s.message_open {
+                            s.message_open = true
+                            s.message_index = s.next_index
+                            s.next_index += 1i64
+                            let m_item = kiro_core.json_empty_obj()
+                            kiro_core.json_obj_set(mut m_item, "id", kiro_core.json_str(s.message_id.clone()))
+                            kiro_core.json_obj_set(mut m_item, "type", kiro_core.json_str("message"))
+                            kiro_core.json_obj_set(mut m_item, "role", kiro_core.json_str("assistant"))
+                            kiro_core.json_obj_set(mut m_item, "status", kiro_core.json_str("in_progress"))
+                            kiro_core.json_obj_set(mut m_item, "content", kiro_core.json_empty_list())
+                            out.push(responses_sse(
+                                "response.output_item.added",
+                                json_obj3(
+                                    "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)),
+                                    "output_index", kiro_core.json_i64(s.message_index),
+                                    "item", move m_item,
+                                ),
+                            ))
+                            let part = json_obj3(
+                                "type", kiro_core.json_str("output_text"),
+                                "text", kiro_core.json_str(""),
+                                "annotations", kiro_core.json_empty_list(),
+                            )
+                            let cp_ev = kiro_core.json_empty_obj()
+                            kiro_core.json_obj_set(mut cp_ev, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+                            kiro_core.json_obj_set(mut cp_ev, "item_id", kiro_core.json_str(s.message_id.clone()))
+                            kiro_core.json_obj_set(mut cp_ev, "output_index", kiro_core.json_i64(s.message_index))
+                            kiro_core.json_obj_set(mut cp_ev, "content_index", kiro_core.json_i64(0i64))
+                            kiro_core.json_obj_set(mut cp_ev, "part", move part)
+                            out.push(responses_sse("response.content_part.added", cp_ev))
+                        }
+                        s.text_parts.push(c)
+                        let td_ev = kiro_core.json_empty_obj()
+                        kiro_core.json_obj_set(mut td_ev, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+                        kiro_core.json_obj_set(mut td_ev, "item_id", kiro_core.json_str(s.message_id.clone()))
+                        kiro_core.json_obj_set(mut td_ev, "output_index", kiro_core.json_i64(s.message_index))
+                        kiro_core.json_obj_set(mut td_ev, "content_index", kiro_core.json_i64(0i64))
+                        kiro_core.json_obj_set(mut td_ev, "delta", kiro_core.json_str(c))
+                        out.push(responses_sse("response.output_text.delta", td_ev))
+                    }
+                }
+
+                if kiro_core.json_get(delta, "tool_calls") is .Some(tcs) && tcs.is_array() {
+                    let items = json_list_items(tcs)
+                    for j in 0u64..items.len() {
+                        let tc = items[j].clone()
+                        if tc.is_object() {
+                            merge_tool_call_delta(mut s.tool_calls, tc)
+                        }
+                    }
+                }
+                if kiro_core.json_get_str(choice, "finish_reason") is .Some(f) && !f.is_empty() {
+                    s.finish_reason = .Some(f)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Finalizes the Responses SSE stream: flushes reasoning, emits buffered JSON text with fences stripped,
+/// validates and emits tool call items (restoring local name/namespace and unwrapping `custom_tool_call`),
+/// and emits `response.completed`, `response.incomplete`, or `response.failed`.
+pub fn ResponsesStreamState.finish(mut s: ResponsesStreamState) -> Vec<str> needs { kiro_crypto.Native } {
+    let out = Vec.new<str>()
+    if s.failed {
+        return out
+    }
+    if !s.started {
+        let init = s.start()
+        for i in 0u64..init.len() { out.push(init[i].clone()) }
+    }
+    let output = Vec.new<std.json.Value>()
+
+    if s.reasoning_open {
+        s.reasoning_open = false
+        let rdone = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut rdone, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+        kiro_core.json_obj_set(mut rdone, "item_id", kiro_core.json_str(s.reasoning_id.clone()))
+        kiro_core.json_obj_set(mut rdone, "output_index", kiro_core.json_i64(s.reasoning_index))
+        kiro_core.json_obj_set(mut rdone, "summary_index", kiro_core.json_i64(0i64))
+        kiro_core.json_obj_set(mut rdone, "text", kiro_core.json_str(s.reasoning_parts.clone()))
+        out.push(responses_sse("response.reasoning_summary_text.done", rdone))
+        out.push(responses_sse(
+            "response.output_item.done",
+            json_obj3(
+                "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)),
+                "output_index", kiro_core.json_i64(s.reasoning_index),
+                "item", responses_reasoning_item(s.reasoning_parts.clone(), s.reasoning_id.clone()),
+            ),
+        ))
+    }
+    if !s.reasoning_parts.is_empty() {
+        output.push(responses_reasoning_item(s.reasoning_parts.clone(), s.reasoning_id.clone()))
+    }
+
+    // Structured JSON output is buffered and emitted once without any outer markdown code fence.
+    if s.shape.response_format_json && !s.text_parts.is_empty() {
+        s.text_parts = strip_json_code_fence(s.text_parts.clone())
+        s.message_open = true
+        s.message_index = s.next_index
+        let m_item = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut m_item, "id", kiro_core.json_str(s.message_id.clone()))
+        kiro_core.json_obj_set(mut m_item, "type", kiro_core.json_str("message"))
+        kiro_core.json_obj_set(mut m_item, "role", kiro_core.json_str("assistant"))
+        kiro_core.json_obj_set(mut m_item, "status", kiro_core.json_str("in_progress"))
+        kiro_core.json_obj_set(mut m_item, "content", kiro_core.json_empty_list())
+        out.push(responses_sse(
+            "response.output_item.added",
+            json_obj3(
+                "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)),
+                "output_index", kiro_core.json_i64(s.message_index),
+                "item", move m_item,
+            ),
+        ))
+        let part = json_obj3(
+            "type", kiro_core.json_str("output_text"),
+            "text", kiro_core.json_str(""),
+            "annotations", kiro_core.json_empty_list(),
+        )
+        let cp_ev = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut cp_ev, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+        kiro_core.json_obj_set(mut cp_ev, "item_id", kiro_core.json_str(s.message_id.clone()))
+        kiro_core.json_obj_set(mut cp_ev, "output_index", kiro_core.json_i64(s.message_index))
+        kiro_core.json_obj_set(mut cp_ev, "content_index", kiro_core.json_i64(0i64))
+        kiro_core.json_obj_set(mut cp_ev, "part", move part)
+        out.push(responses_sse("response.content_part.added", cp_ev))
+
+        let td_ev = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut td_ev, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+        kiro_core.json_obj_set(mut td_ev, "item_id", kiro_core.json_str(s.message_id.clone()))
+        kiro_core.json_obj_set(mut td_ev, "output_index", kiro_core.json_i64(s.message_index))
+        kiro_core.json_obj_set(mut td_ev, "content_index", kiro_core.json_i64(0i64))
+        kiro_core.json_obj_set(mut td_ev, "delta", kiro_core.json_str(s.text_parts.clone()))
+        out.push(responses_sse("response.output_text.delta", td_ev))
+    }
+
+    if s.message_open {
+        let tdone = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut tdone, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+        kiro_core.json_obj_set(mut tdone, "item_id", kiro_core.json_str(s.message_id.clone()))
+        kiro_core.json_obj_set(mut tdone, "output_index", kiro_core.json_i64(s.message_index))
+        kiro_core.json_obj_set(mut tdone, "content_index", kiro_core.json_i64(0i64))
+        kiro_core.json_obj_set(mut tdone, "text", kiro_core.json_str(s.text_parts.clone()))
+        out.push(responses_sse("response.output_text.done", tdone))
+
+        let cpart = json_obj3(
+            "type", kiro_core.json_str("output_text"),
+            "text", kiro_core.json_str(s.text_parts.clone()),
+            "annotations", kiro_core.json_empty_list(),
+        )
+        let cpdone = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut cpdone, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+        kiro_core.json_obj_set(mut cpdone, "item_id", kiro_core.json_str(s.message_id.clone()))
+        kiro_core.json_obj_set(mut cpdone, "output_index", kiro_core.json_i64(s.message_index))
+        kiro_core.json_obj_set(mut cpdone, "content_index", kiro_core.json_i64(0i64))
+        kiro_core.json_obj_set(mut cpdone, "part", move cpart)
+        out.push(responses_sse("response.content_part.done", cpdone))
+
+        let msg_item = responses_message_item(s.text_parts.clone(), s.message_id.clone(), "completed")
+        out.push(responses_sse(
+            "response.output_item.done",
+            json_obj3(
+                "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)),
+                "output_index", kiro_core.json_i64(s.message_index),
+                "item", msg_item.clone(),
+            ),
+        ))
+        output.push(move msg_item)
+    }
+
+    let ks_view = s.tool_calls.keys_view()
+    let ks = Vec.with_capacity<u64>(ks_view.len())
+    for i in 0u64..ks_view.len() { ks.push(ks_view[i]) }
+    sort_u64s(mut ks)
+
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if s.tool_calls.index_of_opt(k) is .Some(pos) {
+            let call = s.tool_calls.values_view()[pos].clone()
+            if sr_validate_accumulated_tool_call(call) is .Err(_) {
+                let fail_frames = s.push_error("server_error", "Internal server error")
+                for fi in 0u64..fail_frames.len() { out.push(fail_frames[fi].clone()) }
+                return out
+            }
+        }
+    }
+
+    let base = output.len().to_i64()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        let call = match s.tool_calls.index_of_opt(k) {
+            .Some(pos) => s.tool_calls.values_view()[pos].clone(),
+            .None => continue,
+        }
+        let idx = base + i.to_i64()
+        let fc_num = u64_to_str(i + 1u64)
+        let fc_id = "fc_${s.response_id}_$fc_num"
+        let item = responses_output_item_for(call, fc_id, s.shape.tool_map.clone())
+        let freeform_call = kiro_core.json_get_str(item.clone(), "type") == .Some("custom_tool_call")
+        let field = if freeform_call { "input" } else { "arguments" }
+        let delta_event = if freeform_call {
+            "response.custom_tool_call_input.delta"
+        } else {
+            "response.function_call_arguments.delta"
+        }
+        let done_event = if freeform_call {
+            "response.custom_tool_call_input.done"
+        } else {
+            "response.function_call_arguments.done"
+        }
+        let added = item.clone()
+        kiro_core.json_obj_set(mut added, "status", kiro_core.json_str("in_progress"))
+        kiro_core.json_obj_set(mut added, field, kiro_core.json_str(""))
+        out.push(responses_sse(
+            "response.output_item.added",
+            json_obj3(
+                "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)),
+                "output_index", kiro_core.json_i64(idx),
+                "item", move added,
+            ),
+        ))
+
+        let item_id = kiro_core.json_get(item.clone(), "id") ?? kiro_core.json_null()
+        let call_id = kiro_core.json_get(item.clone(), "call_id") ?? kiro_core.json_null()
+        let field_val = kiro_core.json_get(item.clone(), field) ?? kiro_core.json_str("")
+
+        let d_ev = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut d_ev, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+        kiro_core.json_obj_set(mut d_ev, "item_id", item_id.clone())
+        kiro_core.json_obj_set(mut d_ev, "call_id", call_id.clone())
+        kiro_core.json_obj_set(mut d_ev, "output_index", kiro_core.json_i64(idx))
+        kiro_core.json_obj_set(mut d_ev, "delta", field_val.clone())
+        out.push(responses_sse(delta_event, d_ev))
+
+        let done_ev = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut done_ev, "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)))
+        kiro_core.json_obj_set(mut done_ev, "item_id", move item_id)
+        kiro_core.json_obj_set(mut done_ev, "call_id", move call_id)
+        kiro_core.json_obj_set(mut done_ev, "output_index", kiro_core.json_i64(idx))
+        kiro_core.json_obj_set(mut done_ev, field, move field_val)
+        out.push(responses_sse(done_event, done_ev))
+
+        out.push(responses_sse(
+            "response.output_item.done",
+            json_obj3(
+                "sequence_number", kiro_core.json_i64(sr_next_seq(mut s)),
+                "output_index", kiro_core.json_i64(idx),
+                "item", item.clone(),
+            ),
+        ))
+        output.push(move item)
+    }
+
+    if s.finish_reason == .Some("length") {
+        let env = responses_envelope(
+            s.response_id.clone(),
+            s.model.clone(),
+            "incomplete",
+            move output,
+            .Some(responses_usage_block(s.usage.clone())),
+            s.created_at,
+            kiro_core.json_null(),
+        )
+        kiro_core.json_obj_set(
+            mut env,
+            "incomplete_details",
+            json_obj1("reason", kiro_core.json_str("max_output_tokens")),
+        )
+        out.push(responses_sse(
+            "response.incomplete",
+            json_obj2("sequence_number", kiro_core.json_i64(sr_next_seq(mut s)), "response", move env),
+        ))
+        return out
+    }
+
+    let env = responses_envelope(
+        s.response_id.clone(),
+        s.model.clone(),
+        "completed",
+        move output,
+        .Some(responses_usage_block(s.usage.clone())),
+        s.created_at,
+        kiro_core.json_null(),
+    )
+    out.push(responses_sse(
+        "response.completed",
+        json_obj2("sequence_number", kiro_core.json_i64(sr_next_seq(mut s)), "response", move env),
+    ))
+    out
+}
+
+/// Collects a slice of `KiroEvent`s into a non-streaming Responses API JSON object
+/// via the OpenAI chat completion facade (inheriting tool validation, fence stripping,
+/// namespace restoration, and freeform tool unwrapping).
+pub fn collect_responses(
+    events: [KiroEvent],
+    model: str,
+    response_id: str,
+    created_at: i64,
+    shape: ResponsesShape,
+    input_tokens: i64,
+    max_input_tokens: u64,
+    include_reasoning: bool = true,
+    parallel_tool_calls: bool = true,
+    intercept_web_search: bool = false,
+    cut_reason: Option<str> = .None,
+) -> Result<(std.json.Value, StreamMetrics), str> needs { kiro_tiktoken.Native, kiro_crypto.Native } {
+    let strip_fence = shape.response_format_json
+    let (chat_body, metrics) = match collect_openai(
+        events,
+        model.clone(),
+        "chatcmpl_$response_id",
+        created_at,
+        input_tokens,
+        max_input_tokens,
+        include_reasoning,
+        parallel_tool_calls,
+        strip_fence,
+        intercept_web_search,
+        cut_reason,
+    ) {
+        .Ok(pair) => pair,
+        .Err(e) => return Result.Err(e),
+    }
+    let resp = chat_completion_to_responses(chat_body, model, shape, response_id, created_at)
+    Result.Ok((resp, metrics))
+}

@@ -1,0 +1,2071 @@
+/// Per-account token lifecycle (`src/auth.rs`):
+/// - Kiro Desktop Auth (`User-Agent: Kiro-CLI`) and AWS SSO OIDC refresh over audited OpenSSL `HttpPool`
+/// - Credentials from internal SQLite store, external JSON files, or kiro-cli SQLite DBs
+/// - Cross-process refresh leases so blue/green slots never refresh simultaneously
+/// - Builder ID fallback profile ARN kept strictly request-scoped (never persisted)
+namespace kiro_pool
+
+pub const REFRESH_RETRY_SECONDS: f64 = 30.0
+pub const REJECTED_REFRESH_RETRY_SECONDS: f64 = 3600.0
+pub const DEFAULT_REFRESH_LEASE_WAIT_SECONDS: f64 = 75.0
+pub const REFRESH_LEASE_TTL_SECONDS: f64 = 60.0
+pub const REFRESH_NETWORK_ERROR: str = "token refresh request failed"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AuthType {
+    KiroDesktop,
+    AwsSsoOidc,
+}
+
+@derive(std.Eq, std.Show)
+pub enum AuthSource {
+    Internal { id: str },
+    Ephemeral { id: str },
+    File { path: str },
+    Sqlite { path: str },
+}
+
+@derive(std.Eq, std.Show)
+pub enum AuthError {
+    CredentialDead { account: str, status: u16 },
+    Http { status: u16, body: str },
+    Other { message: str },
+}
+
+pub fn AuthError.describe(e: AuthError) -> str {
+    match e {
+        .CredentialDead { account, status } =>
+            "Refresh token for $account was rejected by the auth host (HTTP $status); re-login required",
+        .Http { status, body } => match refresh_error_code(body) {
+            .Some(code) => "token refresh failed with HTTP $status ($code)",
+            .None => "token refresh failed with HTTP $status",
+        },
+        .Other { message } => message.clone(),
+    }
+}
+
+/// Extracts only known OAuth/OIDC error codes so auth response bodies cannot leak credentials.
+pub fn refresh_error_code(body: str) -> Option<str> {
+    let parsed: std.json.Value = try { std.json.Value.parse(body)? } catch { _ => return .None }
+    let raw = kiro_core.json_get_str(parsed.clone(), "error")
+        ?? (kiro_core.json_get_str(parsed, "__type") ?? "")
+    if raw.is_empty() { return .None }
+    // Take substring after last '#' and before first ':'.
+    let part = raw
+    let hash_pos: Option<u64> = .None
+    let scan: u64 = 0u64
+    while scan < part.len() {
+        if part.byte(scan) == '#' { hash_pos = .Some(scan) }
+        scan += 1u64
+    }
+    if hash_pos is .Some(hp) {
+        part = part[(hp + 1u64)..part.len()].clone()
+    }
+    if kiro_core.find_substr(part, ":", 0u64) is .Some(cp) {
+        part = part[0u64..cp].clone()
+    }
+    if part == "invalid_grant" || part == "InvalidGrantException" { return .Some("invalid_grant") }
+    if part == "invalid_client" || part == "InvalidClientException" { return .Some("invalid_client") }
+    if part == "expired_token" || part == "ExpiredTokenException" { return .Some("expired_token") }
+    if part == "invalid_token" { return .Some("invalid_token") }
+    if part == "access_denied" || part == "AccessDeniedException" { return .Some("access_denied") }
+    if part == "unauthorized_client" || part == "UnauthorizedClientException" { return .Some("unauthorized_client") }
+    if part == "slow_down" || part == "SlowDownException" { return .Some("slow_down") }
+    if part == "temporarily_unavailable" { return .Some("temporarily_unavailable") }
+    if part == "server_error" || part == "InternalServerException" { return .Some("server_error") }
+    if part == "invalid_request" || part == "InvalidRequestException" { return .Some("invalid_request") }
+    if part == "invalid_scope" || part == "InvalidScopeException" { return .Some("invalid_scope") }
+    if part == "unsupported_grant_type" || part == "UnsupportedGrantTypeException" { return .Some("unsupported_grant_type") }
+    if part == "authorization_pending" || part == "AuthorizationPendingException" { return .Some("authorization_pending") }
+    .None
+}
+
+pub fn is_credential_dead_response(status: u16, body: str) -> bool {
+    if status != 400u16 && status != 401u16 && status != 403u16 {
+        return false
+    }
+    match refresh_error_code(body) {
+        .Some(code) => code == "invalid_grant"
+            || code == "invalid_client"
+            || code == "expired_token"
+            || code == "invalid_token"
+            || code == "access_denied"
+            || code == "unauthorized_client",
+        .None => status == 401u16 || status == 403u16,
+    }
+}
+
+pub fn is_transient_refresh_error(e: AuthError) -> bool {
+    match e {
+        .Http { status, body } =>
+            status >= 500u16
+                || status == 408u16
+                || status == 429u16
+                || (status == 400u16 && !is_credential_dead_response(status, body)),
+        .Other { message } => message == REFRESH_NETWORK_ERROR,
+        .CredentialDead { account: _, status: _ } => false,
+    }
+}
+
+/// Parses an ISO-8601 UTC/offset timestamp (`YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM]`) into Unix epoch seconds.
+pub fn epoch_from_iso(value: str) -> Option<f64> {
+    let s = kiro_core.str_trim(value)
+    if s.is_empty() { return .None }
+    if kiro_core.strip_suffix(s, "Z") is .Some(base) {
+        s = "$base+00:00"
+    } else if kiro_core.strip_suffix(s, "z") is .Some(base) {
+        s = "$base+00:00"
+    }
+    let sep_opt: Option<u64> = match kiro_core.find_substr(s, "T", 0u64) {
+        .Some(p) => .Some(p),
+        .None => match kiro_core.find_substr(s, "t", 0u64) {
+            .Some(p) => .Some(p),
+            .None => kiro_core.find_substr(s, " ", 0u64),
+        },
+    }
+    let sep = match sep_opt {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let date_part = s[0u64..sep].clone()
+    let rest = s[(sep + 1u64)..s.len()].clone()
+    let dp = kiro_core.str_split_byte(date_part, '-')
+    if dp.len() != 3u64 { return .None }
+    let year = match kiro_core.parse_i64(dp[0u64]) { .Some(v) => v, .None => return .None }
+    let month = match kiro_core.parse_i64(dp[1u64]) { .Some(v) => v, .None => return .None }
+    let day = match kiro_core.parse_i64(dp[2u64]) { .Some(v) => v, .None => return .None }
+
+    // Find timezone offset `+` or `-` in `rest`.
+    let off_pos: Option<u64> = .None
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '+' || b == '-' {
+            off_pos = .Some(i)
+            break
+        }
+    }
+    let time_part: str = match off_pos {
+        .Some(p) => rest[0u64..p].clone(),
+        .None => rest.clone(),
+    }
+    let offset_secs: i64 = match off_pos {
+        .Some(p) => {
+            let sign: i64 = if rest.byte(p) == '-' { -1i64 } else { 1i64 }
+            let o = rest[(p + 1u64)..rest.len()].clone()
+            let oh_str: str = ""
+            let om_str: str = "0"
+            match kiro_core.str_split_once_byte(o, ':') {
+                .Some((a, b)) => { oh_str = a; om_str = b },
+                .None => {
+                    if o.len() < 2u64 { return .None }
+                    oh_str = o[0u64..2u64].clone()
+                    if o.len() > 2u64 { om_str = o[2u64..o.len()].clone() }
+                },
+            }
+            let oh = match kiro_core.parse_i64(oh_str) { .Some(v) => v, .None => return .None }
+            let om = kiro_core.parse_i64(om_str) ?? 0i64
+            sign * (oh * 3600i64 + om * 60i64)
+        },
+        .None => 0i64,
+    }
+
+    let tp = kiro_core.str_split_byte(time_part, ':')
+    if tp.len() < 2u64 { return .None }
+    let hour = match kiro_core.parse_i64(tp[0u64]) { .Some(v) => v, .None => return .None }
+    let minute = match kiro_core.parse_i64(tp[1u64]) { .Some(v) => v, .None => return .None }
+    let sec_f: f64 = if tp.len() >= 3u64 {
+        // Truncate fractional digits past 6 places to match Rust behavior.
+        let sec_raw = tp[2u64].clone()
+        if kiro_core.find_substr(sec_raw, ".", 0u64) is .Some(dot) {
+            let max_end = dot + 7u64
+            if sec_raw.len() > max_end {
+                sec_raw = sec_raw[0u64..max_end].clone()
+            }
+        }
+        match kiro_core.parse_f64(sec_raw) { .Some(v) => v, .None => return .None }
+    } else {
+        0.0
+    }
+
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let mo = if month <= 2i64 { month + 9i64 } else { month - 3i64 }
+    let era = std.i64.div_floor(y, 400i64)
+    let yoe = y - era * 400i64
+    let doy = (153i64 * mo + 2i64) / 5i64 + day - 1i64
+    let days = era * 146_097i64 + yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy - 719_468i64
+    .Some((days * 86_400i64 + hour * 3600i64 + minute * 60i64 - offset_secs).to_f64() + sec_f)
+}
+
+/// Formats Unix epoch seconds into RFC 3339 / ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS[.uuuuuu]+00:00`).
+pub fn iso_from_epoch(ts: f64) -> str {
+    let secs = std.f64.floor(ts).to_i64()
+    let days = std.i64.div_floor(secs, 86_400i64)
+    let rem = std.i64.rem_floor(secs, 86_400i64)
+    let z = days + 719_468i64
+    let era = std.i64.div_floor(z, 146_097i64)
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = yoe + era * 400i64 + (if month <= 2i64 { 1i64 } else { 0i64 })
+    let micros = std.f64.round((ts - secs.to_f64()) * 1_000_000.0).to_i64()
+    let frac = if micros > 0i64 { ".${pad_digits(micros, 6u64)}" } else { "" }
+    let hh = pad_digits(rem / 3600i64, 2u64)
+    let mm = pad_digits((rem % 3600i64) / 60i64, 2u64)
+    let ss = pad_digits(rem % 60i64, 2u64)
+    "${pad_digits(year, 4u64)}-${pad_digits(month, 2u64)}-${pad_digits(day, 2u64)}T$hh:$mm:$ss$frac+00:00"
+}
+
+/// Extracts and validates the AWS region field (4th `:` component) from an ARN.
+pub fn region_from_arn(arn: str) -> Option<str> {
+    let parts = kiro_core.str_split_byte(arn, ':')
+    if parts.len() <= 3u64 { return .None }
+    let part = parts[3u64]
+    if part.is_empty() || !kiro_core.validate_region(part) {
+        return .None
+    }
+    .Some(part.clone())
+}
+
+priv struct Creds {
+    refresh_token: Option<str> = .None,
+    access_token: Option<str> = .None,
+    profile_arn: Option<str> = .None,
+    sso_region: Option<str> = .None,
+    detected_api_region: Option<str> = .None,
+    client_id: Option<str> = .None,
+    client_secret: Option<str> = .None,
+    expires_at: Option<f64> = .None,
+    bound_identity: Option<str> = .None,
+    invalid_region_type: bool = false,
+    invalid_sso_region_type: bool = false,
+    invalid_profile_arn_type: bool = false,
+}
+
+priv fn auth_stable_login_identity(c: Creds) -> Option<str> {
+    match c.bound_identity {
+        .Some(id) if !id.is_empty() && !is_legacy_profile_identity(id) => .Some(id.clone()),
+        _ => .None,
+    }
+}
+
+priv fn auth_source_fingerprint(c: Creds) -> Option<str> needs { kiro_crypto.Native } {
+    match c.refresh_token {
+        .Some(rt) if !rt.is_empty() => {
+            let h = try { kiro_crypto.sha256_hex(rt)? } catch { _ => return .None }
+            .Some("source:$h")
+        },
+        _ => .None,
+    }
+}
+
+priv fn auth_load_document_fields(mut c: Creds, data: std.json.Value) {
+    if kiro_core.json_get_str(data.clone(), "_kiroLbLoginIdentity") is .Some(v) {
+        c.bound_identity = .Some(v)
+    }
+    if kiro_core.json_get(data.clone(), "refreshToken") is .Some(v) {
+        c.refresh_token = v.as_str()
+    }
+    if kiro_core.json_get(data.clone(), "accessToken") is .Some(v) {
+        c.access_token = v.as_str()
+    }
+    if kiro_core.json_get(data.clone(), "profileArn") is .Some(v) {
+        c.profile_arn = v.as_str()
+        c.invalid_profile_arn_type = !v.is_null() && v.as_str().is_none()
+    }
+    if kiro_core.json_get(data.clone(), "region") is .Some(v) {
+        if v.is_null() {
+            c.invalid_region_type = false
+        } else {
+            match v.as_str() {
+                .Some(r) => {
+                    c.sso_region = .Some(r.clone())
+                    c.detected_api_region = .Some(r)
+                    c.invalid_region_type = false
+                },
+                .None => { c.invalid_region_type = true },
+            }
+        }
+    }
+    if kiro_core.json_get(data.clone(), "ssoRegion") is .Some(v) {
+        if v.is_null() {
+            c.invalid_sso_region_type = false
+        } else {
+            match v.as_str() {
+                .Some(r) => {
+                    c.sso_region = .Some(r)
+                    c.invalid_sso_region_type = false
+                },
+                .None => { c.invalid_sso_region_type = true },
+            }
+        }
+    }
+    if kiro_core.json_get_str(data.clone(), "clientId") is .Some(v) { c.client_id = .Some(v) }
+    if kiro_core.json_get_str(data.clone(), "clientSecret") is .Some(v) { c.client_secret = .Some(v) }
+    if kiro_core.json_get_str(data, "expiresAt") is .Some(e) {
+        if epoch_from_iso(e) is .Some(t) { c.expires_at = .Some(t) }
+    }
+}
+
+priv fn auth_load_document(mut c: Creds, data: std.json.Value, home: str) needs { std.sys.Fs } {
+    // Load SSO client registration cache FIRST so explicit `clientId`/`clientSecret`
+    // in `data` always take precedence over `clientIdHash` lookup (matching `src/auth.rs`).
+    if kiro_core.json_get_str(data.clone(), "clientIdHash") is .Some(h) && !h.is_empty() {
+        let reg_path = expand_home_with("~/.aws/sso/cache/$h.json", home)
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(reg_path)?) } catch { _ => .None }
+        if raw_opt is .Some(txt) {
+            let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(txt)?) } catch { _ => .None }
+            if parsed_opt is .Some(d) {
+                if kiro_core.json_get_str(d.clone(), "clientId") is .Some(v) { c.client_id = .Some(v) }
+                if kiro_core.json_get_str(d, "clientSecret") is .Some(v) { c.client_secret = .Some(v) }
+            }
+        }
+    }
+    auth_load_document_fields(mut c, data)
+}
+
+/// Copies an external SQLite database (plus optional `-wal` / `-shm` files) into a private
+/// temporary directory (`0700`) before opening via `kiro_sqlite.Connection.open`, ensuring
+/// external Kiro CLI databases are NEVER mutated (`chmod 0600` or `PRAGMA journal_mode=WAL`).
+priv fn auth_open_sqlite_readonly_copy(
+    expanded: str,
+) -> Option<(kiro_sqlite.Connection, str)> needs { kiro_sqlite.Native, std.sys.Fs } {
+    let is_file: bool = try {
+        let st = std.sys.Fs.stat(expanded)?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        _ => false
+    }
+    if !is_file { return .None }
+    let (pid, seq) = std.sys.Fs.temp_seed("kiro_ro_sqlite")
+    let tmp_base = if std.os.windows() { "C:/Windows/Temp" } else { "/tmp" }
+    let tmp_dir = "$tmp_base/kiro_ro_sqlite_${pid}_${seq}"
+    let mk_ok: bool = try {
+        std.sys.Fs.create_dir_mode(tmp_dir.clone(), 0o700u32)?
+        true
+    } catch {
+        _ => try {
+            std.sys.Fs.make_dir_all(tmp_dir.clone())?
+            true
+        } catch {
+            _ => false
+        }
+    }
+    if !mk_ok { return .None }
+    let tmp_db = "$tmp_dir/db.sqlite"
+    let copied: bool = try {
+        let _ = std.sys.Fs.copy_file(expanded.clone(), tmp_db.clone())?
+        true
+    } catch {
+        _ => false
+    }
+    if !copied {
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => () }
+        return .None
+    }
+    // Preserve WAL visibility if the external DB is in WAL mode.
+    let wal_src = "$expanded-wal"
+    let wal_exists: bool = try { std.sys.Fs.exists(wal_src.clone())? } catch { _ => false }
+    if wal_exists {
+        let _ = try { let _ = std.sys.Fs.copy_file(wal_src, "$tmp_db-wal")? } catch { _ => () }
+    }
+    let shm_src = "$expanded-shm"
+    let shm_exists: bool = try { std.sys.Fs.exists(shm_src.clone())? } catch { _ => false }
+    if shm_exists {
+        let _ = try { let _ = std.sys.Fs.copy_file(shm_src, "$tmp_db-shm")? } catch { _ => () }
+    }
+    let conn_res: Result<kiro_sqlite.Connection, str> = try {
+        .Ok(kiro_sqlite.Connection.open(tmp_db)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match move conn_res {
+        .Ok(c) => .Some((move c, tmp_dir)),
+        .Err(_) => {
+            let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => () }
+            .None
+        },
+    }
+}
+
+priv fn auth_cleanup_sqlite_readonly_copy(tmp_dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => () }
+}
+
+/// Checks whether an external SQLite file contains the `auth_kv` table without mutating it.
+pub fn sqlite_has_auth_kv_readonly(
+    db_path: str,
+) -> bool needs { kiro_sqlite.Native, std.sys.Fs } {
+    let pair = match auth_open_sqlite_readonly_copy(db_path) {
+        .Some(p) => move p,
+        .None => return false,
+    }
+    let (conn, tmp_dir) = move pair
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let found: bool = try {
+        let rows = conn.query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'auth_kv'",
+            empty.view_of(),
+        )?
+        !rows.is_empty()
+    } catch {
+        _ => false
+    }
+    conn.close()
+    auth_cleanup_sqlite_readonly_copy(tmp_dir)
+    found
+}
+
+priv fn auth_load_sqlite_file(db_path: str, home: str) -> Option<Creds> needs { kiro_sqlite.Native, std.sys.Fs } {
+    let expanded = expand_home_with(db_path, home)
+    let pair = match auth_open_sqlite_readonly_copy(expanded) {
+        .Some(p) => move p,
+        .None => return .None,
+    }
+    let (conn, tmp_dir) = move pair
+    defer auth_cleanup_sqlite_readonly_copy(tmp_dir)
+    defer conn.close()
+    let c = Creds {}
+    let token_keys: Vec<str> = [
+        "kirocli:social:token",
+        "kirocli:odic:token",
+        "codewhisperer:odic:token",
+    ]
+    let reg_keys: Vec<str> = [
+        "kirocli:odic:device-registration",
+        "codewhisperer:odic:device-registration",
+    ]
+    let token_doc: Option<std.json.Value> = .None
+    for tk in token_keys {
+        let p: Vec<kiro_sqlite.SqlValue> = [.Text(tk.clone())]
+        let rows_res: Result<Vec<kiro_sqlite.SqlRow>, str> = try {
+            .Ok(conn.query("SELECT value FROM auth_kv WHERE key = ?1", p.view_of())?)
+        } catch {
+            e => .Err(e.message)
+        }
+        match rows_res {
+            .Ok(rows) if !rows.is_empty() => {
+                if rows[0u64].get_str(0u64) is .Some(raw) {
+                    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { _ => .None }
+                    if parsed is .Some(v) {
+                        token_doc = .Some(move v)
+                        break
+                    } else {
+                        return .None
+                    }
+                }
+            },
+            .Ok(_) => {},
+            .Err(_) => return .None,
+        }
+    }
+    let token_region_loaded = false
+    if token_doc is .Some(tok) {
+        if kiro_core.json_get_str(tok.clone(), "access_token") is .Some(v) { c.access_token = .Some(v) }
+        if kiro_core.json_get_str(tok.clone(), "refresh_token") is .Some(v) { c.refresh_token = .Some(v) }
+        if kiro_core.json_get(tok.clone(), "profile_arn") is .Some(v) {
+            c.invalid_profile_arn_type = !v.is_null() && v.as_str().is_none()
+            c.profile_arn = v.as_str()
+        }
+        if kiro_core.json_get(tok.clone(), "region") is .Some(v) {
+            c.invalid_region_type = !v.is_null() && v.as_str().is_none()
+            if v.as_str() is .Some(r) {
+                token_region_loaded = true
+                c.sso_region = .Some(r)
+            }
+        }
+        if kiro_core.json_get_str(tok, "expires_at") is .Some(e) {
+            if epoch_from_iso(e) is .Some(t) { c.expires_at = .Some(t) }
+        }
+    }
+    for rk in reg_keys {
+        let p: Vec<kiro_sqlite.SqlValue> = [.Text(rk.clone())]
+        let rows_res: Result<Vec<kiro_sqlite.SqlRow>, str> = try {
+            .Ok(conn.query("SELECT value FROM auth_kv WHERE key = ?1", p.view_of())?)
+        } catch {
+            e => .Err(e.message)
+        }
+        if rows_res is .Ok(rows) && !rows.is_empty() {
+            if rows[0u64].get_str(0u64) is .Some(raw) {
+                let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { _ => .None }
+                if parsed is .Some(reg) {
+                    if kiro_core.json_get_str(reg.clone(), "client_id") is .Some(v) { c.client_id = .Some(v) }
+                    if kiro_core.json_get_str(reg.clone(), "client_secret") is .Some(v) { c.client_secret = .Some(v) }
+                    if kiro_core.json_get(reg, "region") is .Some(v) {
+                        if !v.is_null() && v.as_str().is_none() { c.invalid_region_type = true }
+                        if !token_region_loaded {
+                            if v.as_str() is .Some(r) { c.sso_region = .Some(r) }
+                        }
+                    }
+                    break
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+    // Optional `state` table containing `api.codewhisperer.profile`.
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+    let state_res: Result<Vec<kiro_sqlite.SqlRow>, str> = try {
+        Result.Ok<Vec<kiro_sqlite.SqlRow>, str>(conn.query(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'state')",
+            empty.view_of(),
+        )?)
+    } catch {
+        e => Result.Err<Vec<kiro_sqlite.SqlRow>, str>(e.message)
+    }
+    let has_state = match state_res {
+        .Ok(rows) if !rows.is_empty() => (rows[0u64].get_i64(0u64) ?? 0i64) != 0i64,
+        _ => false,
+    }
+    if has_state {
+        let prof_rows: Result<Vec<kiro_sqlite.SqlRow>, str> = try {
+            Result.Ok<Vec<kiro_sqlite.SqlRow>, str>(conn.query("SELECT value FROM state WHERE key = 'api.codewhisperer.profile'", empty.view_of())?)
+        } catch {
+            e => Result.Err<Vec<kiro_sqlite.SqlRow>, str>(e.message)
+        }
+        if prof_rows is .Ok(rows) && !rows.is_empty() {
+            if rows[0u64].get_str(0u64) is .Some(raw) {
+                let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { _ => .None }
+                if parsed is .Some(prof) {
+                    if kiro_core.json_get_str(prof, "arn") is .Some(arn) && !arn.is_empty() {
+                        if c.profile_arn is .None { c.profile_arn = .Some(arn.clone()) }
+                        if region_from_arn(arn) is .Some(r) { c.detected_api_region = .Some(r) }
+                    }
+                }
+            }
+        }
+    }
+    .Some(c)
+}
+
+priv fn auth_validate_named_region(kind: str, aws_region: str) -> Result<(), AuthError> {
+    if kiro_core.validate_region(aws_region) {
+        .Ok(())
+    } else {
+        .Err(AuthError.Other {
+            message: "invalid $kind region: expected a lowercase AWS region such as us-east-1 or us-gov-west-1",
+        })
+    }
+}
+
+priv fn auth_validate_cred_regions(c: Creds) -> Result<(), AuthError> {
+    if c.invalid_region_type || c.invalid_sso_region_type {
+        return .Err(AuthError.Other {
+            message: "invalid credential region: expected a string containing a lowercase AWS region",
+        })
+    }
+    if c.invalid_profile_arn_type {
+        return .Err(AuthError.Other {
+            message: "invalid profile ARN: expected a string",
+        })
+    }
+    if c.sso_region is .Some(r) {
+        if auth_validate_named_region("credential auth", r) is .Err(e) { return .Err(e) }
+    }
+    if c.detected_api_region is .Some(r) {
+        if auth_validate_named_region("credential API", r) is .Err(e) { return .Err(e) }
+    }
+    if c.profile_arn is .Some(arn) {
+        let parts = kiro_core.str_split_byte(arn, ':')
+        if parts.len() > 2u64 && parts[2u64] == "codewhisperer" {
+            if parts.len() <= 3u64 || parts[3u64].is_empty() {
+                return .Err(AuthError.Other {
+                    message: "invalid profile ARN region: expected a lowercase AWS region such as us-east-1 or us-gov-west-1",
+                })
+            }
+        }
+        if parts.len() > 3u64 && !parts[3u64].is_empty() {
+            if auth_validate_named_region("profile ARN", parts[3u64]) is .Err(e) { return .Err(e) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn auth_read_source(
+    store: Option<Store>,
+    source: AuthSource,
+) -> Option<Creds> needs { kiro_sqlite.Native, std.sys.Fs } {
+    let home = match store {
+        .Some(st) => st.home_dir(),
+        .None => "",
+    }
+    let c = Creds {}
+    match source {
+        .Internal { id } => {
+            if store is .Some(st) {
+                let doc = load_internal_credential(st, id) ?? kiro_core.json_empty_obj()
+                auth_load_document(mut c, doc, home)
+            }
+            .Some(c)
+        },
+        .Ephemeral { id: _ } => .Some(c),
+        .Sqlite { path } => auth_load_sqlite_file(path, home),
+        .File { path } => {
+            let expanded = expand_home_with(path, home)
+            let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(expanded)?) } catch { _ => .None }
+            let raw = match raw_opt { .Some(s) => s, .None => return .None }
+            let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { _ => .None }
+            let doc = match parsed_opt { .Some(v) => v, .None => return .None }
+            auth_load_document(mut c, doc, home)
+            .Some(c)
+        },
+    }
+}
+
+priv fn auth_source_account_id(source: AuthSource, home: str) -> Option<str> {
+    match source {
+        .Internal { id } => .Some(id.clone()),
+        .Ephemeral { id: _ } => .None,
+        .File { path } => .Some(store_normalize_path_pure(path, home)),
+        .Sqlite { path } => .Some(store_normalize_path_pure(path, home)),
+    }
+}
+
+priv fn auth_source_account_id_resolved(
+    source: AuthSource,
+    home: str,
+) -> Option<str> needs { std.sys.Fs } {
+    match source {
+        .Internal { id } => .Some(id.clone()),
+        .Ephemeral { id: _ } => .None,
+        .File { path } => .Some(canonicalize_path(path, home)),
+        .Sqlite { path } => .Some(canonicalize_path(path, home)),
+    }
+}
+
+priv struct KiroAuthState {
+    source: AuthSource,
+    home_dir: str,
+    account_id: Option<str>,
+    creds: Creds,
+    login_identity: Option<str>,
+    source_fingerprint: Option<str>,
+    refresh_retry_at: f64,
+    refresh_rejected: Option<u16>,
+    lease_wait_seconds: f64,
+    auth_type: AuthType,
+    refresh_url: str,
+    api_region: str,
+    api_host: str,
+    q_host: str,
+}
+
+/// Thread-safe per-account auth manager backed by audited OpenSSL `HttpPool`.
+/// `refresh_lock` serializes in-process token refreshes without holding `inner` across network I/O.
+pub struct KiroAuth {
+    priv inner: std.sync.Shared<std.sync.Mutex<KiroAuthState>>,
+    priv refresh_lock: std.sync.Shared<std.sync.Mutex<i64>>,
+}
+
+pub fn KiroAuth.share(a: KiroAuth) -> KiroAuth {
+    KiroAuth {
+        inner: std.sync.Shared.share<std.sync.Mutex<KiroAuthState>>(a.inner),
+        refresh_lock: std.sync.Shared.share<std.sync.Mutex<i64>>(a.refresh_lock),
+    }
+}
+
+pub fn KiroAuth.release(move a: KiroAuth) {
+    let KiroAuth { inner, refresh_lock } = move a
+    std.sync.Shared.release_mutex<KiroAuthState>(move inner)
+    std.sync.Shared.release_mutex<i64>(move refresh_lock)
+}
+
+/// Overrides the cross-process refresh lease wait timeout (`KIRO_REFRESH_LEASE_WAIT_SECONDS`).
+pub fn KiroAuth.set_refresh_lease_wait_seconds(a: KiroAuth, seconds: f64) {
+    let clamped = if seconds < 0.0 { 0.0 } else { seconds }
+    std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+        st.lease_wait_seconds = clamped
+    })
+}
+
+/// Constructs an ephemeral `KiroAuth` from a credential JSON document (e.g., fresh device login or test).
+pub fn KiroAuth.from_document(
+    id: str,
+    document: std.json.Value,
+    refresh_url_override: Option<str> = .None,
+) -> Result<KiroAuth, AuthError> needs { kiro_crypto.Native } {
+    let c = Creds {}
+    auth_load_document_fields(mut c, document)
+    if auth_validate_cred_regions(c.clone()) is .Err(e) {
+        return .Err(e)
+    }
+    let auth_type = if c.client_id.is_some() && c.client_secret.is_some() {
+        AuthType.AwsSsoOidc
+    } else {
+        AuthType.KiroDesktop
+    }
+    let sso_reg = c.sso_region.clone() ?? kiro_core.REGION
+    let final_region = c.detected_api_region.clone() ?? sso_reg.clone()
+    let builder_id = auth_type == AuthType.AwsSsoOidc && c.profile_arn.is_none()
+    let refresh_url = match refresh_url_override {
+        .Some(u) if !u.is_empty() => u.clone(),
+        _ => kiro_core.kiro_refresh_url(sso_reg) ?? "",
+    }
+    let fp = auth_source_fingerprint(c.clone())
+    let st = KiroAuthState {
+        source: AuthSource.Ephemeral { id: id.clone() },
+        home_dir: "",
+        account_id: .None,
+        creds: c,
+        login_identity: .None,
+        source_fingerprint: fp,
+        refresh_retry_at: 0.0,
+        refresh_rejected: .None,
+        lease_wait_seconds: DEFAULT_REFRESH_LEASE_WAIT_SECONDS,
+        auth_type,
+        refresh_url,
+        api_region: final_region.clone(),
+        api_host: kiro_core.kiro_api_host(final_region.clone()) ?? "",
+        q_host: kiro_core.kiro_q_host(final_region, builder_id) ?? "",
+    }
+    .Ok(KiroAuth {
+        inner: std.sync.Shared.new_mutex<KiroAuthState>(move st),
+        refresh_lock: std.sync.Shared.new_mutex<i64>(0i64),
+    })
+}
+
+/// Constructs a `KiroAuth` from a persisted `AuthSource` (`Internal`, `File`, `Sqlite`, `Ephemeral`),
+/// binding its durable login identity in `store`.
+pub fn KiroAuth.from_source(
+    store: Store,
+    source: AuthSource,
+    aws_region: str = kiro_core.REGION,
+    api_region: Option<str> = .None,
+    refresh_url_override: Option<str> = .None,
+    lease_wait_seconds: f64 = DEFAULT_REFRESH_LEASE_WAIT_SECONDS,
+) -> Result<KiroAuth, AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Fs } {
+    if auth_validate_named_region("configured auth", aws_region) is .Err(e) {
+        return .Err(e)
+    }
+    if api_region is .Some(ar) {
+        if auth_validate_named_region("configured API", ar) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    let home = store.home_dir()
+    let s_opt = Option.Some<Store>(store.share())
+    let c = match auth_read_source(s_opt, source.clone()) {
+        .Some(creds) => {
+            if move s_opt is .Some(sr) { sr.release() }
+            creds
+        },
+        .None => {
+            if move s_opt is .Some(sr) { sr.release() }
+            match source {
+                .Sqlite { path: _ } => return .Err(AuthError.Other { message: "could not load SQLite credential source" }),
+                _ => Creds {},
+            }
+        },
+    }
+    let fp = auth_source_fingerprint(c.clone())
+    let resolved_aid = auth_source_account_id_resolved(source.clone(), home)
+    let login_id: Option<str> = match resolved_aid.clone() {
+        .Some(aid) => bind_login_identity(store, aid, auth_stable_login_identity(c.clone()), fp.clone()),
+        .None => .None,
+    }
+    // Apply overlay for external File/Sqlite sources when login identity matches.
+    let is_external = match source {
+        .File { path: _ } => true,
+        .Sqlite { path: _ } => true,
+        _ => false,
+    }
+    if is_external {
+        if resolved_aid.clone() is .Some(ext_id) {
+            if load_internal_credential(store, ext_id) is .Some(overlay) {
+                if kiro_core.json_get_str(overlay.clone(), "_kiroLbLoginIdentity") == login_id {
+                    if kiro_core.json_get_str(overlay.clone(), "refreshToken") is .Some(rt) {
+                        let o_exp: Option<f64> = match kiro_core.json_get_str(overlay.clone(), "expiresAt") {
+                            .Some(es) => epoch_from_iso(es),
+                            .None => .None,
+                        }
+                        let same_rt = c.refresh_token == .Some(rt)
+                        let newer = match (o_exp, c.expires_at) {
+                            (.Some(o), .Some(cur)) => o > cur,
+                            _ => false,
+                        }
+                        if same_rt || newer {
+                            auth_load_document(mut c, overlay, home)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if auth_validate_cred_regions(c.clone()) is .Err(e) {
+        return .Err(e)
+    }
+    let auth_type = if c.client_id.is_some() && c.client_secret.is_some() {
+        AuthType.AwsSsoOidc
+    } else {
+        AuthType.KiroDesktop
+    }
+    let sso_reg = c.sso_region.clone() ?? aws_region.clone()
+    let detected_or_sso = c.detected_api_region.clone() ?? sso_reg.clone()
+    let final_region = api_region ?? detected_or_sso
+    let builder_id = auth_type == AuthType.AwsSsoOidc && c.profile_arn.is_none()
+    let refresh_url = match refresh_url_override {
+        .Some(u) if !u.is_empty() => u.clone(),
+        _ => kiro_core.kiro_refresh_url(sso_reg) ?? "",
+    }
+    let clamped_wait = if lease_wait_seconds < 0.0 { 0.0 } else { lease_wait_seconds }
+    let st = KiroAuthState {
+        source: source.clone(),
+        home_dir: home,
+        account_id: resolved_aid,
+        creds: c,
+        login_identity: login_id,
+        source_fingerprint: fp,
+        refresh_retry_at: 0.0,
+        refresh_rejected: .None,
+        lease_wait_seconds: clamped_wait,
+        auth_type,
+        refresh_url,
+        api_region: final_region.clone(),
+        api_host: kiro_core.kiro_api_host(final_region.clone()) ?? "",
+        q_host: kiro_core.kiro_q_host(final_region, builder_id) ?? "",
+    }
+    .Ok(KiroAuth {
+        inner: std.sync.Shared.new_mutex<KiroAuthState>(move st),
+        refresh_lock: std.sync.Shared.new_mutex<i64>(0i64),
+    })
+}
+
+/// Binds local source login identity without network I/O.
+pub fn bind_source_login(
+    store: Store,
+    source: AuthSource,
+) -> Option<str> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Fs } {
+    let home = store.home_dir()
+    let s_opt = Option.Some<Store>(store.share())
+    let c_opt = auth_read_source(s_opt, source.clone())
+    if move s_opt is .Some(sr) { sr.release() }
+    let c = match c_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let aid = match auth_source_account_id_resolved(source, home) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let fp = auth_source_fingerprint(c.clone())
+    bind_login_identity(store, aid, auth_stable_login_identity(c), fp)
+}
+
+pub fn KiroAuth.auth_type(a: KiroAuth) -> AuthType {
+    std.sync.Shared.with_mutex<KiroAuthState, AuthType>(a.inner, |mut st| { st.auth_type })
+}
+
+pub fn KiroAuth.api_region(a: KiroAuth) -> str {
+    std.sync.Shared.with_mutex<KiroAuthState, str>(a.inner, |mut st| { st.api_region.clone() })
+}
+
+pub fn KiroAuth.api_host(a: KiroAuth) -> str {
+    std.sync.Shared.with_mutex<KiroAuthState, str>(a.inner, |mut st| { st.api_host.clone() })
+}
+
+pub fn KiroAuth.q_host(a: KiroAuth) -> str {
+    std.sync.Shared.with_mutex<KiroAuthState, str>(a.inner, |mut st| { st.q_host.clone() })
+}
+
+pub fn KiroAuth.login_identity(a: KiroAuth) -> Option<str> {
+    std.sync.Shared.with_mutex<KiroAuthState, Option<str>>(a.inner, |mut st| { st.login_identity.clone() })
+}
+
+pub fn KiroAuth.expires_at(a: KiroAuth) -> Option<f64> {
+    std.sync.Shared.with_mutex<KiroAuthState, Option<f64>>(a.inner, |mut st| { st.creds.expires_at })
+}
+
+pub fn KiroAuth.profile_arn(a: KiroAuth) -> Option<str> {
+    std.sync.Shared.with_mutex<KiroAuthState, Option<str>>(a.inner, |mut st| {
+        match st.creds.profile_arn {
+            .Some(p) if !p.is_empty() => .Some(p.clone()),
+            _ => .None,
+        }
+    })
+}
+
+/// Request-scoped profile ARN: uses the Builder ID fallback when `auth_type == AwsSsoOidc`
+/// and no ARN is persisted. Never writes the fallback ARN into persisted credentials.
+pub fn KiroAuth.request_profile_arn(a: KiroAuth) -> Option<str> {
+    match a.profile_arn() {
+        .Some(p) => .Some(p),
+        .None => if a.auth_type() == AuthType.AwsSsoOidc {
+            .Some(kiro_core.KIRO_BUILDER_ID_PROFILE_ARN)
+        } else {
+            .None
+        },
+    }
+}
+
+pub fn KiroAuth.generation_url(a: KiroAuth, override_url: Option<str> = .None) -> str {
+    if override_url is .Some(u) && !u.is_empty() {
+        return u.clone()
+    }
+    "${a.api_host()}/"
+}
+
+pub fn KiroAuth.credential_document(a: KiroAuth) -> std.json.Value {
+    std.sync.Shared.with_mutex<KiroAuthState, std.json.Value>(a.inner, |mut st| {
+        let obj = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut obj, "accessToken", dash_json_opt_str(st.creds.access_token.clone()))
+        kiro_core.json_obj_set(mut obj, "refreshToken", dash_json_opt_str(st.creds.refresh_token.clone()))
+        let exp_str: Option<str> = match st.creds.expires_at {
+            .Some(t) => .Some(iso_from_epoch(t)),
+            .None => .None,
+        }
+        kiro_core.json_obj_set(mut obj, "expiresAt", dash_json_opt_str(exp_str))
+        kiro_core.json_obj_set(mut obj, "region", kiro_core.json_str(st.api_region.clone()))
+        kiro_core.json_obj_set(mut obj, "profileArn", dash_json_opt_str(st.creds.profile_arn.clone()))
+        kiro_core.json_obj_set(mut obj, "clientId", dash_json_opt_str(st.creds.client_id.clone()))
+        kiro_core.json_obj_set(mut obj, "clientSecret", dash_json_opt_str(st.creds.client_secret.clone()))
+        kiro_core.json_obj_set(mut obj, "ssoRegion", dash_json_opt_str(st.creds.sso_region.clone()))
+        obj
+    })
+}
+
+pub fn KiroAuth.defer_refresh(a: KiroAuth, retry_at: f64, rejected_status: Option<u16>) {
+    std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+        st.refresh_retry_at = retry_at
+        st.refresh_rejected = rejected_status
+    })
+}
+
+priv fn auth_resolved_account_id_cached(st: KiroAuthState) -> Option<str> {
+    match st.account_id {
+        .Some(v) if !v.is_empty() => .Some(v.clone()),
+        _ => auth_source_account_id(st.source.clone(), st.home_dir.clone()),
+    }
+}
+
+priv fn auth_lease_account_id(st: KiroAuthState) -> Option<str> {
+    let base = match auth_resolved_account_id_cached(st.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match st.login_identity {
+        .Some(id) => .Some("$base#$id"),
+        .None => .Some(base),
+    }
+}
+
+priv fn auth_creds_match_login(
+    creds: Creds,
+    my_login: Option<str>,
+    my_fp: Option<str>,
+) -> bool needs { kiro_crypto.Native } {
+    match auth_stable_login_identity(creds.clone()) {
+        .Some(stable) => my_login == .Some(stable),
+        .None => auth_source_fingerprint(creds) == my_fp,
+    }
+}
+
+pub fn KiroAuth.is_current_login(
+    a: KiroAuth,
+    store: Option<Store>,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Fs } {
+    let (src, home, cached_aid, my_login, my_fp) = std.sync.Shared.with_mutex<KiroAuthState, (AuthSource, str, Option<str>, Option<str>, Option<str>)>(
+        a.inner,
+        |mut st| {
+            (
+                st.source.clone(),
+                st.home_dir.clone(),
+                st.account_id.clone(),
+                st.login_identity.clone(),
+                st.source_fingerprint.clone(),
+            )
+        },
+    )
+    if src is .Ephemeral { id: _ } {
+        return true
+    }
+    let current = match auth_read_source(store, src.clone()) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    if auth_stable_login_identity(current.clone()) is .Some(stable) {
+        return my_login == .Some(stable)
+    }
+    if store is .Some(s) {
+        let aid_opt: Option<str> = match cached_aid {
+            .Some(v) if !v.is_empty() => .Some(v),
+            _ => auth_source_account_id_resolved(src, home),
+        }
+        if aid_opt is .Some(aid) {
+            if login_identity(s, aid) != my_login {
+                return false
+            }
+        }
+    }
+    auth_source_fingerprint(current) == my_fp
+}
+
+/// Worker-safe current-login check needing only SQLite + crypto (no `std.sys.Fs`).
+priv fn auth_is_current_login_db(
+    a: KiroAuth,
+    store: Option<Store>,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native } {
+    let (src, cached_aid, my_login, my_fp) = std.sync.Shared.with_mutex<KiroAuthState, (AuthSource, Option<str>, Option<str>, Option<str>)>(
+        a.inner,
+        |mut st| {
+            (
+                st.source.clone(),
+                auth_resolved_account_id_cached(st.clone()),
+                st.login_identity.clone(),
+                st.source_fingerprint.clone(),
+            )
+        },
+    )
+    match src {
+        .Ephemeral { id: _ } => true,
+        .Internal { id } => {
+            match store {
+                .None => true,
+                .Some(s) => {
+                    let doc = match load_internal_credential(s, id.clone()) {
+                        .Some(v) => v,
+                        .None => return false,
+                    }
+                    let current = Creds {}
+                    auth_load_document_fields(mut current, doc)
+                    if auth_stable_login_identity(current.clone()) is .Some(stable) {
+                        return my_login == .Some(stable)
+                    }
+                    if login_identity(s, id) != my_login {
+                        return false
+                    }
+                    auth_source_fingerprint(current) == my_fp
+                },
+            }
+        },
+        .File { path: _ } | .Sqlite { path: _ } => {
+            match store {
+                .None => true,
+                .Some(s) => match cached_aid {
+                    .Some(aid) => login_identity(s, aid) == my_login,
+                    .None => true,
+                },
+            }
+        },
+    }
+}
+
+priv fn auth_http_post_json(
+    http_pool: HttpPool,
+    url: str,
+    body: std.json.Value,
+    extra_headers: [kiro_core.HeaderPair],
+    proxy_chain: Option<ProxyChain> = .None,
+) -> Result<std.json.Value, AuthError> needs { kiro_crypto.Native, std.sys.Clock } {
+    let payload_str = body.encode()
+    let attempts = Vec.new<Option<str>>()
+    let track_chain = false
+    if proxy_chain is .Some(pc) {
+        let order = pc.attempt_order(kiro_core.mono_ns())
+        if !order.is_empty() {
+            track_chain = true
+            for p in order {
+                attempts.push(.Some(p.clone()))
+            }
+        }
+    }
+    if attempts.is_empty() {
+        attempts.push(.None)
+    }
+
+    for attempt_proxy in attempts {
+        let body_bytes = Vec.with_capacity<u8>(payload_str.len())
+        for i in 0u64..payload_str.len() {
+            body_bytes.push(payload_str.byte(i))
+        }
+        let headers = Vec.new<kiro_core.HeaderPair>()
+        headers.push(kiro_core.HeaderPair { name: "Content-Type", value: "application/json" })
+        for i in 0u64..extra_headers.len() {
+            headers.push(extra_headers[i].clone())
+        }
+        let req = HttpRequest {
+            method: "POST",
+            url: url.clone(),
+            headers,
+            body: move body_bytes,
+            connect_timeout_ms: 30_000i32,
+            read_timeout_ms: 30_000i32,
+            proxy_url: attempt_proxy.clone(),
+        }
+        match send_request_buffered(http_pool, req, 1_048_576u64) {
+            .Ok((head, resp_bytes)) => {
+                if track_chain {
+                    if proxy_chain is .Some(pc) {
+                        if attempt_proxy is .Some(px) {
+                            pc.record_success(px)
+                        }
+                    }
+                }
+                let text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move resp_bytes))
+                if head.status != 200u16 {
+                    return .Err(AuthError.Http { status: head.status, body: text })
+                }
+                return try {
+                    .Ok(std.json.Value.parse(text)?)
+                } catch {
+                    _ => .Err(AuthError.Other { message: "token refresh returned invalid JSON" })
+                }
+            },
+            .Err(_) => {
+                if track_chain {
+                    if proxy_chain is .Some(pc) {
+                        if attempt_proxy is .Some(px) {
+                            pc.record_failure(px, kiro_core.mono_ns())
+                        }
+                    }
+                }
+            },
+        }
+    }
+    .Err(AuthError.Other { message: REFRESH_NETWORK_ERROR })
+}
+
+priv fn auth_persist_verified(
+    a: KiroAuth,
+    store: Option<Store>,
+    ext_id_override: Option<str>,
+) -> Result<(), AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native } {
+    let (src, cached_aid, login_id, creds, expected_fp) = std.sync.Shared.with_mutex<KiroAuthState, (AuthSource, Option<str>, Option<str>, Creds, Option<str>)>(
+        a.inner,
+        |mut st| {
+            (
+                st.source.clone(),
+                auth_resolved_account_id_cached(st.clone()),
+                st.login_identity.clone(),
+                st.creds.clone(),
+                st.source_fingerprint.clone(),
+            )
+        },
+    )
+    if src is .Ephemeral { id: _ } {
+        return .Ok(())
+    }
+    let identity = match login_id {
+        .Some(v) => v,
+        .None => return .Err(AuthError.Other { message: "Credential login identity is unavailable" }),
+    }
+    match store {
+        .None => .Ok(()),
+        .Some(s) => {
+            let exp_str: Option<str> = match creds.expires_at {
+                .Some(t) => .Some(iso_from_epoch(t)),
+                .None => .None,
+            }
+            let next_fp = auth_source_fingerprint(creds.clone())
+            match src {
+                .Ephemeral { id: _ } => .Ok(()),
+                .Internal { id } => {
+                    let doc = load_internal_credential(s, id) ?? kiro_core.json_empty_obj()
+                    kiro_core.json_obj_set(mut doc, "accessToken", dash_json_opt_str(creds.access_token.clone()))
+                    kiro_core.json_obj_set(mut doc, "refreshToken", dash_json_opt_str(creds.refresh_token.clone()))
+                    kiro_core.json_obj_set(mut doc, "expiresAt", dash_json_opt_str(exp_str))
+                    kiro_core.json_obj_set(mut doc, "_kiroLbLoginIdentity", kiro_core.json_str(identity.clone()))
+                    if creds.profile_arn is .Some(p) && !p.is_empty() {
+                        kiro_core.json_obj_set(mut doc, "profileArn", kiro_core.json_str(p))
+                    }
+                    match save_credential_for_login(s, id, identity, doc, expected_fp, next_fp.clone()) {
+                        .Ok(()) => {
+                            std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+                                st.source_fingerprint = next_fp.clone()
+                            })
+                            .Ok(())
+                        },
+                        .Err(e) => .Err(AuthError.Other { message: "Could not persist refreshed credential: $e" }),
+                    }
+                },
+                .File { path: _ } | .Sqlite { path: _ } => {
+                    let ext_id = match ext_id_override {
+                        .Some(v) if !v.is_empty() => v,
+                        _ => match cached_aid {
+                            .Some(v) if !v.is_empty() => v,
+                            _ => return .Err(AuthError.Other { message: "External credential account ID is unavailable" }),
+                        },
+                    }
+                    let overlay = kiro_core.json_empty_obj()
+                    kiro_core.json_obj_set(mut overlay, "accessToken", dash_json_opt_str(creds.access_token.clone()))
+                    kiro_core.json_obj_set(mut overlay, "refreshToken", dash_json_opt_str(creds.refresh_token.clone()))
+                    kiro_core.json_obj_set(mut overlay, "expiresAt", dash_json_opt_str(exp_str))
+                    kiro_core.json_obj_set(mut overlay, "_kiroLbLoginIdentity", kiro_core.json_str(identity.clone()))
+                    if creds.profile_arn is .Some(p) && !p.is_empty() {
+                        kiro_core.json_obj_set(mut overlay, "profileArn", kiro_core.json_str(p))
+                    }
+                    let _ = save_internal_credential(s, ext_id, overlay)
+                    .Ok(())
+                },
+            }
+        },
+    }
+}
+
+priv fn auth_persist(
+    a: KiroAuth,
+    store: Option<Store>,
+) -> Result<(), AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Fs } {
+    let (src, home) = std.sync.Shared.with_mutex<KiroAuthState, (AuthSource, str)>(
+        a.inner,
+        |mut st| { (st.source.clone(), st.home_dir.clone()) },
+    )
+    if src is .Ephemeral { id: _ } {
+        return .Ok(())
+    }
+    if !a.is_current_login(store) {
+        return .Err(AuthError.Other { message: "Refused to persist credentials for a replaced login" })
+    }
+    let resolved_ext = auth_source_account_id_resolved(src, home)
+    auth_persist_verified(a, store, resolved_ext)
+}
+
+priv fn auth_persist_db(
+    a: KiroAuth,
+    store: Option<Store>,
+) -> Result<(), AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native } {
+    let is_eph = std.sync.Shared.with_mutex<KiroAuthState, bool>(
+        a.inner,
+        |mut st| { st.source is .Ephemeral { id: _ } },
+    )
+    if is_eph {
+        return .Ok(())
+    }
+    if !auth_is_current_login_db(a, store) {
+        return .Err(AuthError.Other { message: "Refused to persist credentials for a replaced login" })
+    }
+    auth_persist_verified(a, store, .None)
+}
+
+priv fn auth_apply_overlay_fs(
+    a: KiroAuth,
+    store: Option<Store>,
+) needs { kiro_sqlite.Native, std.sys.Fs } {
+    if store is .Some(s) {
+        let (src, home, cached_aid, login_id) = std.sync.Shared.with_mutex<KiroAuthState, (AuthSource, str, Option<str>, Option<str>)>(
+            a.inner,
+            |mut st| { (st.source.clone(), st.home_dir.clone(), st.account_id.clone(), st.login_identity.clone()) },
+        )
+        let is_external = match src {
+            .File { path: _ } | .Sqlite { path: _ } => true,
+            _ => false,
+        }
+        if !is_external { return }
+        let ext_id = match cached_aid {
+            .Some(v) if !v.is_empty() => v,
+            _ => match auth_source_account_id_resolved(src, home.clone()) {
+                .Some(v) => v,
+                .None => return,
+            },
+        }
+        if load_internal_credential(s, ext_id) is .Some(overlay) {
+            if kiro_core.json_get_str(overlay.clone(), "_kiroLbLoginIdentity") == login_id {
+                if kiro_core.json_get_str(overlay.clone(), "refreshToken") is .Some(rt) {
+                    let o_exp: Option<f64> = match kiro_core.json_get_str(overlay.clone(), "expiresAt") {
+                        .Some(es) => epoch_from_iso(es),
+                        .None => .None,
+                    }
+                    let cur = std.sync.Shared.with_mutex<KiroAuthState, Creds>(a.inner, |mut st| { st.creds.clone() })
+                    let same_rt = cur.refresh_token == .Some(rt)
+                    let newer = match (o_exp, cur.expires_at) {
+                        (.Some(o), .Some(ce)) => o > ce,
+                        _ => false,
+                    }
+                    if same_rt || newer {
+                        let next_c = cur
+                        auth_load_document(mut next_c, overlay, home)
+                        std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+                            st.creds = next_c.clone()
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn auth_reload_raw_external(
+    a: KiroAuth,
+    store: Option<Store>,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Fs } {
+    let (src, my_login, my_fp) = std.sync.Shared.with_mutex<KiroAuthState, (AuthSource, Option<str>, Option<str>)>(
+        a.inner,
+        |mut st| { (st.source.clone(), st.login_identity.clone(), st.source_fingerprint.clone()) },
+    )
+    let is_external = match src {
+        .File { path: _ } | .Sqlite { path: _ } => true,
+        _ => false,
+    }
+    if !is_external { return false }
+    let fresh = match auth_read_source(store, src) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    if !auth_creds_match_login(fresh.clone(), my_login, my_fp) {
+        return false
+    }
+    std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+        st.creds = fresh.clone()
+    })
+    true
+}
+
+priv fn auth_reload_persisted_for_login_fs(
+    a: KiroAuth,
+    store: Option<Store>,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Fs } {
+    let (src, home, my_login, my_fp) = std.sync.Shared.with_mutex<KiroAuthState, (AuthSource, str, Option<str>, Option<str>)>(
+        a.inner,
+        |mut st| { (st.source.clone(), st.home_dir.clone(), st.login_identity.clone(), st.source_fingerprint.clone()) },
+    )
+    match src {
+        .Ephemeral { id: _ } => true,
+        .Internal { id } => {
+            match store {
+                .None => true,
+                .Some(s) => {
+                    let doc_opt = match my_login.clone() {
+                        .Some(identity) => load_internal_credential_for_login(s, id, identity),
+                        .None => load_internal_credential(s, id),
+                    }
+                    let doc = match doc_opt {
+                        .Some(d) => d,
+                        .None => return false,
+                    }
+                    let fresh = Creds {}
+                    auth_load_document(mut fresh, doc, home)
+                    if !auth_creds_match_login(fresh.clone(), my_login, my_fp) {
+                        return false
+                    }
+                    let next_fp = auth_source_fingerprint(fresh.clone())
+                    std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+                        st.source_fingerprint = next_fp.clone()
+                        st.creds = fresh.clone()
+                    })
+                    true
+                },
+            }
+        },
+        .File { path: _ } | .Sqlite { path: _ } => {
+            if !auth_reload_raw_external(a, store) {
+                return false
+            }
+            auth_apply_overlay_fs(a, store)
+            true
+        },
+    }
+}
+
+priv fn auth_reload_persisted_for_login_db(
+    a: KiroAuth,
+    store: Option<Store>,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native } {
+    let (src, cached_aid, my_login, my_fp) = std.sync.Shared.with_mutex<KiroAuthState, (AuthSource, Option<str>, Option<str>, Option<str>)>(
+        a.inner,
+        |mut st| {
+            (
+                st.source.clone(),
+                auth_resolved_account_id_cached(st.clone()),
+                st.login_identity.clone(),
+                st.source_fingerprint.clone(),
+            )
+        },
+    )
+    match src {
+        .Ephemeral { id: _ } => true,
+        .Internal { id } => {
+            match store {
+                .None => true,
+                .Some(s) => {
+                    let doc_opt = match my_login.clone() {
+                        .Some(identity) => load_internal_credential_for_login(s, id, identity),
+                        .None => load_internal_credential(s, id),
+                    }
+                    let doc = match doc_opt {
+                        .Some(d) => d,
+                        .None => return false,
+                    }
+                    let fresh = Creds {}
+                    auth_load_document_fields(mut fresh, doc)
+                    if !auth_creds_match_login(fresh.clone(), my_login, my_fp) {
+                        return false
+                    }
+                    let next_fp = auth_source_fingerprint(fresh.clone())
+                    std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+                        st.source_fingerprint = next_fp.clone()
+                        st.creds = fresh.clone()
+                    })
+                    true
+                },
+            }
+        },
+        .File { path: _ } | .Sqlite { path: _ } => {
+            match store {
+                .None => true,
+                .Some(s) => {
+                    let ext_id = match cached_aid {
+                        .Some(v) if !v.is_empty() => v,
+                        _ => return true,
+                    }
+                    if login_identity(s, ext_id.clone()) != my_login {
+                        return false
+                    }
+                    if load_internal_credential(s, ext_id) is .Some(overlay) {
+                        if kiro_core.json_get_str(overlay.clone(), "_kiroLbLoginIdentity") == my_login {
+                            if kiro_core.json_get_str(overlay.clone(), "refreshToken") is .Some(rt) {
+                                let o_exp: Option<f64> = match kiro_core.json_get_str(overlay.clone(), "expiresAt") {
+                                    .Some(es) => epoch_from_iso(es),
+                                    .None => .None,
+                                }
+                                std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+                                    let same_rt = st.creds.refresh_token == .Some(rt.clone())
+                                    let newer = match (o_exp, st.creds.expires_at) {
+                                        (.Some(o), .Some(ce)) => o > ce,
+                                        _ => false,
+                                    }
+                                    if same_rt || newer {
+                                        auth_load_document_fields(mut st.creds, overlay.clone())
+                                    }
+                                })
+                            }
+                        }
+                    }
+                    true
+                },
+            }
+        },
+    }
+}
+
+priv fn auth_send_refresh_http(
+    a: KiroAuth,
+    http_pool: HttpPool,
+    proxy_chain: Option<ProxyChain>,
+) -> Result<std.json.Value, AuthError> needs { kiro_crypto.Native, std.sys.Clock } {
+    let (auth_type, refresh_url, creds) = std.sync.Shared.with_mutex<KiroAuthState, (AuthType, str, Creds)>(
+        a.inner,
+        |mut st| { (st.auth_type, st.refresh_url.clone(), st.creds.clone()) },
+    )
+    if auth_validate_cred_regions(creds.clone()) is .Err(e) {
+        return .Err(e)
+    }
+    let refresh = match creds.refresh_token {
+        .Some(rt) if !rt.is_empty() => rt,
+        _ => return .Err(AuthError.Other { message: "Refresh token is not set" }),
+    }
+    match auth_type {
+        .KiroDesktop => {
+            let body = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut body, "refreshToken", kiro_core.json_str(refresh))
+            let hdrs: Vec<kiro_core.HeaderPair> = [
+                kiro_core.HeaderPair { name: "User-Agent", value: kiro_core.AUTH_USER_AGENT },
+            ]
+            auth_http_post_json(http_pool, refresh_url, body, hdrs.view_of(), proxy_chain)
+        },
+        .AwsSsoOidc => {
+            let cid = match creds.client_id {
+                .Some(v) if !v.is_empty() => v,
+                _ => return .Err(AuthError.Other { message: "Client ID is not set (required for AWS SSO OIDC)" }),
+            }
+            let csec = match creds.client_secret {
+                .Some(v) if !v.is_empty() => v,
+                _ => return .Err(AuthError.Other { message: "Client secret is not set (required for AWS SSO OIDC)" }),
+            }
+            let oidc_url = kiro_core.aws_sso_oidc_url(creds.sso_region ?? kiro_core.REGION) ?? ""
+            let body = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut body, "grantType", kiro_core.json_str("refresh_token"))
+            kiro_core.json_obj_set(mut body, "clientId", kiro_core.json_str(cid))
+            kiro_core.json_obj_set(mut body, "clientSecret", kiro_core.json_str(csec))
+            kiro_core.json_obj_set(mut body, "refreshToken", kiro_core.json_str(refresh))
+            let empty_hdrs: Vec<kiro_core.HeaderPair> = []
+            auth_http_post_json(http_pool, oidc_url, body, empty_hdrs.view_of(), proxy_chain)
+        },
+    }
+}
+
+priv fn auth_apply_refresh_response(
+    a: KiroAuth,
+    resp_val: std.json.Value,
+) -> Result<(), AuthError> needs { std.sys.Clock } {
+    let access = match kiro_core.json_get_str(resp_val.clone(), "accessToken") {
+        .Some(t) if !t.is_empty() => t,
+        _ => return .Err(AuthError.Other { message: "Response does not contain accessToken" }),
+    }
+    let expires_in = kiro_core.json_get_f64(resp_val.clone(), "expiresIn") ?? 3600.0
+    let next_rt = kiro_core.json_get_str(resp_val.clone(), "refreshToken")
+    let next_arn = kiro_core.json_get_str(resp_val, "profileArn")
+    let exp_at = std.f64.floor(now_f64()) + expires_in - 60.0
+    std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+        st.creds.access_token = .Some(access.clone())
+        if next_rt is .Some(r) && !r.is_empty() { st.creds.refresh_token = .Some(r) }
+        if next_arn is .Some(p) && !p.is_empty() { st.creds.profile_arn = .Some(p) }
+        st.creds.expires_at = .Some(exp_at)
+    })
+    .Ok(())
+}
+
+priv fn auth_do_refresh_once_fs(
+    a: KiroAuth,
+    http_pool: HttpPool,
+    store: Option<Store>,
+    proxy_chain: Option<ProxyChain>,
+) -> Result<(), AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let resp_val = match auth_send_refresh_http(a, http_pool, proxy_chain) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !a.is_current_login(store) {
+        return .Err(AuthError.Other { message: "Discarded token refresh completed for a replaced login" })
+    }
+    if auth_apply_refresh_response(a, resp_val) is .Err(e) {
+        return .Err(e)
+    }
+    auth_persist(a, store)
+}
+
+priv fn auth_do_refresh_fs(
+    a: KiroAuth,
+    http_pool: HttpPool,
+    store: Option<Store>,
+    proxy_chain: Option<ProxyChain>,
+) -> Result<(), AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let (src, home, my_login, my_fp) = std.sync.Shared.with_mutex<KiroAuthState, (AuthSource, str, Option<str>, Option<str>)>(
+        a.inner,
+        |mut st| { (st.source.clone(), st.home_dir.clone(), st.login_identity.clone(), st.source_fingerprint.clone()) },
+    )
+    if src is .Internal { id } {
+        if store is .Some(s) {
+            let identity = match my_login.clone() {
+                .Some(v) => v,
+                .None => return .Err(AuthError.Other { message: "Credential login identity is unavailable" }),
+            }
+            let doc = match load_internal_credential_for_login(s, id, identity) {
+                .Some(d) => d,
+                .None => return .Err(AuthError.Other { message: "Credential source changed to a different login" }),
+            }
+            let fresh = Creds {}
+            auth_load_document(mut fresh, doc, home)
+            if !auth_creds_match_login(fresh.clone(), my_login, my_fp) {
+                return .Err(AuthError.Other { message: "Credential source changed to a different login" })
+            }
+            let next_fp = auth_source_fingerprint(fresh.clone())
+            std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+                st.source_fingerprint = next_fp.clone()
+                st.creds = fresh.clone()
+            })
+        }
+    }
+    let first = auth_do_refresh_once_fs(a, http_pool, store, proxy_chain)
+    match first {
+        .Err(.Http { status: 400u16, body }) if is_credential_dead_response(400u16, body.clone()) => {
+            if auth_reload_raw_external(a, store) {
+                auth_do_refresh_once_fs(a, http_pool, store, proxy_chain)
+            } else {
+                .Err(AuthError.Http { status: 400u16, body })
+            }
+        },
+        other => other,
+    }
+}
+
+priv fn auth_do_refresh_db(
+    a: KiroAuth,
+    http_pool: HttpPool,
+    store: Option<Store>,
+    proxy_chain: Option<ProxyChain>,
+) -> Result<(), AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let (src, my_login, my_fp) = std.sync.Shared.with_mutex<KiroAuthState, (AuthSource, Option<str>, Option<str>)>(
+        a.inner,
+        |mut st| { (st.source.clone(), st.login_identity.clone(), st.source_fingerprint.clone()) },
+    )
+    if src is .Internal { id } {
+        if store is .Some(s) {
+            let identity = match my_login.clone() {
+                .Some(v) => v,
+                .None => return .Err(AuthError.Other { message: "Credential login identity is unavailable" }),
+            }
+            let doc = match load_internal_credential_for_login(s, id, identity) {
+                .Some(d) => d,
+                .None => return .Err(AuthError.Other { message: "Credential source changed to a different login" }),
+            }
+            let fresh = Creds {}
+            auth_load_document_fields(mut fresh, doc)
+            if !auth_creds_match_login(fresh.clone(), my_login, my_fp) {
+                return .Err(AuthError.Other { message: "Credential source changed to a different login" })
+            }
+            let next_fp = auth_source_fingerprint(fresh.clone())
+            std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+                st.source_fingerprint = next_fp.clone()
+                st.creds = fresh.clone()
+            })
+        }
+    }
+    let resp_val = match auth_send_refresh_http(a, http_pool, proxy_chain) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !auth_is_current_login_db(a, store) {
+        return .Err(AuthError.Other { message: "Discarded token refresh completed for a replaced login" })
+    }
+    if auth_apply_refresh_response(a, resp_val) is .Err(e) {
+        return .Err(e)
+    }
+    auth_persist_db(a, store)
+}
+
+priv fn auth_token_status(
+    a: KiroAuth,
+    now: f64,
+    refresh_threshold_secs: i64,
+) -> (Option<str>, bool, bool, f64, Option<u16>, Option<str>, f64) {
+    std.sync.Shared.with_mutex<KiroAuthState, (Option<str>, bool, bool, f64, Option<u16>, Option<str>, f64)>(
+        a.inner,
+        |mut st| {
+            let tok: Option<str> = match st.creds.access_token {
+                .Some(t) if !t.is_empty() => .Some(t.clone()),
+                _ => .None,
+            }
+            let expiring_soon = match st.creds.expires_at {
+                .Some(e) => e <= now + refresh_threshold_secs.to_f64(),
+                .None => true,
+            }
+            let expired = match st.creds.expires_at {
+                .Some(e) => now >= e,
+                .None => true,
+            }
+            (
+                tok,
+                expiring_soon,
+                expired,
+                st.refresh_retry_at,
+                st.refresh_rejected,
+                auth_lease_account_id(st.clone()),
+                st.lease_wait_seconds,
+            )
+        },
+    )
+}
+
+/// Coordinates cross-process refresh via `credential_refresh_leases` with timed polling
+/// and strict lease ownership: NEVER runs a network refresh without holding the lease.
+priv fn auth_refresh_with_lease_fs(
+    a: KiroAuth,
+    http_pool: HttpPool,
+    store: Option<Store>,
+    refresh_threshold_secs: i64,
+    force: bool,
+    proxy_chain: Option<ProxyChain>,
+) -> Result<(), AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let (previous, _, _, _, _, lease_id_opt, wait_secs) =
+        auth_token_status(a, now_f64(), refresh_threshold_secs)
+    let lid = match lease_id_opt {
+        .Some(lv) => lv,
+        .None => return auth_do_refresh_fs(a, http_pool, store, proxy_chain),
+    }
+    match store {
+        .None => auth_do_refresh_fs(a, http_pool, store, proxy_chain),
+        .Some(s) => {
+            let wait_ns = (wait_secs * 1_000_000_000.0).to_u64()
+            let deadline_ns = kiro_core.mono_ns() + wait_ns
+            let lease_owner: Option<str> = .None
+            loop {
+                if try_acquire_refresh_lease(s, lid.clone(), REFRESH_LEASE_TTL_SECONDS) is .Some(owner) {
+                    lease_owner = .Some(owner)
+                    break
+                }
+                if kiro_core.mono_ns() >= deadline_ns {
+                    if !auth_reload_persisted_for_login_fs(a, store) {
+                        return .Err(AuthError.Other { message: "Credential source changed to a different login" })
+                    }
+                    let cur_creds = std.sync.Shared.with_mutex<KiroAuthState, Creds>(a.inner, |mut st| { st.creds.clone() })
+                    if auth_validate_cred_regions(cur_creds) is .Err(e) {
+                        return .Err(e)
+                    }
+                    let (cur_tok, _, cur_expired, _, _, _, _) = auth_token_status(a, now_f64(), refresh_threshold_secs)
+                    let renewed_elsewhere = cur_tok != previous
+                    if cur_tok.is_some() && !cur_expired && (!force || renewed_elsewhere) {
+                        return .Ok(())
+                    }
+                    return .Err(AuthError.Other {
+                        message: "Credential refresh is owned by another slot; try again shortly",
+                    })
+                }
+                std.sys.Clock.sleep(std.time.millis(50i64))
+            }
+
+            let owner = match lease_owner {
+                .Some(o) => o,
+                .None => return .Err(AuthError.Other {
+                    message: "Credential refresh is owned by another slot; try again shortly",
+                }),
+            }
+            let result: Result<(), AuthError> = {
+                if !auth_reload_persisted_for_login_fs(a, store) {
+                    .Err(AuthError.Other { message: "Credential source changed to a different login" })
+                } else {
+                    let cur_creds = std.sync.Shared.with_mutex<KiroAuthState, Creds>(a.inner, |mut st| { st.creds.clone() })
+                    match auth_validate_cred_regions(cur_creds) {
+                        .Err(e) => .Err(e),
+                        .Ok(()) => {
+                            let (cur_tok, cur_expiring, _, _, _, _, _) =
+                                auth_token_status(a, now_f64(), refresh_threshold_secs)
+                            let renewed_elsewhere = cur_tok != previous
+                            if cur_tok.is_some() && !cur_expiring && (!force || renewed_elsewhere) {
+                                .Ok(())
+                            } else {
+                                auth_do_refresh_fs(a, http_pool, store, proxy_chain)
+                            }
+                        },
+                    }
+                }
+            }
+            release_refresh_lease(s, lid, owner)
+            result
+        },
+    }
+}
+
+priv fn auth_refresh_with_lease_db(
+    a: KiroAuth,
+    http_pool: HttpPool,
+    store: Store,
+    refresh_threshold_secs: i64,
+    force: bool,
+    proxy_chain: Option<ProxyChain>,
+) -> Result<(), AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let (previous, _, _, _, _, lease_id_opt, wait_secs) =
+        auth_token_status(a, now_f64(), refresh_threshold_secs)
+    let lid = match lease_id_opt {
+        .Some(lv) => lv,
+        .None => {
+            let s_opt = Option.Some<Store>(store.share())
+            let r = auth_do_refresh_db(a, http_pool, s_opt, proxy_chain)
+            if move s_opt is .Some(sr) { sr.release() }
+            return r
+        },
+    }
+
+    let wait_ns = (wait_secs * 1_000_000_000.0).to_u64()
+    let deadline_ns = kiro_core.mono_ns() + wait_ns
+    let lease_owner: Option<str> = .None
+    loop {
+        if try_acquire_refresh_lease(store, lid.clone(), REFRESH_LEASE_TTL_SECONDS) is .Some(owner) {
+            lease_owner = .Some(owner)
+            break
+        }
+        if kiro_core.mono_ns() >= deadline_ns {
+            let s_opt = Option.Some<Store>(store.share())
+            let reload_ok = auth_reload_persisted_for_login_db(a, s_opt)
+            if move s_opt is .Some(sr) { sr.release() }
+            if !reload_ok {
+                return .Err(AuthError.Other { message: "Credential source changed to a different login" })
+            }
+            let cur_creds = std.sync.Shared.with_mutex<KiroAuthState, Creds>(a.inner, |mut st| { st.creds.clone() })
+            if auth_validate_cred_regions(cur_creds) is .Err(e) {
+                return .Err(e)
+            }
+            let (cur_tok, _, cur_expired, _, _, _, _) = auth_token_status(a, now_f64(), refresh_threshold_secs)
+            let renewed_elsewhere = cur_tok != previous
+            if cur_tok.is_some() && !cur_expired && (!force || renewed_elsewhere) {
+                return .Ok(())
+            }
+            return .Err(AuthError.Other {
+                message: "Credential refresh is owned by another slot; try again shortly",
+            })
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+
+    let owner = match lease_owner {
+        .Some(o) => o,
+        .None => return .Err(AuthError.Other {
+            message: "Credential refresh is owned by another slot; try again shortly",
+        }),
+    }
+    let s_opt = Option.Some<Store>(store.share())
+    let result: Result<(), AuthError> = {
+        if !auth_reload_persisted_for_login_db(a, s_opt) {
+            .Err(AuthError.Other { message: "Credential source changed to a different login" })
+        } else {
+            let cur_creds = std.sync.Shared.with_mutex<KiroAuthState, Creds>(a.inner, |mut st| { st.creds.clone() })
+            match auth_validate_cred_regions(cur_creds) {
+                .Err(e) => .Err(e),
+                .Ok(()) => {
+                    let (cur_tok, cur_expiring, _, _, _, _, _) =
+                        auth_token_status(a, now_f64(), refresh_threshold_secs)
+                    let renewed_elsewhere = cur_tok != previous
+                    if cur_tok.is_some() && !cur_expiring && (!force || renewed_elsewhere) {
+                        .Ok(())
+                    } else {
+                        auth_do_refresh_db(a, http_pool, s_opt, proxy_chain)
+                    }
+                },
+            }
+        }
+    }
+    if move s_opt is .Some(sr) { sr.release() }
+    release_refresh_lease(store, lid, owner)
+    result
+}
+
+priv fn auth_map_dead(a: KiroAuth, e: AuthError) -> AuthError needs { std.sys.Clock } {
+    let (is_ephemeral, lease_id) = std.sync.Shared.with_mutex<KiroAuthState, (bool, str)>(a.inner, |mut st| {
+        let eph = st.source is .Ephemeral { id: _ }
+        let lid = auth_lease_account_id(st.clone()) ?? "refresh_token account"
+        (eph, lid)
+    })
+    match e {
+        .Http { status, body } if is_credential_dead_response(status, body) => {
+            if is_ephemeral {
+                a.defer_refresh(now_f64() + REJECTED_REFRESH_RETRY_SECONDS, .Some(status))
+            }
+            AuthError.CredentialDead { account: lease_id, status }
+        },
+        other => other.clone(),
+    }
+}
+
+/// Returns a valid bearer access token, refreshing via `http_pool` when within `refresh_threshold_secs`
+/// of expiry, coordinating via per-account `refresh_lock` and SQLite refresh lease when `store` is provided.
+pub fn KiroAuth.access_token(
+    a: KiroAuth,
+    http_pool: HttpPool,
+    store: Option<Store> = .None,
+    refresh_threshold_secs: i64 = 600i64,
+    proxy_chain: Option<ProxyChain> = .None,
+) -> Result<str, AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    if !a.is_current_login(store) {
+        return .Err(AuthError.Other { message: "Credential source changed to a different login" })
+    }
+    let now = now_f64()
+    let (cached, expiring_soon, expired, retry_at, rejected, lease_id, _) =
+        auth_token_status(a, now, refresh_threshold_secs)
+    if cached is .Some(t) && !expiring_soon {
+        return .Ok(t.clone())
+    }
+    if retry_at > now {
+        if cached is .Some(t) && !expired {
+            return .Ok(t)
+        }
+        return match rejected {
+            .Some(status) => .Err(AuthError.CredentialDead {
+                account: lease_id ?? "refresh_token account",
+                status,
+            }),
+            .None => .Err(AuthError.Other {
+                message: "Token refresh failed transiently; retrying within ${REFRESH_RETRY_SECONDS}s",
+            }),
+        }
+    }
+
+    std.sync.Shared.with_mutex<i64, Result<str, AuthError>>(a.refresh_lock, |mut _guard| {
+        if !a.is_current_login(store) {
+            return .Err(AuthError.Other { message: "Credential source changed to a different login" })
+        }
+        let now2 = now_f64()
+        let (c2, exp_soon2, exp2, retry2, rej2, lid2, _) =
+            auth_token_status(a, now2, refresh_threshold_secs)
+        if c2 is .Some(t) && !exp_soon2 {
+            return .Ok(t.clone())
+        }
+        if retry2 > now2 {
+            if c2 is .Some(t) && !exp2 {
+                return .Ok(t)
+            }
+            return match rej2 {
+                .Some(status) => .Err(AuthError.CredentialDead {
+                    account: lid2 ?? "refresh_token account",
+                    status,
+                }),
+                .None => .Err(AuthError.Other {
+                    message: "Token refresh failed transiently; retrying within ${REFRESH_RETRY_SECONDS}s",
+                }),
+            }
+        }
+        // For external SQLite sources, reload external DB + overlay before refreshing (matches `src/auth.rs:922`).
+        let is_sqlite = std.sync.Shared.with_mutex<KiroAuthState, bool>(
+            a.inner,
+            |mut st| { st.source is .Sqlite { path: _ } },
+        )
+        if is_sqlite {
+            if !auth_reload_raw_external(a, store) {
+                return .Err(AuthError.Other { message: "Credential source changed to a different login" })
+            }
+            auth_apply_overlay_fs(a, store)
+            let cur_creds = std.sync.Shared.with_mutex<KiroAuthState, Creds>(a.inner, |mut st| { st.creds.clone() })
+            if auth_validate_cred_regions(cur_creds) is .Err(e) {
+                return .Err(e)
+            }
+            let (c3, exp_soon3, _, _, _, _, _) = auth_token_status(a, now_f64(), refresh_threshold_secs)
+            if c3 is .Some(t) && !exp_soon3 {
+                return .Ok(t)
+            }
+        }
+
+        match auth_refresh_with_lease_fs(a, http_pool, store, refresh_threshold_secs, false, proxy_chain) {
+            .Ok(()) => {
+                a.defer_refresh(0.0, .None)
+                let tok = std.sync.Shared.with_mutex<KiroAuthState, Option<str>>(a.inner, |mut st| {
+                    st.creds.access_token.clone()
+                })
+                match tok {
+                    .Some(t) if !t.is_empty() => .Ok(t),
+                    _ => .Err(AuthError.Other { message: "Failed to obtain access token" }),
+                }
+            },
+            .Err(e) if is_transient_refresh_error(e.clone()) => {
+                std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+                    st.refresh_retry_at = now_f64() + REFRESH_RETRY_SECONDS
+                })
+                let (c_after, _, exp_after, _, _, _, _) =
+                    auth_token_status(a, now_f64(), refresh_threshold_secs)
+                if c_after is .Some(t) && !exp_after {
+                    .Ok(t)
+                } else {
+                    .Err(e)
+                }
+            },
+            .Err(e) => .Err(auth_map_dead(a, e)),
+        }
+    })
+}
+
+/// Worker-safe variant of `access_token` needing only shareable services (`kiro_sqlite.Native`,
+/// `kiro_crypto.Native`, `std.sys.Clock` — no `std.sys.Env`/`std.sys.Fs`).
+/// Shares the exact same `refresh_lock`, `credential_refresh_leases` wait/reload/release loop,
+/// `is_current_login` guard, proxy failover, and full rotated-token persistence as `access_token`.
+pub fn KiroAuth.access_token_worker(
+    a: KiroAuth,
+    http_pool: HttpPool,
+    store: Store,
+    refresh_threshold_secs: i64 = 600i64,
+    proxy_chain: Option<ProxyChain> = .None,
+) -> Result<str, AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let s_opt = Option.Some<Store>(store.share())
+    let ok_login = auth_is_current_login_db(a, s_opt)
+    if move s_opt is .Some(sr) { sr.release() }
+    if !ok_login {
+        return .Err(AuthError.Other { message: "Credential source changed to a different login" })
+    }
+    let now = now_f64()
+    let (cached, expiring_soon, expired, retry_at, rejected, lease_id, _) =
+        auth_token_status(a, now, refresh_threshold_secs)
+    if cached is .Some(t) && !expiring_soon {
+        return .Ok(t.clone())
+    }
+    if retry_at > now {
+        if cached is .Some(t) && !expired {
+            return .Ok(t)
+        }
+        return match rejected {
+            .Some(status) => .Err(AuthError.CredentialDead {
+                account: lease_id ?? "refresh_token account",
+                status,
+            }),
+            .None => .Err(AuthError.Other {
+                message: "Token refresh failed transiently; retrying within ${REFRESH_RETRY_SECONDS}s",
+            }),
+        }
+    }
+
+    std.sync.Shared.with_mutex<i64, Result<str, AuthError>>(a.refresh_lock, |mut _guard| {
+        let s_opt2 = Option.Some<Store>(store.share())
+        let ok_login2 = auth_is_current_login_db(a, s_opt2)
+        if move s_opt2 is .Some(sr) { sr.release() }
+        if !ok_login2 {
+            return .Err(AuthError.Other { message: "Credential source changed to a different login" })
+        }
+        let now2 = now_f64()
+        let (c2, exp_soon2, exp2, retry2, rej2, lid2, _) =
+            auth_token_status(a, now2, refresh_threshold_secs)
+        if c2 is .Some(t) && !exp_soon2 {
+            return .Ok(t.clone())
+        }
+        if retry2 > now2 {
+            if c2 is .Some(t) && !exp2 {
+                return .Ok(t)
+            }
+            return match rej2 {
+                .Some(status) => .Err(AuthError.CredentialDead {
+                    account: lid2 ?? "refresh_token account",
+                    status,
+                }),
+                .None => .Err(AuthError.Other {
+                    message: "Token refresh failed transiently; retrying within ${REFRESH_RETRY_SECONDS}s",
+                }),
+            }
+        }
+
+        match auth_refresh_with_lease_db(a, http_pool, store, refresh_threshold_secs, false, proxy_chain) {
+            .Ok(()) => {
+                a.defer_refresh(0.0, .None)
+                let tok = std.sync.Shared.with_mutex<KiroAuthState, Option<str>>(a.inner, |mut st| {
+                    st.creds.access_token.clone()
+                })
+                match tok {
+                    .Some(t) if !t.is_empty() => .Ok(t),
+                    _ => .Err(AuthError.Other { message: "Failed to obtain access token" }),
+                }
+            },
+            .Err(e) if is_transient_refresh_error(e.clone()) => {
+                std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+                    st.refresh_retry_at = now_f64() + REFRESH_RETRY_SECONDS
+                })
+                let (c_after, _, exp_after, _, _, _, _) =
+                    auth_token_status(a, now_f64(), refresh_threshold_secs)
+                if c_after is .Some(t) && !exp_after {
+                    .Ok(t)
+                } else {
+                    .Err(e)
+                }
+            },
+            .Err(e) => .Err(auth_map_dead(a, e)),
+        }
+    })
+}
+
+/// Forces an immediate token refresh (e.g., on upstream HTTP 403), serialized by `refresh_lock`
+/// and coordinated by `credential_refresh_leases`.
+pub fn KiroAuth.force_refresh(
+    a: KiroAuth,
+    http_pool: HttpPool,
+    store: Option<Store> = .None,
+    proxy_chain: Option<ProxyChain> = .None,
+) -> Result<str, AuthError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    std.sync.Shared.with_mutex<i64, Result<str, AuthError>>(a.refresh_lock, |mut _guard| {
+        let now = now_f64()
+        let (_, _, _, retry_at, rejected, lease_id, _) = auth_token_status(a, now, 600i64)
+        if retry_at > now {
+            return match rejected {
+                .Some(status) => .Err(AuthError.CredentialDead {
+                    account: lease_id ?? "refresh_token account",
+                    status,
+                }),
+                .None => .Err(AuthError.Other {
+                    message: "Token refresh failed transiently; retrying within ${REFRESH_RETRY_SECONDS}s",
+                }),
+            }
+        }
+        match auth_refresh_with_lease_fs(a, http_pool, store, 600i64, true, proxy_chain) {
+            .Ok(()) => {
+                a.defer_refresh(0.0, .None)
+                let tok = std.sync.Shared.with_mutex<KiroAuthState, Option<str>>(a.inner, |mut st| {
+                    st.creds.access_token.clone()
+                })
+                match tok {
+                    .Some(t) if !t.is_empty() => .Ok(t),
+                    _ => .Err(AuthError.Other { message: "Failed to obtain access token" }),
+                }
+            },
+            .Err(e) if is_transient_refresh_error(e.clone()) => {
+                std.sync.Shared.with_mutex<KiroAuthState, ()>(a.inner, |mut st| {
+                    st.refresh_retry_at = now_f64() + REFRESH_RETRY_SECONDS
+                })
+                .Err(e)
+            },
+            .Err(e) => .Err(auth_map_dead(a, e)),
+        }
+    })
+}

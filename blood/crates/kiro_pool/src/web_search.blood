@@ -1,0 +1,672 @@
+/// `web_search` through the Kiro MCP API (`src/web_search.rs` + Path A / Path B helpers).
+///
+/// - Path A answers native Anthropic server-side search (`type: "web_search_*"`) directly
+///   and ALWAYS works regardless of `WEB_SEARCH_ENABLED`.
+/// - Path B auto-injects a `web_search` tool specification and intercepts model `web_search`
+///   tool calls ONLY when `WEB_SEARCH_ENABLED` is opted in.
+/// - All upstream MCP calls use `upstream_http` (audited OpenSSL TLS) and OpenSSL CSPRNG.
+namespace kiro_pool
+
+pub const WEB_SEARCH_TOOL_NAME: str = "web_search"
+pub const WEB_SEARCH_DESCRIPTION: str =
+    "Search the web for current information. Use when you need up-to-date data from the internet."
+pub const WEB_SEARCH_QUERY_PREFIX: str = "Perform a web search for the query: "
+pub const WEB_SEARCH_TIMEOUT_MS: i32 = 60_000i32
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WebSearchProtocol {
+    Anthropic,
+    OpenAI,
+}
+
+pub struct WebSearchResult {
+    pub tool_use_id: str,
+    pub results: std.json.Value,
+}
+
+/// JSON Schema for the `web_search` tool (`{"type": "object", "properties": {"query": ...}, "required": ["query"]}`).
+pub fn web_search_schema() -> std.json.Value {
+    let q_prop = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut q_prop, "type", kiro_core.json_str("string"))
+    kiro_core.json_obj_set(mut q_prop, "description", kiro_core.json_str("Search query"))
+
+    let props = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut props, "query", move q_prop)
+
+    let req_arr = Vec.new<std.json.Value>()
+    req_arr.push(kiro_core.json_str("query"))
+
+    let schema = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut schema, "type", kiro_core.json_str("object"))
+    kiro_core.json_obj_set(mut schema, "properties", move props)
+    kiro_core.json_obj_set(mut schema, "required", kiro_core.json_list(move req_arr))
+    schema
+}
+
+/// Builds the protocol-specific `web_search` tool definition for Path B auto-injection.
+pub fn web_search_tool_spec(protocol: WebSearchProtocol) -> std.json.Value {
+    match protocol {
+        .Anthropic => {
+            let t = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut t, "name", kiro_core.json_str(WEB_SEARCH_TOOL_NAME))
+            kiro_core.json_obj_set(mut t, "description", kiro_core.json_str(WEB_SEARCH_DESCRIPTION))
+            kiro_core.json_obj_set(mut t, "input_schema", web_search_schema())
+            t
+        },
+        .OpenAI => {
+            let func = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut func, "name", kiro_core.json_str(WEB_SEARCH_TOOL_NAME))
+            kiro_core.json_obj_set(mut func, "description", kiro_core.json_str(WEB_SEARCH_DESCRIPTION))
+            kiro_core.json_obj_set(mut func, "parameters", web_search_schema())
+
+            let t = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut t, "type", kiro_core.json_str("function"))
+            kiro_core.json_obj_set(mut t, "function", move func)
+            t
+        },
+    }
+}
+
+/// Path B opt-in auto-injection: appends `web_search` tool to `req.tools` when `enabled` is true
+/// and no `web_search` tool is already declared. Returns `true` if a tool was injected.
+pub fn inject_web_search_tool(
+    mut req: std.json.Value,
+    protocol: WebSearchProtocol,
+    enabled: bool,
+) -> bool {
+    if !enabled || !req.is_object() {
+        return false
+    }
+    let existing = Vec.new<std.json.Value>()
+    match kiro_core.json_get(req.clone(), "tools") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let item = items.get(i).clone()
+                let direct_name = kiro_core.json_get_str(item.clone(), "name") == .Some(WEB_SEARCH_TOOL_NAME)
+                let fn_name = match kiro_core.json_pointer(item.clone(), "/function/name") {
+                    .Some(v) => v.as_str() == .Some(WEB_SEARCH_TOOL_NAME),
+                    .None => false,
+                }
+                if direct_name || fn_name {
+                    return false
+                }
+                existing.push(move item)
+            }
+        },
+        .Some(other) if !other.is_null() => return false,
+        _ => {},
+    }
+    existing.push(web_search_tool_spec(protocol))
+    kiro_core.json_obj_set(mut req, "tools", kiro_core.json_list(move existing))
+    true
+}
+
+/// Normalizes Anthropic native server-side `web_search*` tool declarations in place so
+/// `input_schema` and `description` are always populated. Returns `true` if any native
+/// `web_search` tool was present.
+pub fn normalize_native_web_search(mut req: std.json.Value) -> bool {
+    let tools_val = match kiro_core.json_get(req.clone(), "tools") {
+        .Some(v) if v.is_array() => v,
+        _ => return false,
+    }
+    let items = match tools_val {
+        .List { items } => items,
+        _ => return false,
+    }
+    let native = false
+    let updated = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0u64..items.len() {
+        let t = items.get(i).clone()
+        let is_ws_type = match kiro_core.json_get_str(t.clone(), "type") {
+            .Some(k) => kiro_core.strip_prefix(k, WEB_SEARCH_TOOL_NAME).is_some(),
+            .None => false,
+        }
+        if is_ws_type {
+            native = true
+            let has_schema = match kiro_core.json_get(t.clone(), "input_schema") {
+                .Some(sv) if !sv.is_null() => true,
+                _ => false,
+            }
+            if !has_schema {
+                kiro_core.json_obj_set(mut t, "input_schema", web_search_schema())
+            }
+            let has_desc = match kiro_core.json_get_str(t.clone(), "description") {
+                .Some(d) if !kiro_core.str_trim(d).is_empty() => true,
+                _ => false,
+            }
+            if !has_desc {
+                kiro_core.json_obj_set(mut t, "description", kiro_core.json_str(WEB_SEARCH_DESCRIPTION))
+            }
+        }
+        updated.push(move t)
+    }
+    if native {
+        kiro_core.json_obj_set(mut req, "tools", kiro_core.json_list(move updated))
+    }
+    native
+}
+
+/// Detects Path A: Anthropic request whose sole declared tool has `type` starting with `"web_search_"`.
+pub fn is_native_web_search_only(req: std.json.Value) -> bool {
+    match kiro_core.json_get(req, "tools") {
+        .Some(.List { items }) if items.len() == 1u64 => {
+            match kiro_core.json_get_str(items.get(0u64).clone(), "type") {
+                .Some(k) => kiro_core.strip_prefix(k, "web_search_").is_some(),
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Returns true when a model tool call targets `web_search` (Path B interception).
+pub fn is_web_search_tool_call(tool_name: str) -> bool {
+    tool_name == WEB_SEARCH_TOOL_NAME
+}
+
+/// Extracts the search query from the first Anthropic message (`content` string or text blocks),
+/// stripping `"Perform a web search for the query: "` when present.
+pub fn extract_web_search_query(messages: std.json.Value) -> Option<str> {
+    let first = match messages {
+        .List { items } if items.len() > 0u64 => items.get(0u64).clone(),
+        _ => return .None,
+    }
+    let content = match kiro_core.json_get(first, "content") {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let text = match content {
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let acc = std.text.with_capacity(64u64)
+            for i in 0u64..items.len() {
+                let blk = items.get(i).clone()
+                if kiro_core.json_get_str(blk.clone(), "type") == .Some("text") {
+                    if kiro_core.json_get_str(blk, "text") is .Some(t) {
+                        acc.push(t)
+                    }
+                }
+            }
+            acc
+        },
+        _ => return .None,
+    }
+    let stripped = kiro_core.strip_prefix(text.clone(), WEB_SEARCH_QUERY_PREFIX) ?? text
+    let q = kiro_core.str_trim(stripped)
+    if q.is_empty() { .None } else { .Some(q) }
+}
+
+priv fn ws_random_alnum(n: u64) -> str needs { kiro_crypto.Native } {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let raw: Vec<u8> = try { kiro_crypto.random_bytes(n)? } catch { _ => Vec.new<u8>() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = if i < raw.len() { raw[i] } else { 0u8 }
+        out.push_byte(alphabet[(b.to_u64()) % 62u64])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Executes a Kiro MCP `tools/call` (`web_search`) request with a pre-fetched bearer token.
+pub fn call_kiro_web_search_with_token(
+    query: str,
+    q_host: str,
+    token: str,
+    profile_arn: Option<str>,
+    http_pool: HttpPool,
+    proxy_url: Option<str> = .None,
+) -> Option<WebSearchResult> needs { kiro_crypto.Native, std.sys.Clock } {
+    let req_id = "web_search_tooluse_${ws_random_alnum(22u64)}_${kiro_core.now_ms()}_${ws_random_alnum(8u64)}"
+    let uuid_s = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "00000000000000000000000000000000" }
+    let tool_use_id = "srvtoolu_${uuid_s[0u64..32u64]}"
+
+    let args = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut args, "query", kiro_core.json_str(query))
+
+    let params = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut params, "name", kiro_core.json_str(WEB_SEARCH_TOOL_NAME))
+    kiro_core.json_obj_set(mut params, "arguments", move args)
+
+    let body_val = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut body_val, "id", kiro_core.json_str(req_id))
+    kiro_core.json_obj_set(mut body_val, "jsonrpc", kiro_core.json_str("2.0"))
+    kiro_core.json_obj_set(mut body_val, "method", kiro_core.json_str("tools/call"))
+    kiro_core.json_obj_set(mut body_val, "params", move params)
+
+    let body_str = body_val.encode()
+    let body_bytes = Vec.with_capacity<u8>(body_str.len())
+    for i in 0u64..body_str.len() {
+        body_bytes.push(body_str.byte(i))
+    }
+
+    let headers = Vec.new<kiro_core.HeaderPair>()
+    headers.push(kiro_core.HeaderPair { name: "Content-Type", value: "application/json" })
+    headers.push(kiro_core.HeaderPair { name: "Authorization", value: "Bearer $token" })
+    headers.push(kiro_core.HeaderPair { name: "x-amzn-codewhisperer-optout", value: "false" })
+    if profile_arn is .Some(arn) && !arn.is_empty() {
+        headers.push(kiro_core.HeaderPair { name: "x-amzn-kiro-profile-arn", value: arn.clone() })
+    }
+
+    let req = HttpRequest {
+        method: "POST",
+        url: "$q_host/mcp",
+        headers,
+        body: move body_bytes,
+        connect_timeout_ms: WEB_SEARCH_TIMEOUT_MS,
+        read_timeout_ms: WEB_SEARCH_TIMEOUT_MS,
+        proxy_url: proxy_url.clone(),
+    }
+    let (head, resp_bytes) = match send_request_buffered(http_pool, req, 4_194_304u64) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if head.status < 200u16 || head.status >= 300u16 {
+        return .None
+    }
+    let resp_text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move resp_bytes))
+    let v: std.json.Value = try { std.json.Value.parse(resp_text)? } catch { _ => return .None }
+    if kiro_core.json_get(v.clone(), "error") is .Some(err_v) && !err_v.is_null() {
+        return .None
+    }
+    let text = match kiro_core.json_pointer(v, "/result/content/0/text") {
+        .Some(tv) => tv.as_str() ?? "{}",
+        .None => "{}",
+    }
+    let results: std.json.Value = try { std.json.Value.parse(text)? } catch { _ => return .None }
+    .Some(WebSearchResult { tool_use_id, results })
+}
+
+/// Executes a Kiro MCP `web_search` call using `KiroAuth` via `upstream_http`.
+pub fn call_kiro_web_search(
+    query: str,
+    auth: KiroAuth,
+    http_pool: HttpPool,
+    store: Store,
+    proxy_url: Option<str> = .None,
+    refresh_threshold_secs: i64 = 600i64,
+) -> Option<WebSearchResult> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let no_proxy: Option<ProxyChain> = .None
+    let token_res = auth.access_token_worker(http_pool, store, refresh_threshold_secs, no_proxy)
+    if move no_proxy is .Some(p) { p.release() }
+    let token = match token_res {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    call_kiro_web_search_with_token(
+        query,
+        auth.q_host(),
+        token,
+        auth.request_profile_arn(),
+        http_pool,
+        proxy_url,
+    )
+}
+
+/// Formats an epoch-millisecond timestamp into `"DD Mon YYYY HH:MM:SS"`.
+pub fn format_web_search_date(ms: f64) -> Option<str> {
+    if !std.f64.is_finite(ms) {
+        return .None
+    }
+    let secs = (ms / 1000.0).to_i64().to_f64()
+    let iso = iso_from_epoch(secs)
+    let (date, time) = match kiro_core.str_split_once_byte(iso, 'T') {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    let parts = kiro_core.str_split_byte(date, '-')
+    if parts.len() != 3u64 || time.len() < 8u64 {
+        return .None
+    }
+    let y = parts[0u64]
+    let m = match kiro_core.parse_u64(parts[1u64]) {
+        .Some(v) if v >= 1u64 && v <= 12u64 => v,
+        _ => return .None,
+    }
+    let day = parts[2u64]
+    let months: [str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    let mon = months[m - 1u64]
+    let hms = time[0u64..8u64].clone()
+    .Some("$day $mon $y $hms")
+}
+
+/// Formats Kiro MCP `web_search` results into the markdown `<web_search>` summary block.
+pub fn format_web_search_summary(query: str, results: std.json.Value) -> str {
+    let out = std.text.with_capacity(256u64)
+    out.push("\n<web_search>\nSearch results for \"$query\":\n\n")
+    match kiro_core.json_get(results, "results") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let r = items.get(i).clone()
+                let title = kiro_core.json_get_str(r.clone(), "title") ?? "Untitled"
+                let idx = i + 1u64
+                out.push("$idx. Title: **$title**\n")
+                if kiro_core.json_get_f64(r.clone(), "publishedDate") is .Some(d) && d != 0.0 {
+                    if format_web_search_date(d) is .Some(ds) {
+                        out.push("   Published: $ds\n")
+                    }
+                }
+                if kiro_core.json_get_str(r.clone(), "url") is .Some(u) && !u.is_empty() {
+                    out.push("   URL: $u\n")
+                }
+                if kiro_core.json_get_str(r, "snippet") is .Some(sn) && !sn.is_empty() {
+                    out.push("   $sn\n")
+                }
+                out.push("\n")
+            }
+        },
+        _ => out.push("No results found.\n"),
+    }
+    out.push("</web_search>\n")
+    out
+}
+
+/// Maps Kiro MCP `web_search` results into Anthropic `web_search_result` content blocks.
+pub fn format_web_search_content(results: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if kiro_core.json_get(results, "results") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let r = items.get(i).clone()
+            let title = kiro_core.json_get(r.clone(), "title") ?? kiro_core.json_str("")
+            let url = kiro_core.json_get(r.clone(), "url") ?? kiro_core.json_str("")
+            let snippet = kiro_core.json_get(r, "snippet") ?? kiro_core.json_str("")
+            let item = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut item, "type", kiro_core.json_str("web_search_result"))
+            kiro_core.json_obj_set(mut item, "title", move title)
+            kiro_core.json_obj_set(mut item, "url", move url)
+            kiro_core.json_obj_set(mut item, "encrypted_content", move snippet)
+            kiro_core.json_obj_set(mut item, "page_age", kiro_core.json_null())
+            out.push(move item)
+        }
+    }
+    out
+}
+
+/// Splits UTF-8 `text` into chunks of at most `size` Unicode scalar values.
+pub fn web_search_chunks(text: str, size: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if text.is_empty() || size == 0u64 {
+        return out
+    }
+    let n = text.len()
+    let start: u64 = 0u64
+    let chars: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if (text.byte(i) & 0xc0u8) != 0x80u8 {
+            if chars >= size {
+                out.push(text[start..i].clone())
+                start = i
+                chars = 0u64
+            }
+            chars += 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+priv fn ws_sse(event: str, data: std.json.Value) -> str {
+    "event: $event\ndata: ${data.encode()}\n\n"
+}
+
+/// Builds the non-streaming Path A Anthropic Messages response for native `web_search`.
+pub fn build_native_web_search_response(
+    message_id: str,
+    model: str,
+    query: str,
+    tool_use_id: str,
+    results: std.json.Value,
+    input_tokens: i64,
+    output_tokens: i64,
+) -> std.json.Value {
+    let summary = format_web_search_summary(query.clone(), results.clone())
+    let search_items = format_web_search_content(results)
+
+    let q_in = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut q_in, "query", kiro_core.json_str(query))
+
+    let b0 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut b0, "type", kiro_core.json_str("server_tool_use"))
+    kiro_core.json_obj_set(mut b0, "id", kiro_core.json_str(tool_use_id.clone()))
+    kiro_core.json_obj_set(mut b0, "name", kiro_core.json_str(WEB_SEARCH_TOOL_NAME))
+    kiro_core.json_obj_set(mut b0, "input", move q_in)
+
+    let b1 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut b1, "type", kiro_core.json_str("web_search_tool_result"))
+    kiro_core.json_obj_set(mut b1, "tool_use_id", kiro_core.json_str(tool_use_id))
+    kiro_core.json_obj_set(mut b1, "content", kiro_core.json_list(move search_items))
+
+    let b2 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut b2, "type", kiro_core.json_str("text"))
+    kiro_core.json_obj_set(mut b2, "text", kiro_core.json_str(summary))
+
+    let content = Vec.new<std.json.Value>()
+    content.push(move b0)
+    content.push(move b1)
+    content.push(move b2)
+
+    let usage = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut usage, "input_tokens", kiro_core.json_i64(input_tokens))
+    kiro_core.json_obj_set(mut usage, "output_tokens", kiro_core.json_i64(output_tokens))
+
+    let resp = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut resp, "id", kiro_core.json_str(message_id))
+    kiro_core.json_obj_set(mut resp, "type", kiro_core.json_str("message"))
+    kiro_core.json_obj_set(mut resp, "role", kiro_core.json_str("assistant"))
+    kiro_core.json_obj_set(mut resp, "content", kiro_core.json_list(move content))
+    kiro_core.json_obj_set(mut resp, "model", kiro_core.json_str(model))
+    kiro_core.json_obj_set(mut resp, "stop_reason", kiro_core.json_str("end_turn"))
+    kiro_core.json_obj_set(mut resp, "stop_sequence", kiro_core.json_null())
+    kiro_core.json_obj_set(mut resp, "usage", move usage)
+    resp
+}
+
+/// Builds the streaming Path A Anthropic SSE transcript for native `web_search`.
+pub fn build_native_web_search_sse(
+    message_id: str,
+    model: str,
+    query: str,
+    tool_use_id: str,
+    results: std.json.Value,
+    input_tokens: i64,
+    output_tokens: i64,
+) -> str {
+    let summary = format_web_search_summary(query.clone(), results.clone())
+    let search_items = format_web_search_content(results)
+    let out = std.text.with_capacity(1024u64)
+
+    // message_start
+    let start_usage = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut start_usage, "input_tokens", kiro_core.json_i64(input_tokens))
+    kiro_core.json_obj_set(mut start_usage, "output_tokens", kiro_core.json_i64(0i64))
+    let msg = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut msg, "id", kiro_core.json_str(message_id))
+    kiro_core.json_obj_set(mut msg, "type", kiro_core.json_str("message"))
+    kiro_core.json_obj_set(mut msg, "role", kiro_core.json_str("assistant"))
+    kiro_core.json_obj_set(mut msg, "model", kiro_core.json_str(model))
+    kiro_core.json_obj_set(mut msg, "content", kiro_core.json_empty_list())
+    kiro_core.json_obj_set(mut msg, "stop_reason", kiro_core.json_null())
+    kiro_core.json_obj_set(mut msg, "usage", move start_usage)
+    let ev_start = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut ev_start, "type", kiro_core.json_str("message_start"))
+    kiro_core.json_obj_set(mut ev_start, "message", move msg)
+    out.push(ws_sse("message_start", ev_start))
+
+    // index 0: server_tool_use
+    let cb0 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cb0, "id", kiro_core.json_str(tool_use_id.clone()))
+    kiro_core.json_obj_set(mut cb0, "type", kiro_core.json_str("server_tool_use"))
+    kiro_core.json_obj_set(mut cb0, "name", kiro_core.json_str(WEB_SEARCH_TOOL_NAME))
+    kiro_core.json_obj_set(mut cb0, "input", kiro_core.json_empty_obj())
+    let cbs0 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cbs0, "type", kiro_core.json_str("content_block_start"))
+    kiro_core.json_obj_set(mut cbs0, "index", kiro_core.json_i64(0i64))
+    kiro_core.json_obj_set(mut cbs0, "content_block", move cb0)
+    out.push(ws_sse("content_block_start", cbs0))
+
+    let q_obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut q_obj, "query", kiro_core.json_str(query))
+    let d0 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut d0, "type", kiro_core.json_str("input_json_delta"))
+    kiro_core.json_obj_set(mut d0, "partial_json", kiro_core.json_str(kiro_core.pyjson_dumps(q_obj)))
+    let cbd0 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cbd0, "type", kiro_core.json_str("content_block_delta"))
+    kiro_core.json_obj_set(mut cbd0, "index", kiro_core.json_i64(0i64))
+    kiro_core.json_obj_set(mut cbd0, "delta", move d0)
+    out.push(ws_sse("content_block_delta", cbd0))
+
+    let stop0 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut stop0, "type", kiro_core.json_str("content_block_stop"))
+    kiro_core.json_obj_set(mut stop0, "index", kiro_core.json_i64(0i64))
+    out.push(ws_sse("content_block_stop", stop0))
+
+    // index 1: web_search_tool_result
+    let cb1 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cb1, "type", kiro_core.json_str("web_search_tool_result"))
+    kiro_core.json_obj_set(mut cb1, "tool_use_id", kiro_core.json_str(tool_use_id))
+    kiro_core.json_obj_set(mut cb1, "content", kiro_core.json_list(move search_items))
+    let cbs1 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cbs1, "type", kiro_core.json_str("content_block_start"))
+    kiro_core.json_obj_set(mut cbs1, "index", kiro_core.json_i64(1i64))
+    kiro_core.json_obj_set(mut cbs1, "content_block", move cb1)
+    out.push(ws_sse("content_block_start", cbs1))
+
+    let stop1 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut stop1, "type", kiro_core.json_str("content_block_stop"))
+    kiro_core.json_obj_set(mut stop1, "index", kiro_core.json_i64(1i64))
+    out.push(ws_sse("content_block_stop", stop1))
+
+    // index 2: text summary streamed in 100-char chunks
+    let cb2 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cb2, "type", kiro_core.json_str("text"))
+    kiro_core.json_obj_set(mut cb2, "text", kiro_core.json_str(""))
+    let cbs2 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cbs2, "type", kiro_core.json_str("content_block_start"))
+    kiro_core.json_obj_set(mut cbs2, "index", kiro_core.json_i64(2i64))
+    kiro_core.json_obj_set(mut cbs2, "content_block", move cb2)
+    out.push(ws_sse("content_block_start", cbs2))
+
+    for piece in web_search_chunks(summary, 100u64) {
+        let dt = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut dt, "type", kiro_core.json_str("text_delta"))
+        kiro_core.json_obj_set(mut dt, "text", kiro_core.json_str(piece))
+        let cbd2 = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut cbd2, "type", kiro_core.json_str("content_block_delta"))
+        kiro_core.json_obj_set(mut cbd2, "index", kiro_core.json_i64(2i64))
+        kiro_core.json_obj_set(mut cbd2, "delta", move dt)
+        out.push(ws_sse("content_block_delta", cbd2))
+    }
+
+    let stop2 = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut stop2, "type", kiro_core.json_str("content_block_stop"))
+    kiro_core.json_obj_set(mut stop2, "index", kiro_core.json_i64(2i64))
+    out.push(ws_sse("content_block_stop", stop2))
+
+    // message_delta + message_stop
+    let md_delta = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut md_delta, "stop_reason", kiro_core.json_str("end_turn"))
+    kiro_core.json_obj_set(mut md_delta, "stop_sequence", kiro_core.json_null())
+    let md_usage = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut md_usage, "output_tokens", kiro_core.json_i64(output_tokens))
+    let md = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut md, "type", kiro_core.json_str("message_delta"))
+    kiro_core.json_obj_set(mut md, "delta", move md_delta)
+    kiro_core.json_obj_set(mut md, "usage", move md_usage)
+    out.push(ws_sse("message_delta", md))
+
+    let ms = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut ms, "type", kiro_core.json_str("message_stop"))
+    out.push(ws_sse("message_stop", ms))
+    out
+}
+
+// ----- Unit tests ---------------------------------------------------------------------------
+
+test "web search path A detection normalization and path B opt-in injection" {
+    // Path B opt-in off: never injects.
+    let req_off = kiro_core.json_empty_obj()
+    assert !inject_web_search_tool(mut req_off, WebSearchProtocol.Anthropic, false)
+    assert kiro_core.json_get(req_off, "tools").is_none()
+
+    // Path B opt-in on: injects Anthropic tool once, idempotently.
+    let req_anth = kiro_core.json_empty_obj()
+    assert inject_web_search_tool(mut req_anth, WebSearchProtocol.Anthropic, true)
+    assert !inject_web_search_tool(mut req_anth, WebSearchProtocol.Anthropic, true)
+    assert kiro_core.json_pointer(req_anth, "/tools/0/name") == .Some(kiro_core.json_str("web_search"))
+
+    // Path B opt-in on: injects OpenAI function tool once, idempotently.
+    let req_oai = kiro_core.json_empty_obj()
+    assert inject_web_search_tool(mut req_oai, WebSearchProtocol.OpenAI, true)
+    assert !inject_web_search_tool(mut req_oai, WebSearchProtocol.OpenAI, true)
+    assert kiro_core.json_pointer(req_oai, "/tools/0/function/name") == .Some(kiro_core.json_str("web_search"))
+
+    // Path A native web_search_20250305 detection + normalization.
+    let native_req: std.json.Value = try {
+        std.json.Value.parse("{\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}")?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert is_native_web_search_only(native_req.clone())
+    assert normalize_native_web_search(mut native_req)
+    assert kiro_core.json_pointer(native_req.clone(), "/tools/0/input_schema/type") == .Some(kiro_core.json_str("object"))
+    assert kiro_core.json_pointer(native_req, "/tools/0/description").is_some()
+    assert is_web_search_tool_call("web_search")
+    assert !is_web_search_tool_call("read_file")
+}
+
+test "web search query extraction formatting date chunks and native payloads" {
+    let msgs_str: std.json.Value = try {
+        std.json.Value.parse("[{\"role\":\"user\",\"content\":\"Perform a web search for the query: rust 2026\"}]")?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert extract_web_search_query(msgs_str) == .Some("rust 2026")
+
+    let msgs_arr: std.json.Value = try {
+        std.json.Value.parse("[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Perform a web search for the query: \"},{\"type\":\"text\",\"text\":\"blood lang\"}]}]")?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert extract_web_search_query(msgs_arr) == .Some("blood lang")
+
+    // 2025-06-15T12:30:45Z = 1749990645000 ms
+    assert format_web_search_date(1_749_990_645_000.0) == .Some("15 Jun 2025 12:30:45")
+
+    let results: std.json.Value = try {
+        std.json.Value.parse("{\"results\":[{\"title\":\"Blood Lang\",\"url\":\"https://blood.test\",\"snippet\":\"Safe systems\",\"publishedDate\":1749990645000}]}")?
+    } catch {
+        _ => { assert false; return }
+    }
+    let sum = format_web_search_summary("blood lang", results.clone())
+    assert kiro_core.str_contains(sum, "<web_search>")
+    assert kiro_core.str_contains(sum, "1. Title: **Blood Lang**")
+    assert kiro_core.str_contains(sum, "Published: 15 Jun 2025 12:30:45")
+    assert kiro_core.str_contains(sum, "URL: https://blood.test")
+    assert kiro_core.str_contains(sum, "Safe systems")
+
+    let blocks = format_web_search_content(results.clone())
+    assert blocks.len() == 1u64
+    assert kiro_core.json_get_str(blocks[0u64].clone(), "type") == .Some("web_search_result")
+    assert kiro_core.json_get_str(blocks[0u64].clone(), "encrypted_content") == .Some("Safe systems")
+
+    // Multibyte UTF-8 chunking never splits a character.
+    let cs = web_search_chunks("가나다라마", 2u64)
+    assert cs.len() == 3u64
+    assert cs[0u64] == "가나"
+    assert cs[1u64] == "다라"
+    assert cs[2u64] == "마"
+
+    let resp = build_native_web_search_response("msg_1", "claude-sonnet-4-5", "blood lang", "srvtoolu_1", results.clone(), 12i64, 34i64)
+    assert kiro_core.json_get_str(resp.clone(), "stop_reason") == .Some("end_turn")
+    assert kiro_core.json_pointer(resp, "/content/0/type") == .Some(kiro_core.json_str("server_tool_use"))
+
+    let sse_text = build_native_web_search_sse("msg_1", "claude-sonnet-4-5", "blood lang", "srvtoolu_1", results, 12i64, 34i64)
+    assert kiro_core.str_contains(sse_text, "event: message_start\n")
+    assert kiro_core.str_contains(sse_text, "event: message_stop\n")
+}

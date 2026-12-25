@@ -1,0 +1,43 @@
+/// Native `libsqlite3` FFI wrapper for byte-for-byte SQLite compatibility with
+/// existing `data/dashboard.sqlite3` files (WAL, triggers, UPSERT, PRAGMA table_info, BLOBs).
+Package {
+    name: "kiro_sqlite"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "kiro_sql_open",
+            "kiro_sql_close",
+            "kiro_sql_exec",
+            "kiro_sql_prepare",
+            "kiro_sql_finalize",
+            "kiro_sql_bind_null",
+            "kiro_sql_bind_i64",
+            "kiro_sql_bind_f64",
+            "kiro_sql_bind_text",
+            "kiro_sql_bind_blob",
+            "kiro_sql_step",
+            "kiro_sql_reset",
+            "kiro_sql_clear_bindings",
+            "kiro_sql_col_count",
+            "kiro_sql_col_type",
+            "kiro_sql_col_i64",
+            "kiro_sql_col_f64",
+            "kiro_sql_col_text",
+            "kiro_sql_col_blob",
+            "kiro_sql_changes",
+            "kiro_sql_errmsg",
+            "kiro_sql_chmod600",
+        ]
+        linux: Link {
+            c_sources: ["src/kiro_sqlite_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["sqlite3"]
+        }
+        macos: Link {
+            c_sources: ["src/kiro_sqlite_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["sqlite3"]
+        }
+    }
+}

@@ -1,0 +1,790 @@
+/// Operator-triggered endpoint connectivity and latency probes (`src/probe.rs`).
+///
+/// Probes spend real quota and deliberately bypass endpoint routing/failover so
+/// measuring cannot perturb active endpoint selection. All HTTP traffic flows
+/// through `upstream_http` (audited OpenSSL TLS + HTTP/SOCKS5 proxy support).
+namespace kiro_pool
+
+pub const PING_REPS_MAX: i64 = 10i64
+pub const PING_REPS_DEFAULT: i64 = 1i64
+pub const PROBE_PROMPT: str = "Reply with the single word: ok"
+pub const PROBE_AGENT_TASK_TYPE: str = "vibe"
+pub const PROBE_TIMEOUT_MS: i32 = 45_000i32
+
+@derive(std.Eq, std.Show)
+pub struct ProbeError {
+    pub status: u16,
+    pub message: str,
+}
+
+/// Non-blocking single-flight lock preventing concurrent operator probes (HTTP 409).
+pub struct ProbeLock {
+    priv running: std.sync.Shared<std.sync.Atomic<u8>>,
+}
+
+pub fn ProbeLock.new() -> ProbeLock {
+    ProbeLock {
+        running: std.sync.Shared.new<std.sync.Atomic<u8>>(std.sync.Atomic.new<u8>(0u8)),
+    }
+}
+
+pub fn ProbeLock.share(l: ProbeLock) -> ProbeLock {
+    ProbeLock {
+        running: std.sync.Shared.share<std.sync.Atomic<u8>>(l.running),
+    }
+}
+
+pub fn ProbeLock.release(move l: ProbeLock) {
+    let ProbeLock { running } = move l
+    std.sync.Shared.release<std.sync.Atomic<u8>>(move running)
+}
+
+pub fn ProbeLock.try_acquire(l: ProbeLock) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u8>, bool>(l.running, |a: std.sync.Atomic<u8>| -> bool {
+        let (_, ok) = a.compare_exchange(
+            0u8,
+            1u8,
+            std.sync.Ordering.Acquire,
+            std.sync.Ordering.Relaxed,
+        )
+        ok
+    })
+}
+
+pub fn ProbeLock.release_lock(l: ProbeLock) {
+    std.sync.Shared.with<std.sync.Atomic<u8>, ()>(l.running, |a: std.sync.Atomic<u8>| {
+        a.store(0u8, std.sync.Ordering.Release)
+    })
+}
+
+pub fn ProbeLock.is_running(l: ProbeLock) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u8>, bool>(l.running, |a: std.sync.Atomic<u8>| -> bool {
+        a.load(std.sync.Ordering.Acquire) != 0u8
+    })
+}
+
+/// Selects all known endpoints or a single endpoint by key (503 on unknown key).
+pub fn probe_selected_endpoints(only: Option<str>) -> Result<Vec<KiroEndpoint>, ProbeError> {
+    match only {
+        .Some(k) if !k.is_empty() => match endpoint_by_key(k) {
+            .Some(ep) => {
+                let out = Vec.new<KiroEndpoint>()
+                out.push(ep)
+                .Ok(out)
+            },
+            .None => .Err(ProbeError { status: 503u16, message: "unknown endpoint '$k'" }),
+        },
+        _ => .Ok(all_endpoints()),
+    }
+}
+
+/// UTF-8 safe truncation to at most `max_chars` Unicode scalar values.
+pub fn probe_truncate_error(s: str, max_chars: u64 = 200u64) -> str {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            if count >= max_chars {
+                return s[0u64..i].clone()
+            }
+            count += 1u64
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+/// Builds the minimal Kiro CLI `GenerateAssistantResponse` probe request payload.
+pub fn probe_build_body(
+    model: str,
+    conv_id: str,
+    profile_arn: Option<str>,
+    os_name: str = "linux",
+) -> std.json.Value {
+    let env_state = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut env_state, "operatingSystem", kiro_core.json_str(os_name))
+
+    let ctx = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut ctx, "envState", move env_state)
+
+    let uim = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut uim, "content", kiro_core.json_str(PROBE_PROMPT))
+    kiro_core.json_obj_set(mut uim, "userInputMessageContext", move ctx)
+    kiro_core.json_obj_set(mut uim, "origin", kiro_core.json_str(kiro_core.KIRO_ORIGIN))
+    kiro_core.json_obj_set(mut uim, "modelId", kiro_core.json_str(model))
+
+    let cur = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cur, "userInputMessage", move uim)
+
+    let conv = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut conv, "chatTriggerType", kiro_core.json_str("MANUAL"))
+    kiro_core.json_obj_set(mut conv, "conversationId", kiro_core.json_str(conv_id))
+    kiro_core.json_obj_set(mut conv, "currentMessage", move cur)
+    kiro_core.json_obj_set(mut conv, "agentTaskType", kiro_core.json_str(PROBE_AGENT_TASK_TYPE))
+
+    let body = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut body, "conversationState", move conv)
+    if profile_arn is .Some(arn) && !arn.is_empty() {
+        kiro_core.json_obj_set(mut body, "profileArn", kiro_core.json_str(arn))
+    }
+    body
+}
+
+priv fn probe_error_result(msg: str) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(false))
+    kiro_core.json_obj_set(mut obj, "statusCode", kiro_core.json_null())
+    kiro_core.json_obj_set(mut obj, "ttfbMs", kiro_core.json_null())
+    kiro_core.json_obj_set(mut obj, "error", kiro_core.json_str(probe_truncate_error(msg, 200u64)))
+    obj
+}
+
+priv fn probe_merge_headers(
+    base: Vec<kiro_core.HeaderPair>,
+    overrides: Vec<kiro_core.HeaderPair>,
+    profile_arn: Option<str>,
+) -> Vec<kiro_core.HeaderPair> {
+    let out = Vec.with_capacity<kiro_core.HeaderPair>(base.len() + overrides.len() + 1u64)
+    for h in base {
+        let overridden = false
+        for ov in overrides {
+            if kiro_core.eq_ascii_ignore_case(h.name, ov.name) {
+                overridden = true
+                break
+            }
+        }
+        if !overridden {
+            out.push(h.clone())
+        }
+    }
+    for ov in overrides {
+        out.push(ov.clone())
+    }
+    if profile_arn is .Some(arn) && !arn.is_empty() {
+        out.push(kiro_core.HeaderPair { name: "x-amzn-kiro-profile-arn", value: arn.clone() })
+    }
+    out
+}
+
+priv fn probe_os_name() -> str {
+    match std.os.target() {
+        .MacOs => "macos",
+        .Windows => "windows",
+        _ => "linux",
+    }
+}
+
+/// Probes a single `KiroEndpoint` with a pre-fetched bearer token via `upstream_http`.
+/// Measures TTFB from request dispatch until response headers + first body chunk arrive.
+pub fn probe_endpoint_with_token(
+    http_pool: HttpPool,
+    ep: KiroEndpoint,
+    aws_region: str,
+    token: str,
+    profile_arn: Option<str>,
+    model: str,
+    proxy_url: Option<str> = .None,
+    override_base: Option<str> = .None,
+) -> std.json.Value needs { kiro_crypto.Native, std.sys.Clock } {
+    let url = match ep.url(aws_region, override_base) {
+        .Ok(u) => u,
+        .Err(e) => return probe_error_result(e),
+    }
+    let conv_id = kiro_core.conversation_id()
+    let inv_id = kiro_core.conversation_id()
+    let body_val = probe_build_body(model, conv_id, profile_arn.clone(), probe_os_name())
+    let body_str = body_val.encode()
+    let body_bytes = Vec.with_capacity<u8>(body_str.len())
+    for i in 0u64..body_str.len() {
+        body_bytes.push(body_str.byte(i))
+    }
+    let base_hdrs = kiro_core.kiro_headers_for_retry(token, 1u64, 1u64, inv_id)
+    let headers = probe_merge_headers(base_hdrs, ep.header_overrides(), profile_arn)
+
+    let req = HttpRequest {
+        method: "POST",
+        url,
+        headers,
+        body: move body_bytes,
+        connect_timeout_ms: PROBE_TIMEOUT_MS,
+        read_timeout_ms: PROBE_TIMEOUT_MS,
+        proxy_url: proxy_url.clone(),
+    }
+    let started_ns = kiro_core.mono_ns()
+    match send_request_streaming(http_pool, req) {
+        .Ok((head, stream)) => {
+            let chunk_res = stream.read_chunk()
+            UpstreamStream.close(move stream)
+            let now_ns = kiro_core.mono_ns()
+            let elapsed_ns: u64 = if now_ns >= started_ns { now_ns - started_ns } else { 0u64 }
+            let ttfb_ms = (elapsed_ns / 1_000_000u64).to_i64()
+            let obj = kiro_core.json_empty_obj()
+            match chunk_res {
+                .Ok(_) => {
+                    let ok = head.status == 200u16
+                    kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(ok))
+                    kiro_core.json_obj_set(mut obj, "statusCode", kiro_core.json_u64(head.status.to_u64()))
+                    kiro_core.json_obj_set(mut obj, "ttfbMs", kiro_core.json_i64(ttfb_ms))
+                    if ok {
+                        kiro_core.json_obj_set(mut obj, "error", kiro_core.json_null())
+                    } else {
+                        kiro_core.json_obj_set(mut obj, "error", kiro_core.json_str("HTTP ${head.status}"))
+                    }
+                },
+                .Err(e) => {
+                    kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(false))
+                    kiro_core.json_obj_set(mut obj, "statusCode", kiro_core.json_u64(head.status.to_u64()))
+                    kiro_core.json_obj_set(mut obj, "ttfbMs", kiro_core.json_i64(ttfb_ms))
+                    kiro_core.json_obj_set(mut obj, "error", kiro_core.json_str(probe_truncate_error(e, 200u64)))
+                },
+            }
+            obj
+        },
+        .Err(e) => probe_error_result(e),
+    }
+}
+
+/// Probes a single `KiroEndpoint` using `KiroAuth` (refreshing token via `http_pool` / `store` if needed).
+pub fn probe_endpoint(
+    http_pool: HttpPool,
+    store: Store,
+    ep: KiroEndpoint,
+    auth: KiroAuth,
+    model: str,
+    proxy_url: Option<str> = .None,
+    override_base: Option<str> = .None,
+    refresh_threshold_secs: i64 = 600i64,
+) -> std.json.Value needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let no_proxy: Option<ProxyChain> = .None
+    let token_res = auth.access_token_worker(http_pool, store, refresh_threshold_secs, no_proxy)
+    if move no_proxy is .Some(p) { p.release() }
+    let token = match token_res {
+        .Ok(t) => t,
+        .Err(e) => return probe_error_result(e.describe()),
+    }
+    probe_endpoint_with_token(
+        http_pool,
+        ep,
+        auth.api_region(),
+        token,
+        auth.request_profile_arn(),
+        model,
+        proxy_url,
+        override_base,
+    )
+}
+
+/// Selects a usable account to probe with: prefers `pool.next_account(model)`,
+/// falling back to the first initialized account in the pool.
+pub fn probe_select_account(
+    pool: AccountManager,
+    model: str,
+) -> Result<AccountHandle, ProbeError> needs { kiro_crypto.Native, std.sys.Clock } {
+    let empty: Vec<str> = []
+    if pool.next_account(model, empty.view_of(), .None) is .Some(h) {
+        if h.auth.is_some() {
+            return .Ok(h)
+        }
+        h.release()
+    }
+    let ids = pool.account_ids()
+    for id in ids {
+        if pool.get(id) is .Some(h) {
+            if h.auth.is_some() {
+                return .Ok(h)
+            }
+            h.release()
+        }
+    }
+    .Err(ProbeError { status: 503u16, message: "no account is available to probe with" })
+}
+
+/// Queries the most-used generation model in `request_logs` over the last 24 hours.
+pub fn probe_most_used_model(store: Store) -> Option<str> needs { kiro_sqlite.Native, std.sys.Clock } {
+    let since = now_i64() - 86_400i64
+    let params: Vec<kiro_sqlite.SqlValue> = [.Int(since)]
+    let rows = match store.query(
+        "SELECT model FROM request_logs WHERE created_at >= ?1 AND model IS NOT NULL AND route IN ('/v1/chat/completions', '/v1/messages', '/v1/responses') GROUP BY model ORDER BY COUNT(*) DESC LIMIT 1",
+        params.view_of(),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    match rows[0u64].get_str(0u64) {
+        .Some(m) if !m.is_empty() => .Some(kiro_core.get_model_id_for_kiro(m)),
+        _ => .None,
+    }
+}
+
+/// Resolves the model to probe: explicit request > configured `probe_model` > 24h top model > `claude-sonnet-4.5`.
+pub fn probe_model(
+    requested: Option<str>,
+    settings: RuntimeSettings,
+    store: Store,
+) -> str needs { kiro_sqlite.Native, std.sys.Clock } {
+    if requested is .Some(raw) {
+        let trimmed = kiro_core.str_trim(raw)
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    let configured = settings.endpoint_settings().probe_model
+    if !configured.is_empty() {
+        return configured
+    }
+    probe_most_used_model(store) ?? "claude-sonnet-4.5"
+}
+
+/// Computes the median of a non-empty slice of `f64` samples.
+pub fn probe_median(samples: [f64]) -> f64 {
+    let n = samples.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let sorted = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        sorted.push(samples[i])
+    }
+    // Insertion sort ascending.
+    let i: u64 = 1u64
+    while i < n {
+        let cur = sorted[i]
+        let j = i
+        while j > 0u64 && sorted[j - 1u64] > cur {
+            sorted[j] = sorted[j - 1u64]
+            j -= 1u64
+        }
+        sorted[j] = cur
+        i += 1u64
+    }
+    if n % 2u64 == 1u64 {
+        sorted[n / 2u64]
+    } else {
+        (sorted[n / 2u64 - 1u64] + sorted[n / 2u64]) / 2.0
+    }
+}
+
+/// Builds the latency comparison verdict fields (`fastest`, `conclusive`, `betweenSpreadMs`,
+/// `withinSpreadMs`, `verdict`) from `(endpoint_key, median_ms, spread_ms)` tuples.
+pub fn probe_build_verdict(medians: [(str, f64, f64)]) -> std.json.Value {
+    let out = kiro_core.json_empty_obj()
+    if medians.is_empty() {
+        kiro_core.json_obj_set(mut out, "fastest", kiro_core.json_null())
+        kiro_core.json_obj_set(mut out, "conclusive", kiro_core.json_bool(false))
+        kiro_core.json_obj_set(mut out, "verdict", kiro_core.json_str("No endpoint answered."))
+        return out
+    }
+    let fastest_idx: u64 = 0u64
+    let min_med = medians[0u64].1
+    let max_med = medians[0u64].1
+    let max_spread = medians[0u64].2
+    for i in 1u64..medians.len() {
+        let m = medians[i].1
+        let sp = medians[i].2
+        if m < min_med {
+            min_med = m
+            fastest_idx = i
+        }
+        if m > max_med {
+            max_med = m
+        }
+        if sp > max_spread {
+            max_spread = sp
+        }
+    }
+    let fastest_key = medians[fastest_idx].0.clone()
+    if medians.len() == 1u64 {
+        kiro_core.json_obj_set(mut out, "fastest", kiro_core.json_str(fastest_key.clone()))
+        kiro_core.json_obj_set(mut out, "conclusive", kiro_core.json_bool(false))
+        kiro_core.json_obj_set(
+            mut out,
+            "verdict",
+            kiro_core.json_str("Only $fastest_key answered; nothing to compare against."),
+        )
+        return out
+    }
+    let between = max_med - min_med
+    let within = if max_spread > 0.0 { max_spread } else { 0.0 }
+    let conclusive = between > within
+    let between_i = std.f64.round(between).to_i64()
+    let within_i = std.f64.round(within).to_i64()
+    let text = if conclusive {
+        "$fastest_key is fastest by ${between_i}ms, which exceeds the widest single-endpoint spread of ${within_i}ms."
+    } else {
+        "Indistinguishable: the ${between_i}ms gap between endpoints is smaller than the ${within_i}ms spread within one endpoint. Raise repetitions for a firmer answer."
+    }
+    kiro_core.json_obj_set(mut out, "fastest", kiro_core.json_str(fastest_key))
+    kiro_core.json_obj_set(mut out, "conclusive", kiro_core.json_bool(conclusive))
+    kiro_core.json_obj_set(mut out, "betweenSpreadMs", kiro_core.json_i64(between_i))
+    kiro_core.json_obj_set(mut out, "withinSpreadMs", kiro_core.json_i64(within_i))
+    kiro_core.json_obj_set(mut out, "verdict", kiro_core.json_str(text))
+    out
+}
+
+/// Runs a single connectivity check against one or all endpoints (`probe::test`).
+pub fn test_endpoint(
+    lock: ProbeLock,
+    pool: AccountManager,
+    http_pool: HttpPool,
+    settings: RuntimeSettings,
+    store: Store,
+    model: Option<str> = .None,
+    only: Option<str> = .None,
+    proxy_url: Option<str> = .None,
+    override_base: Option<str> = .None,
+) -> Result<std.json.Value, ProbeError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    if !lock.try_acquire() {
+        return .Err(ProbeError { status: 409u16, message: "a probe is already running" })
+    }
+    defer lock.release_lock()
+
+    let targets = match probe_selected_endpoints(only) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let resolved_model = probe_model(model, settings, store)
+    let acct = match probe_select_account(pool, resolved_model.clone()) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    defer acct.release()
+    let auth = match acct.auth {
+        .Some(a) => a.share(),
+        .None => return .Err(ProbeError { status: 503u16, message: "no account is available to probe with" }),
+    }
+    defer auth.release()
+    let refresh_secs = settings.tunables().token_refresh_seconds
+    let results = Vec.with_capacity<std.json.Value>(targets.len())
+    for ep in targets {
+        let r = probe_endpoint(
+            http_pool,
+            store,
+            ep.clone(),
+            auth,
+            resolved_model.clone(),
+            proxy_url.clone(),
+            override_base.clone(),
+            refresh_secs,
+        )
+        kiro_core.json_obj_set(mut r, "key", kiro_core.json_str(ep.key.clone()))
+        kiro_core.json_obj_set(mut r, "name", kiro_core.json_str(ep.name.clone()))
+        results.push(move r)
+    }
+    let spent = results.len()
+    let out = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut out, "model", kiro_core.json_str(resolved_model))
+    kiro_core.json_obj_set(mut out, "requestsSpent", kiro_core.json_u64(spent))
+    kiro_core.json_obj_set(mut out, "results", kiro_core.json_list(move results))
+    .Ok(move out)
+}
+
+/// Convenience wrapper probing all configured Kiro endpoints (`only = .None`).
+pub fn probe_all_endpoints(
+    lock: ProbeLock,
+    pool: AccountManager,
+    http_pool: HttpPool,
+    settings: RuntimeSettings,
+    store: Store,
+    model: Option<str> = .None,
+    proxy_url: Option<str> = .None,
+    override_base: Option<str> = .None,
+) -> Result<std.json.Value, ProbeError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    test_endpoint(lock, pool, http_pool, settings, store, model, .None, proxy_url, override_base)
+}
+
+/// Measures multi-rep TTFB latency across endpoints (`probe::ping`), persists regional medians
+/// when `only` is `.None`, and computes a statistical verdict.
+pub fn ping_endpoints(
+    lock: ProbeLock,
+    pool: AccountManager,
+    http_pool: HttpPool,
+    endpoints: EndpointRouter,
+    settings: RuntimeSettings,
+    store: Store,
+    reps: i64 = PING_REPS_DEFAULT,
+    model: Option<str> = .None,
+    only: Option<str> = .None,
+    proxy_url: Option<str> = .None,
+    override_base: Option<str> = .None,
+) -> Result<std.json.Value, ProbeError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    if !lock.try_acquire() {
+        return .Err(ProbeError { status: 409u16, message: "a probe is already running" })
+    }
+    defer lock.release_lock()
+
+    let clamped_reps: i64 = if reps < 1i64 {
+        1i64
+    } else if reps > PING_REPS_MAX {
+        PING_REPS_MAX
+    } else {
+        reps
+    }
+    let targets = match probe_selected_endpoints(only.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let resolved_model = probe_model(model, settings, store)
+    let acct = match probe_select_account(pool, resolved_model.clone()) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    defer acct.release()
+    let auth = match acct.auth {
+        .Some(a) => a.share(),
+        .None => return .Err(ProbeError { status: 503u16, message: "no account is available to probe with" }),
+    }
+    defer auth.release()
+    let refresh_secs = settings.tunables().token_refresh_seconds
+
+    let tcount = targets.len()
+    let samples = std.Map.new<u64, Vec<f64>>()
+    let failures = std.Map.new<u64, Vec<str>>()
+    let rep_i: i64 = 0i64
+    while rep_i < clamped_reps {
+        for idx in 0u64..tcount {
+            let ep = targets[idx].clone()
+            let r = probe_endpoint(
+                http_pool,
+                store,
+                ep,
+                auth,
+                resolved_model.clone(),
+                proxy_url.clone(),
+                override_base.clone(),
+                refresh_secs,
+            )
+            let ok = kiro_core.json_get_bool(r.clone(), "ok") == .Some(true)
+            let ttfb = kiro_core.json_get_f64(r.clone(), "ttfbMs")
+            if ok && ttfb is .Some(t) {
+                samples.push_entry(idx, t)
+            } else {
+                let err_msg = kiro_core.json_get_str(r, "error") ?? "unknown"
+                failures.push_entry(idx, move err_msg)
+            }
+        }
+        rep_i += 1i64
+    }
+
+    let results = Vec.with_capacity<std.json.Value>(tcount)
+    let medians = Vec.new<(str, f64, f64)>()
+    let measured = Vec.new<(str, f64)>()
+    for idx in 0u64..tcount {
+        let ep = targets[idx].clone()
+        let sv = match samples.index_of_opt(idx) {
+            .Some(si) => samples.values_view()[si].clone(),
+            .None => Vec.new<f64>(),
+        }
+        let fv = match failures.index_of_opt(idx) {
+            .Some(fi) => failures.values_view()[fi].clone(),
+            .None => Vec.new<str>(),
+        }
+        let fail_json = Vec.with_capacity<std.json.Value>(fv.len())
+        for fmsg in fv {
+            fail_json.push(kiro_core.json_str(fmsg))
+        }
+        let item = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut item, "key", kiro_core.json_str(ep.key.clone()))
+        kiro_core.json_obj_set(mut item, "name", kiro_core.json_str(ep.name.clone()))
+        kiro_core.json_obj_set(mut item, "samples", kiro_core.json_u64(sv.len()))
+        if sv.is_empty() {
+            kiro_core.json_obj_set(mut item, "medianMs", kiro_core.json_null())
+            kiro_core.json_obj_set(mut item, "minMs", kiro_core.json_null())
+            kiro_core.json_obj_set(mut item, "maxMs", kiro_core.json_null())
+        } else {
+            let lo = sv[0u64]
+            let hi = sv[0u64]
+            for j in 1u64..sv.len() {
+                if sv[j] < lo { lo = sv[j] }
+                if sv[j] > hi { hi = sv[j] }
+            }
+            let med = probe_median(sv.view_of())
+            medians.push((ep.key.clone(), med, hi - lo))
+            measured.push((ep.key.clone(), med))
+            kiro_core.json_obj_set(mut item, "medianMs", kiro_core.json_i64(std.f64.round(med).to_i64()))
+            kiro_core.json_obj_set(mut item, "minMs", kiro_core.json_i64(std.f64.round(lo).to_i64()))
+            kiro_core.json_obj_set(mut item, "maxMs", kiro_core.json_i64(std.f64.round(hi).to_i64()))
+        }
+        kiro_core.json_obj_set(mut item, "failures", kiro_core.json_list(move fail_json))
+        results.push(move item)
+    }
+
+    let aws_region = auth.api_region()
+    let is_full_probe = match only {
+        .Some(k) if !k.is_empty() => false,
+        _ => true,
+    }
+    if is_full_probe && !measured.is_empty() {
+        endpoints.record_latency(store, aws_region.clone(), resolved_model.clone(), measured.view_of())
+    }
+
+    let out = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut out, "model", kiro_core.json_str(resolved_model))
+    kiro_core.json_obj_set(mut out, "reps", kiro_core.json_i64(clamped_reps))
+    kiro_core.json_obj_set(mut out, "requestsSpent", kiro_core.json_i64(clamped_reps * tcount.to_i64()))
+    kiro_core.json_obj_set(mut out, "results", kiro_core.json_list(move results))
+    kiro_core.json_obj_set(mut out, "region", kiro_core.json_str(aws_region))
+
+    let verdict = probe_build_verdict(medians.view_of())
+    if verdict is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0u64..n {
+            kiro_core.json_obj_set(mut out, keys.get(i).clone(), values.get(i).clone())
+        }
+    }
+    .Ok(move out)
+}
+
+/// Returns true when a periodic background latency probe should run.
+pub fn scheduled_probe_due(
+    settings: RuntimeSettings,
+    endpoints: EndpointRouter,
+    last_generations: u64,
+    last_run: f64,
+    now: f64,
+) -> bool {
+    let s = settings.endpoint_settings()
+    s.rotation
+        && s.strategy == ENDPOINT_FASTEST
+        && s.probe_interval_minutes > 0i64
+        && (now - last_run) >= (s.probe_interval_minutes * 60i64).to_f64()
+        && endpoints.generations() > last_generations
+}
+
+/// Returns true when the startup latency probe preconditions are satisfied
+/// (`rotation == true`, `strategy == "fastest"`, slot not quiesced, and >= 1 initialized account).
+pub fn startup_probe_ready(
+    pool: AccountManager,
+    settings: RuntimeSettings,
+    is_quiesced: bool,
+) -> bool {
+    let s = settings.endpoint_settings()
+    if !s.rotation || s.strategy != ENDPOINT_FASTEST || is_quiesced {
+        return false
+    }
+    let ids = pool.account_ids()
+    for id in ids {
+        if pool.get(id) is .Some(h) {
+            let ready = h.auth.is_some()
+            h.release()
+            if ready {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ----- Unit tests ---------------------------------------------------------------------------
+
+test "probe selection median verdict and single-flight lock" {
+    match probe_selected_endpoints(.None) {
+        .Ok(eps) => assert eps.len() == 3u64,
+        .Err(_) => assert false,
+    }
+    match probe_selected_endpoints(.Some("runtime")) {
+        .Ok(eps) => {
+            assert eps.len() == 1u64
+            assert eps[0u64].key == "runtime"
+        },
+        .Err(_) => assert false,
+    }
+    match probe_selected_endpoints(.Some("nonexistent")) {
+        .Err(e) => assert e.status == 503u16,
+        .Ok(_) => assert false,
+    }
+
+    let odd: [f64; 3] = [300.0, 100.0, 200.0]
+    assert probe_median(odd) == 200.0
+    let even: [f64; 4] = [400.0, 100.0, 300.0, 200.0]
+    assert probe_median(even) == 250.0
+
+    let empty_m: Vec<(str, f64, f64)> = []
+    let v_empty = probe_build_verdict(empty_m.view_of())
+    assert kiro_core.json_get_bool(v_empty.clone(), "conclusive") == .Some(false)
+    assert kiro_core.json_get_str(v_empty, "verdict") == .Some("No endpoint answered.")
+
+    let one_m: Vec<(str, f64, f64)> = [("runtime", 120.0, 15.0)]
+    let v_one = probe_build_verdict(one_m.view_of())
+    assert kiro_core.json_get_str(v_one.clone(), "fastest") == .Some("runtime")
+    assert kiro_core.json_get_bool(v_one, "conclusive") == .Some(false)
+
+    let conc_m: Vec<(str, f64, f64)> = [("runtime", 120.0, 20.0), ("amazonq", 260.0, 30.0)]
+    let v_conc = probe_build_verdict(conc_m.view_of())
+    assert kiro_core.json_get_str(v_conc.clone(), "fastest") == .Some("runtime")
+    assert kiro_core.json_get_bool(v_conc.clone(), "conclusive") == .Some(true)
+    assert kiro_core.json_get_i64(v_conc.clone(), "betweenSpreadMs") == .Some(140i64)
+    assert kiro_core.json_get_i64(v_conc, "withinSpreadMs") == .Some(30i64)
+
+    let inconc_m: Vec<(str, f64, f64)> = [("runtime", 120.0, 80.0), ("amazonq", 150.0, 40.0)]
+    let v_inconc = probe_build_verdict(inconc_m.view_of())
+    assert kiro_core.json_get_bool(v_inconc, "conclusive") == .Some(false)
+
+    let lock = ProbeLock.new()
+    defer lock.release()
+    assert !lock.is_running()
+    assert lock.try_acquire()
+    assert lock.is_running()
+    assert !lock.try_acquire()
+    lock.release_lock()
+    assert !lock.is_running()
+    assert lock.try_acquire()
+    lock.release_lock()
+}
+
+test "probe model fallback and scheduled probe due" {
+    provide { std.sys.Host, kiro_sqlite.Native, kiro_crypto.Native } {
+        let store = match Store.open(":memory:", "") {
+            .Ok(s) => move s,
+            .Err(_) => { assert false; return },
+        }
+        defer store.release()
+
+        let cfg = kiro_core.Config.from_env()
+        let settings = RuntimeSettings.from_config(cfg)
+        defer settings.release()
+        let endpoints = EndpointRouter.new()
+        defer endpoints.release()
+
+        // Default fallback when no request_logs exist.
+        assert probe_model(.None, settings, store) == "claude-sonnet-4.5"
+        assert probe_model(.Some("  claude-opus-4.6 "), settings, store) == "claude-opus-4.6"
+
+        // Record generation logs; probe_model picks most frequent normalized model.
+        let now_ts = now_i64()
+        let p1: Vec<kiro_sqlite.SqlValue> = [
+            .Int(now_ts),
+            .Text("/v1/messages"),
+            .Text("claude-opus-4-6"),
+            .Int(200i64),
+            .Int(10i64),
+        ]
+        assert store.execute(
+            "INSERT INTO request_logs(created_at, route, model, status_code, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            p1.view_of(),
+        ).is_ok()
+        assert probe_model(.None, settings, store) == "claude-opus-4.6"
+
+        // Configure fastest strategy + 15m interval and verify scheduled_probe_due.
+        let order_arr = Vec.new<std.json.Value>()
+        order_arr.push(kiro_core.json_str("runtime"))
+        order_arr.push(kiro_core.json_str("codewhisperer"))
+        assert settings.update_endpoints(
+            store,
+            kiro_core.json_bool(true),
+            kiro_core.json_list(move order_arr),
+            kiro_core.json_f64(120.0),
+            kiro_core.json_str(ENDPOINT_FASTEST),
+            kiro_core.json_str(""),
+            kiro_core.json_i64(15i64),
+        ).is_ok()
+
+        assert !scheduled_probe_due(settings, endpoints, 0u64, 0.0, 1000.0)
+        endpoints.note_generation()
+        assert !scheduled_probe_due(settings, endpoints, 0u64, 500.0, 1000.0)
+        assert scheduled_probe_due(settings, endpoints, 0u64, 0.0, 900.0)
+    }
+}

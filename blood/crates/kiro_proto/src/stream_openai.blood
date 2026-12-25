@@ -1,0 +1,826 @@
+/// Kiro events to OpenAI Chat Completions SSE chunks and collected responses (`src/stream_openai.rs`).
+/// Reasoning is ALWAYS emitted as `reasoning`, never the legacy `reasoning_content`.
+namespace kiro_proto
+
+pub struct ToolProjection {
+    pub calls: Vec<std.json.Value>,
+    pub before_parallel_limit: u64,
+}
+
+/// Applies the exact tool projection used when the OpenAI stream reaches EOF:
+/// combines native + bracket tool calls, deduplicates, filters intercepted calls,
+/// and applies `parallel_tool_calls`.
+pub fn project_tool_calls(
+    full: str,
+    native: [std.json.Value],
+    intercepted: std.Set<str>,
+    parallel_tool_calls: bool,
+) -> ToolProjection needs { kiro_crypto.Native } {
+    let bracket = parse_bracket_tool_calls(full)
+    let combined = Vec.with_capacity<std.json.Value>(native.len() + bracket.len())
+    for i in 0u64..native.len() {
+        combined.push(native[i].clone())
+    }
+    for i in 0u64..bracket.len() {
+        combined.push(bracket[i].clone())
+    }
+    let deduped = deduplicate_tool_calls(combined.view_of())
+    let filtered = Vec.with_capacity<std.json.Value>(deduped.len())
+    for i in 0u64..deduped.len() {
+        let t = deduped[i].clone()
+        let is_bracket = kiro_core.json_get_bool(t.clone(), "_bracket") == .Some(true)
+        if is_bracket && !intercepted.is_empty() && intercepted.contains(tool_call_signature(t.clone())) {
+            continue
+        }
+        filtered.push(move t)
+    }
+    let before_parallel_limit = filtered.len()
+    if !parallel_tool_calls && filtered.len() > 1u64 {
+        filtered.truncate(1u64)
+    }
+    ToolProjection {
+        calls: filtered,
+        before_parallel_limit,
+    }
+}
+
+/// Concatenates native (non-bracket) projected tool calls for output token counting.
+pub fn projected_tool_text(calls: [std.json.Value]) -> str {
+    let out = ""
+    for i in 0u64..calls.len() {
+        let t = calls[i].clone()
+        if json_obj_has(t.clone(), "_bracket") {
+            continue
+        }
+        let name = match kiro_core.json_pointer(t.clone(), "/function/name") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let args = match kiro_core.json_pointer(t, "/function/arguments") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        out.push(tool_call_text_for_usage(name, args))
+    }
+    out
+}
+
+/// Returns an OpenAI SSE keepalive comment frame (`": keepalive\n\n"`).
+pub fn openai_keepalive_sse() -> str {
+    ": keepalive\n\n"
+}
+
+priv fn so_sse_data(v: std.json.Value) -> str {
+    let enc = v.encode()
+    "data: $enc\n\n"
+}
+
+priv fn so_extract_web_search(tool: std.json.Value) -> Option<InterceptedWebSearch> {
+    let name: str = match kiro_core.json_pointer(tool.clone(), "/function/name") {
+        .Some(v) => match v.as_str() {
+            .Some(s) if !s.is_empty() => s,
+            _ => kiro_core.json_get_str(tool.clone(), "name") ?? "",
+        },
+        .None => kiro_core.json_get_str(tool.clone(), "name") ?? "",
+    }
+    if name != "web_search" {
+        return .None
+    }
+    let raw = kiro_core.json_pointer(tool.clone(), "/function/arguments") ?? kiro_core.json_empty_obj()
+    let input = match raw.as_str() {
+        .Some(s) => json_parse_opt(s) ?? kiro_core.json_empty_obj(),
+        .None => raw,
+    }
+    let query = match kiro_core.json_get_str(input.clone(), "query") {
+        .Some(q) if !q.is_empty() => q,
+        _ => return .None,
+    }
+    let tool_use_id = kiro_core.json_get_str(tool, "id") ?? ""
+    let synth = json_obj1(
+        "function",
+        json_obj2(
+            "name", kiro_core.json_str(name),
+            "arguments", kiro_core.json_str(kiro_core.pyjson_dumps(input)),
+        ),
+    )
+    let signature = tool_call_signature(synth)
+    .Some(InterceptedWebSearch { tool_use_id, query, signature })
+}
+
+priv fn so_split_chars(text: str, chunk_chars: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if text.is_empty() || chunk_chars == 0u64 {
+        return out
+    }
+    let n = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < n {
+        if (text.byte(i) & 0xc0u8) != 0x80u8 {
+            if count == chunk_chars {
+                out.push(text[start..i].clone())
+                start = i
+                count = 0u64
+            }
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+/// Validates that a tool call's arguments are valid JSON representing an object (or blank -> `"{}"`).
+pub fn validated_tool_arguments(tool: std.json.Value) -> Result<str, str> {
+    if kiro_core.json_get(tool.clone(), "_parse_error") is .Some(v) && !v.is_null() {
+        return Result.Err(MALFORMED_TOOL_INPUT)
+    }
+    let raw = match kiro_core.json_pointer(tool, "/function/arguments") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if kiro_core.str_trim(raw).is_empty() {
+        return Result.Ok("{}")
+    }
+    let parsed = match json_parse_opt(raw.clone()) {
+        .Some(v) => v,
+        .None => return Result.Err(MALFORMED_TOOL_INPUT),
+    }
+    if !parsed.is_object() {
+        return Result.Err(MALFORMED_TOOL_INPUT)
+    }
+    Result.Ok(raw)
+}
+
+/// Merges an incremental OpenAI `delta.tool_calls[i]` object into an index-keyed map.
+pub fn merge_tool_call_delta(mut calls: std.Map<u64, std.json.Value>, delta: std.json.Value) {
+    let idx: u64 = match kiro_core.json_get_u64(delta.clone(), "index") {
+        .Some(i) => i,
+        .None => calls.len(),
+    }
+    let entry = match calls.index_of_opt(idx) {
+        .Some(pos) => calls.values_view()[pos].clone(),
+        .None => {
+            let func = json_obj2("name", kiro_core.json_str(""), "arguments", kiro_core.json_str(""))
+            json_obj4(
+                "index", kiro_core.json_u64(idx),
+                "id", kiro_core.json_str(""),
+                "type", kiro_core.json_str("function"),
+                "function", move func,
+            )
+        },
+    }
+    if kiro_core.json_get_str(delta.clone(), "id") is .Some(id) && !id.is_empty() {
+        kiro_core.json_obj_set(mut entry, "id", kiro_core.json_str(id))
+    }
+    if kiro_core.json_get_str(delta.clone(), "type") is .Some(kind) && !kind.is_empty() {
+        kiro_core.json_obj_set(mut entry, "type", kiro_core.json_str(kind))
+    }
+    if kiro_core.json_get(delta, "function") is .Some(func) && func.is_object() {
+        let cur_func = kiro_core.json_get(entry.clone(), "function") ?? kiro_core.json_empty_obj()
+        if kiro_core.json_get_str(func.clone(), "name") is .Some(name) && !name.is_empty() {
+            let prev = kiro_core.json_get_str(cur_func.clone(), "name") ?? ""
+            kiro_core.json_obj_set(mut cur_func, "name", kiro_core.json_str("$prev$name"))
+        }
+        if kiro_core.json_get_str(func, "arguments") is .Some(args) {
+            let prev = kiro_core.json_get_str(cur_func.clone(), "arguments") ?? ""
+            kiro_core.json_obj_set(mut cur_func, "arguments", kiro_core.json_str("$prev$args"))
+        }
+        kiro_core.json_obj_set(mut entry, "function", move cur_func)
+    }
+    calls.insert(idx, move entry)
+}
+
+/// Strips an outer markdown ` ``` ` or ` ```json ` fence when the inner payload is non-empty.
+pub fn strip_json_code_fence(text: str) -> str {
+    let trimmed = kiro_core.str_trim(text)
+    if trimmed.len() < 6u64 {
+        return text.clone()
+    }
+    if !str_starts_with(trimmed, "```") || !str_ends_with(trimmed, "```") {
+        return text.clone()
+    }
+    let end_fence = trimmed.len() - 3u64
+    let pos: u64 = 3u64
+    if pos + 4u64 <= end_fence {
+        let tag = trimmed[pos..(pos + 4u64)].clone()
+        if kiro_core.eq_ascii_ignore_case(tag, "json") {
+            pos += 4u64
+        }
+    }
+    if pos < end_fence && !kiro_core.is_ascii_ws(trimmed.byte(pos)) {
+        return text.clone()
+    }
+    let inner = kiro_core.str_trim(trimmed[pos..end_fence].clone())
+    if inner.is_empty() {
+        text.clone()
+    } else {
+        inner
+    }
+}
+
+/// Pure incremental state machine converting `KiroEvent`s into OpenAI Chat Completions SSE chunks.
+pub struct OpenAIStreamState {
+    pub model: str,
+    pub completion_id: str,
+    pub created: i64,
+    pub input_tokens: i64,
+    pub max_input_tokens: u64,
+    pub include_reasoning: bool,
+    pub parallel_tool_calls: bool,
+    pub intercept_web_search: bool,
+    pub intercepted_web_search: Option<InterceptedWebSearch>,
+    pub cut_reason: Option<str>,
+    priv validator: OpenAIValidator,
+    priv started: bool,
+    priv received: bool,
+    priv cut: bool,
+    priv metering: Option<f64>,
+    priv metering_reported: bool,
+    priv legacy_usage_reported: bool,
+    priv upstream_usage: UpstreamTokenUsage,
+    priv context_usage: Option<f64>,
+    priv full: str,
+    priv thinking: str,
+    priv stop: Option<str>,
+    priv tools: Vec<std.json.Value>,
+    priv intercepted: std.Set<str>,
+}
+
+pub fn OpenAIStreamState.new(
+    model: str,
+    completion_id: str,
+    created: i64,
+    input_tokens: i64,
+    max_input_tokens: u64,
+    include_reasoning: bool = true,
+    parallel_tool_calls: bool = true,
+    intercept_web_search: bool = false,
+) -> OpenAIStreamState {
+    OpenAIStreamState {
+        model: model.clone(),
+        completion_id: completion_id.clone(),
+        created,
+        input_tokens,
+        max_input_tokens,
+        include_reasoning,
+        parallel_tool_calls,
+        intercept_web_search,
+        intercepted_web_search: .None,
+        cut_reason: .None,
+        validator: OpenAIValidator.new(),
+        started: false,
+        received: false,
+        cut: false,
+        metering: .None,
+        metering_reported: false,
+        legacy_usage_reported: false,
+        upstream_usage: UpstreamTokenUsage.new(),
+        context_usage: .None,
+        full: "",
+        thinking: "",
+        stop: .None,
+        tools: Vec.new<std.json.Value>(),
+        intercepted: std.Set.new<str>(),
+    }
+}
+
+/// Records the exact upstream cut reason (e.g. from `CutTracker.cut_reason`) on the stream state.
+pub fn OpenAIStreamState.set_cut_reason(mut s: OpenAIStreamState, reason: Option<str>) {
+    if reason is .Some(r) && !r.is_empty() {
+        s.cut = true
+        s.cut_reason = .Some(r.clone())
+    }
+}
+
+/// Takes and clears the most recently intercepted `web_search` tool call (if any).
+pub fn OpenAIStreamState.take_intercepted_web_search(
+    mut s: OpenAIStreamState,
+) -> Option<InterceptedWebSearch> {
+    let cur = s.intercepted_web_search.clone()
+    s.intercepted_web_search = .None
+    cur
+}
+
+/// Streams a Path B MCP `web_search` markdown summary in 100-char OpenAI content chunks
+/// (matching `src/stream_openai.rs:202-209`) and appends it to accumulated text.
+pub fn OpenAIStreamState.push_web_search_summary(
+    mut s: OpenAIStreamState,
+    summary: str,
+) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    if !s.started {
+        match s.start() {
+            .Ok(init_chunks) => {
+                for i in 0u64..init_chunks.len() {
+                    out.push(init_chunks[i].clone())
+                }
+            },
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    let pieces = so_split_chars(summary.clone(), 100u64)
+    for i in 0u64..pieces.len() {
+        let p = so_make_chunk(
+            s.completion_id.clone(),
+            s.created,
+            s.model.clone(),
+            json_obj1("content", kiro_core.json_str(pieces[i].clone())),
+            kiro_core.json_null(),
+        )
+        match s.validator.accept(.Some(p.clone()), false) {
+            .Ok(_) => {},
+            .Err(e) => return Result.Err(e),
+        }
+        out.push(so_sse_data(p))
+    }
+    s.full.push(summary)
+    Result.Ok(out)
+}
+
+priv fn so_make_chunk(
+    id: str,
+    created: i64,
+    model: str,
+    move delta: std.json.Value,
+    move finish: std.json.Value,
+) -> std.json.Value {
+    let choice = json_obj3(
+        "index", kiro_core.json_i64(0i64),
+        "delta", move delta,
+        "finish_reason", move finish,
+    )
+    let choices = Vec.new<std.json.Value>()
+    choices.push(move choice)
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "id", kiro_core.json_str(id))
+    kiro_core.json_obj_set(mut obj, "object", kiro_core.json_str("chat.completion.chunk"))
+    kiro_core.json_obj_set(mut obj, "created", kiro_core.json_i64(created))
+    kiro_core.json_obj_set(mut obj, "model", kiro_core.json_str(model))
+    kiro_core.json_obj_set(mut obj, "choices", kiro_core.json_list(move choices))
+    obj
+}
+
+/// Emits the initial assistant role chunk (`{"role": "assistant", "content": ""}`).
+pub fn OpenAIStreamState.start(mut s: OpenAIStreamState) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    if s.started {
+        return Result.Ok(out)
+    }
+    s.started = true
+    let first = so_make_chunk(
+        s.completion_id.clone(),
+        s.created,
+        s.model.clone(),
+        json_obj2("role", kiro_core.json_str("assistant"), "content", kiro_core.json_str("")),
+        kiro_core.json_null(),
+    )
+    match s.validator.accept(.Some(first.clone()), false) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    out.push(so_sse_data(first))
+    Result.Ok(out)
+}
+
+/// Records an intercepted tool call signature so a duplicate bracket call is suppressed at EOF.
+pub fn OpenAIStreamState.mark_intercepted(mut s: OpenAIStreamState, signature: str) {
+    let _ = s.intercepted.insert(signature.clone())
+}
+
+/// Pushes one `KiroEvent` into the OpenAI SSE stream state machine.
+pub fn OpenAIStreamState.push_event(
+    mut s: OpenAIStreamState,
+    ev: KiroEvent,
+) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    if !s.started {
+        match s.start() {
+            .Ok(init_chunks) => {
+                for i in 0u64..init_chunks.len() {
+                    out.push(init_chunks[i].clone())
+                }
+            },
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    match ev {
+        .Done { cut } => {
+            if cut { s.cut = true }
+            return Result.Ok(out)
+        },
+        .Content(c) => {
+            s.received = true
+            if !c.is_empty() {
+                s.full.push(c)
+                let p = so_make_chunk(
+                    s.completion_id.clone(),
+                    s.created,
+                    s.model.clone(),
+                    json_obj1("content", kiro_core.json_str(c.clone())),
+                    kiro_core.json_null(),
+                )
+                match s.validator.accept(.Some(p.clone()), false) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+                out.push(so_sse_data(p))
+            }
+        },
+        .Thinking { text, is_first: _ } => {
+            s.received = true
+            if !text.is_empty() {
+                s.thinking.push(text)
+                if s.include_reasoning {
+                    let p = so_make_chunk(
+                        s.completion_id.clone(),
+                        s.created,
+                        s.model.clone(),
+                        json_obj1("reasoning", kiro_core.json_str(text.clone())),
+                        kiro_core.json_null(),
+                    )
+                    match s.validator.accept(.Some(p.clone()), false) {
+                        .Ok(_) => {},
+                        .Err(e) => return Result.Err(e),
+                    }
+                    out.push(so_sse_data(p))
+                }
+            }
+        },
+        .ThinkingSignature(_) => {
+            s.received = true
+        },
+        .RedactedThinking(_) => {
+            s.received = true
+        },
+        .ToolUse(tool) => {
+            s.received = true
+            if s.intercept_web_search {
+                if so_extract_web_search(tool.clone()) is .Some(ws) {
+                    let _ = s.intercepted.insert(ws.signature.clone())
+                    s.intercepted_web_search = .Some(ws)
+                    return Result.Ok(out)
+                }
+            }
+            s.tools.push(tool.clone())
+        },
+        .Metering(m) => {
+            s.received = true
+            s.metering_reported = true
+            if m.credits() is .Some(credits) {
+                let cur = s.metering ?? 0.0
+                s.metering = .Some(cur + credits)
+            }
+            s.upstream_usage.merge_from(m.raw.clone())
+        },
+        .Usage(u) => {
+            s.received = true
+            s.legacy_usage_reported = true
+            s.upstream_usage.merge_from(u.clone())
+        },
+        .ContextUsage(p) => {
+            s.received = true
+            s.context_usage = .Some(p)
+        },
+        .StopReason(sr) => {
+            s.received = true
+            if !sr.is_empty() {
+                s.stop = .Some(sr.clone())
+            }
+        },
+    }
+    Result.Ok(out)
+}
+
+/// Finalizes the OpenAI SSE stream: projects/validates tool calls, emits usage & finish_reason,
+/// emits `data: [DONE]\n\n`, and returns `(chunks, StreamMetrics)`.
+pub fn OpenAIStreamState.finish(
+    mut s: OpenAIStreamState,
+) -> Result<(Vec<str>, StreamMetrics), str> needs { kiro_tiktoken.Native, kiro_crypto.Native } {
+    if !s.received && !s.cut {
+        return Result.Err(NO_EVENTS)
+    }
+    let out = Vec.new<str>()
+    if !s.started {
+        match s.start() {
+            .Ok(init_chunks) => {
+                for i in 0u64..init_chunks.len() {
+                    out.push(init_chunks[i].clone())
+                }
+            },
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    let completed = s.metering_reported || s.legacy_usage_reported || (s.context_usage is .Some(_))
+    let projection = project_tool_calls(
+        s.full.clone(),
+        s.tools.view_of(),
+        s.intercepted.clone(),
+        s.parallel_tool_calls,
+    )
+    let all = projection.calls
+    let truncated = !completed && !s.full.is_empty() && all.is_empty() && s.intercepted.is_empty()
+    let mapped = stop_reason_to_openai(s.stop.clone())
+    let intercepted_only = !s.intercepted.is_empty() && all.is_empty()
+    let finish_reason = if s.cut || truncated || stop_reason_is_truncated(s.stop.clone()) {
+        "length"
+    } else if !all.is_empty() || (mapped == .Some("tool_calls") && !intercepted_only) {
+        "tool_calls"
+    } else if intercepted_only && mapped == .Some("tool_calls") {
+        "stop"
+    } else {
+        mapped ?? "stop"
+    }
+
+    let tool_text = projected_tool_text(all.view_of())
+    let output_text = "${s.full}${s.thinking}$tool_text"
+    let local_completion = kiro_core.count_tokens(output_text, true, s.model.clone()).to_i64()
+    let completion = match s.upstream_usage.output_tokens {
+        .Some(n) if n > 0i64 => n,
+        _ => local_completion,
+    }
+    let prompt: i64 = 0i64
+    let total: i64 = completion
+    let has_upstream_input_tokens = false
+    if s.upstream_usage.total_input_tokens() is .Some(p) {
+        prompt = p
+        total = prompt + completion
+        has_upstream_input_tokens = true
+    } else {
+        match tokens_from_context_usage(s.context_usage, completion, s.max_input_tokens) {
+            .Some((p, t)) => {
+                prompt = p
+                total = t
+                has_upstream_input_tokens = true
+            },
+            .None => {
+                if s.input_tokens > 0i64 {
+                    prompt = s.input_tokens
+                    total = prompt + completion
+                }
+            },
+        }
+        if s.upstream_usage.has_cache_fields() {
+            let cache_total = s.upstream_usage.cache_total()
+            if prompt < cache_total {
+                prompt = cache_total
+                total = prompt + completion
+            }
+        }
+    }
+
+    if !all.is_empty() {
+        let indexed = Vec.with_capacity<std.json.Value>(all.len())
+        for i in 0u64..all.len() {
+            let tc = all[i].clone()
+            let args = match validated_tool_arguments(tc.clone()) {
+                .Ok(a) => a,
+                .Err(e) => return Result.Err(e),
+            }
+            let f = kiro_core.json_get(tc.clone(), "function") ?? kiro_core.json_empty_obj()
+            let id_val = kiro_core.json_get(tc.clone(), "id") ?? kiro_core.json_null()
+            let kind = kiro_core.json_get_str(tc, "type") ?? "function"
+            let fname = kiro_core.json_get_str(f, "name") ?? ""
+            let func_obj = json_obj2(
+                "name", kiro_core.json_str(fname),
+                "arguments", kiro_core.json_str(args),
+            )
+            indexed.push(json_obj4(
+                "index", kiro_core.json_u64(i),
+                "id", move id_val,
+                "type", kiro_core.json_str(kind),
+                "function", move func_obj,
+            ))
+        }
+        let p = so_make_chunk(
+            s.completion_id.clone(),
+            s.created,
+            s.model.clone(),
+            json_obj1("tool_calls", kiro_core.json_list(move indexed)),
+            kiro_core.json_null(),
+        )
+        match s.validator.accept(.Some(p.clone()), false) {
+            .Ok(_) => {},
+            .Err(e) => return Result.Err(e),
+        }
+        out.push(so_sse_data(p))
+    }
+
+    let last = so_make_chunk(
+        s.completion_id.clone(),
+        s.created,
+        s.model.clone(),
+        kiro_core.json_empty_obj(),
+        kiro_core.json_str(finish_reason.clone()),
+    )
+    let usage = json_obj3(
+        "prompt_tokens", kiro_core.json_i64(prompt),
+        "completion_tokens", kiro_core.json_i64(completion),
+        "total_tokens", kiro_core.json_i64(total),
+    )
+    if s.upstream_usage.cache_read_input_tokens is .Some(cached) {
+        let clamped = if cached < prompt { cached } else { prompt }
+        kiro_core.json_obj_set(
+            mut usage,
+            "prompt_tokens_details",
+            json_obj1("cached_tokens", kiro_core.json_i64(clamped)),
+        )
+    }
+    if s.metering is .Some(credits) {
+        kiro_core.json_obj_set(mut usage, "credits_used", kiro_core.json_f64(credits))
+    }
+    kiro_core.json_obj_set(mut last, "usage", move usage)
+    match s.validator.accept(.Some(last.clone()), false) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    out.push(so_sse_data(last))
+    match s.validator.accept(.None, true) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    out.push("data: [DONE]\n\n")
+
+    let final_cut_reason: Option<str> = match s.cut_reason.clone() {
+        .Some(r) => .Some(r),
+        .None => if truncated { .Some("truncated") } else { .None },
+    }
+    let metrics = StreamMetrics {
+        input_tokens: prompt,
+        output_tokens: completion,
+        cache_read_tokens: s.upstream_usage.cache_read_input_tokens ?? 0i64,
+        cache_write_tokens: s.upstream_usage.cache_write_input_tokens ?? 0i64,
+        credits_used: s.metering,
+        context_usage_pct: s.context_usage,
+        stop_reason: finish_reason,
+        cut: s.cut || truncated,
+        cut_reason: final_cut_reason,
+        tool_call_count: all.len(),
+        has_upstream_input_tokens,
+        intercepted_web_search: s.intercepted_web_search.clone(),
+    }
+    Result.Ok((out, metrics))
+}
+
+/// Collects a slice of `KiroEvent`s into a non-streaming OpenAI Chat Completions JSON response.
+pub fn collect_openai(
+    events: [KiroEvent],
+    model: str,
+    completion_id: str,
+    created: i64,
+    input_tokens: i64,
+    max_input_tokens: u64,
+    include_reasoning: bool = true,
+    parallel_tool_calls: bool = true,
+    strip_fence: bool = false,
+    intercept_web_search: bool = false,
+    cut_reason: Option<str> = .None,
+) -> Result<(std.json.Value, StreamMetrics), str> needs { kiro_tiktoken.Native, kiro_crypto.Native } {
+    let st = OpenAIStreamState.new(
+        model.clone(),
+        completion_id.clone(),
+        created,
+        input_tokens,
+        max_input_tokens,
+        include_reasoning,
+        parallel_tool_calls,
+        intercept_web_search,
+    )
+    st.set_cut_reason(cut_reason)
+    let all_chunks = Vec.new<str>()
+    match st.start() {
+        .Ok(cs) => {
+            for i in 0u64..cs.len() { all_chunks.push(cs[i].clone()) }
+        },
+        .Err(e) => return Result.Err(e),
+    }
+    for i in 0u64..events.len() {
+        match st.push_event(events[i].clone()) {
+            .Ok(cs) => {
+                for j in 0u64..cs.len() { all_chunks.push(cs[j].clone()) }
+            },
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    let (end_chunks, metrics) = match st.finish() {
+        .Ok(pair) => pair,
+        .Err(e) => return Result.Err(e),
+    }
+    for i in 0u64..end_chunks.len() {
+        all_chunks.push(end_chunks[i].clone())
+    }
+
+    let content = ""
+    let reasoning = ""
+    let usage: Option<std.json.Value> = .None
+    let finish = "stop"
+    let tool_calls = std.Map.new<u64, std.json.Value>()
+
+    for i in 0u64..all_chunks.len() {
+        let chunk = all_chunks[i].clone()
+        let body = match kiro_core.strip_prefix(chunk, "data:") {
+            .Some(rest) => kiro_core.str_trim(rest),
+            .None => continue,
+        }
+        if body.is_empty() || body == "[DONE]" {
+            continue
+        }
+        let v = match json_parse_opt(body) {
+            .Some(val) => val,
+            .None => continue,
+        }
+        let delta = kiro_core.json_pointer(v.clone(), "/choices/0/delta") ?? kiro_core.json_empty_obj()
+        if kiro_core.json_get_str(delta.clone(), "content") is .Some(c) {
+            content.push(c)
+        }
+        if kiro_core.json_get_str(delta.clone(), "reasoning") is .Some(r) {
+            reasoning.push(r)
+        }
+        if kiro_core.json_get(delta, "tool_calls") is .Some(tcs) && tcs.is_array() {
+            let items = json_list_items(tcs)
+            for j in 0u64..items.len() {
+                let tc = items[j].clone()
+                if tc.is_object() {
+                    merge_tool_call_delta(mut tool_calls, tc)
+                }
+            }
+        }
+        if kiro_core.json_pointer(v.clone(), "/choices/0/finish_reason") is .Some(fr) && fr.as_str() is .Some(f) {
+            finish = f
+        }
+        if kiro_core.json_get(v, "usage") is .Some(u) && !u.is_null() {
+            usage = .Some(u)
+        }
+    }
+
+    if strip_fence && !content.is_empty() {
+        content = strip_json_code_fence(content)
+    }
+    let message = json_obj2(
+        "role", kiro_core.json_str("assistant"),
+        "content", kiro_core.json_str(content),
+    )
+    if !reasoning.is_empty() {
+        kiro_core.json_obj_set(mut message, "reasoning", kiro_core.json_str(reasoning))
+    }
+    if !tool_calls.is_empty() {
+        let ks_view = tool_calls.keys_view()
+        let ks = Vec.with_capacity<u64>(ks_view.len())
+        for i in 0u64..ks_view.len() { ks.push(ks_view[i]) }
+        sort_u64s(mut ks)
+        let collected = Vec.with_capacity<std.json.Value>(ks.len())
+        for i in 0u64..ks.len() {
+            let k = ks[i]
+            if tool_calls.index_of_opt(k) is .Some(pos) {
+                let tc = tool_calls.values_view()[pos].clone()
+                let args = match validated_tool_arguments(tc.clone()) {
+                    .Ok(a) => a,
+                    .Err(e) => return Result.Err(e),
+                }
+                let id_val = kiro_core.json_get(tc.clone(), "id") ?? kiro_core.json_null()
+                let kind = kiro_core.json_get_str(tc.clone(), "type") ?? "function"
+                let fname = match kiro_core.json_pointer(tc, "/function/name") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let func_obj = json_obj2(
+                    "name", kiro_core.json_str(fname),
+                    "arguments", kiro_core.json_str(args),
+                )
+                collected.push(json_obj3(
+                    "id", move id_val,
+                    "type", kiro_core.json_str(kind),
+                    "function", move func_obj,
+                ))
+            }
+        }
+        kiro_core.json_obj_set(mut message, "tool_calls", kiro_core.json_list(move collected))
+    }
+
+    let choice = json_obj3(
+        "index", kiro_core.json_i64(0i64),
+        "message", move message,
+        "finish_reason", kiro_core.json_str(finish),
+    )
+    let choices = Vec.new<std.json.Value>()
+    choices.push(move choice)
+    let final_usage = match usage {
+        .Some(u) => u,
+        .None => json_obj3(
+            "prompt_tokens", kiro_core.json_i64(0i64),
+            "completion_tokens", kiro_core.json_i64(0i64),
+            "total_tokens", kiro_core.json_i64(0i64),
+        ),
+    }
+    let resp = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut resp, "id", kiro_core.json_str(completion_id))
+    kiro_core.json_obj_set(mut resp, "object", kiro_core.json_str("chat.completion"))
+    kiro_core.json_obj_set(mut resp, "created", kiro_core.json_i64(created))
+    kiro_core.json_obj_set(mut resp, "model", kiro_core.json_str(model))
+    kiro_core.json_obj_set(mut resp, "choices", kiro_core.json_list(move choices))
+    kiro_core.json_obj_set(mut resp, "usage", move final_usage)
+    Result.Ok((resp, metrics))
+}

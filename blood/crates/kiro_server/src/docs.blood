@@ -1,0 +1,596 @@
+/// API documentation endpoints: `/llms.txt`, `/.well-known/agent.json`, `/openapi.json`, `/docs`.
+/// Matches `src/docs.rs` 100%, including dynamic origin resolution, `Cache-Control: no-cache`,
+/// agent discovery descriptor schema, full OpenAPI 3.1.0 specification, and jsDelivr Swagger UI.
+namespace kiro_server
+
+pub const GATEWAY_VERSION: str = "0.2.20"
+
+priv fn first_comma_trimmed(raw: str) -> str {
+    let part = match kiro_core.str_split_once_byte(raw, ',') {
+        .Some((left, _)) => left,
+        .None => raw.clone(),
+    }
+    kiro_core.str_trim(part)
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Validates a `Host` / `X-Forwarded-Host` value against header injection or path smuggling.
+pub fn is_safe_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253u64 {
+        return false
+    }
+    if kiro_core.str_contains(host, "..") {
+        return false
+    }
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        if !(kiro_core.is_ascii_alnum(b) || b == '.' || b == '-' || b == ':') {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves the externally visible origin (`scheme://host`) from `X-Forwarded-Proto`,
+/// `X-Forwarded-Host`, and `Host` headers, defaulting `.internal` hosts to `https`.
+pub fn resolve_origin_from_headers(
+    x_forwarded_proto: Option<str>,
+    x_forwarded_host: Option<str>,
+    host_header: Option<str>,
+) -> str {
+    let forwarded_proto: Option<str> = match x_forwarded_proto {
+        .Some(v) => {
+            let p = first_comma_trimmed(v)
+            if p.is_empty() { .None } else { .Some(p) }
+        },
+        .None => .None,
+    }
+    let host_from_xfh: Option<str> = match x_forwarded_host {
+        .Some(v) => {
+            let h = first_comma_trimmed(v)
+            if is_safe_host(h) { .Some(h) } else { .None }
+        },
+        .None => .None,
+    }
+    let host: str = match host_from_xfh {
+        .Some(h) => h,
+        .None => match host_header {
+            .Some(v) => {
+                let h = kiro_core.str_trim(v)
+                if is_safe_host(h) { h } else { "127.0.0.1:8000" }
+            },
+            .None => "127.0.0.1:8000",
+        },
+    }
+    let host_only = match kiro_core.str_split_once_byte(host.clone(), ':') {
+        .Some((left, _)) => left,
+        .None => host.clone(),
+    }
+    let proto: str = match forwarded_proto {
+        .Some(p) if p == "https" => "https",
+        .Some(p) if p == "http" => "http",
+        _ => if kiro_core.strip_suffix(host_only, ".internal") is .Some(_) {
+            "https"
+        } else {
+            "http"
+        },
+    }
+    "$proto://$host"
+}
+
+pub fn resolve_origin(req: http.Request) -> str {
+    resolve_origin_from_headers(
+        req.header("x-forwarded-proto"),
+        req.header("x-forwarded-host"),
+        req.header("host"),
+    )
+}
+
+pub fn build_llms_txt(origin: str) -> str {
+    let base = trim_trailing_slashes(origin)
+    let host = match kiro_core.strip_prefix(base.clone(), "https://") {
+        .Some(rest) => rest,
+        .None => match kiro_core.strip_prefix(base.clone(), "http://") {
+            .Some(rest) => rest,
+            .None => "127.0.0.1:8000",
+        },
+    }
+    "# Kiro Gateway (`$host`)\n\n> Load-balanced OpenAI & Anthropic compatible LLM proxy (`kiro-lb` v$GATEWAY_VERSION).\n\n## Auth & TLS\n- Base URL: `$base`\n- TLS: Strict certificate verification (`curl -sS`, no `curl -k`).\n- **Unauthenticated**: `GET /health` → `{\"status\":\"healthy\",\"timestamp\":\"...\",\"version\":\"...\"}`, `GET /healthz`, `GET /openapi.json`, `GET /docs`, `GET /llms.txt`, `GET /.well-known/agent.json`.\n- **Authenticated `/v1/*`**: Require `Authorization: Bearer <token>` or `x-api-key: <token>` (returns `401` without token). Never guess or exfiltrate tokens.\n\n## Health Check\n```bash\ncurl -sS $base/health\n```\n\n## Authenticated LLM Endpoints\n- `GET /v1/models` — OpenAI-compatible model catalog\n- `GET /v1/models/{id}` — single model metadata\n- `POST /v1/chat/completions` — OpenAI-compatible chat completions (supports `\"stream\": true`)\n- `POST /v1/responses` — OpenAI Responses API\n- `POST /v1/messages` — Anthropic-compatible messages API (supports `\"stream\": true`)\n- `POST /v1/messages/count_tokens` — Anthropic token counting\n"
+}
+
+priv fn agent_endpoint_entry(method: str, path: str, description: str) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "method", kiro_core.json_str(method))
+    kiro_core.json_obj_set(mut obj, "path", kiro_core.json_str(path))
+    kiro_core.json_obj_set(mut obj, "description", kiro_core.json_str(description))
+    obj
+}
+
+pub fn build_agent_json(origin: str) -> std.json.Value {
+    let base = trim_trailing_slashes(origin)
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "schema_version", kiro_core.json_str("1.0"))
+    kiro_core.json_obj_set(mut root, "id", kiro_core.json_str("kiro"))
+    kiro_core.json_obj_set(mut root, "name", kiro_core.json_str("Kiro Gateway"))
+    kiro_core.json_obj_set(mut root, "version", kiro_core.json_str(GATEWAY_VERSION))
+    kiro_core.json_obj_set(mut root, "category", kiro_core.json_str("ai-llm"))
+    kiro_core.json_obj_set(mut root, "base_url", kiro_core.json_str(base.clone()))
+    kiro_core.json_obj_set(mut root, "auth", kiro_core.json_str("bearer-token"))
+
+    let protocols = Vec.new<std.json.Value>()
+    protocols.push(kiro_core.json_str("openai"))
+    protocols.push(kiro_core.json_str("anthropic"))
+    kiro_core.json_obj_set(mut root, "protocols", kiro_core.json_list(move protocols))
+    kiro_core.json_obj_set(
+        mut root,
+        "description",
+        kiro_core.json_str("Load-balanced OpenAI & Anthropic compatible proxy for Kiro (`kiro-lb`)."),
+    )
+
+    let docs = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut docs, "llms_txt", kiro_core.json_str("$base/llms.txt"))
+    kiro_core.json_obj_set(mut docs, "agent_json", kiro_core.json_str("$base/.well-known/agent.json"))
+    kiro_core.json_obj_set(mut docs, "openapi", kiro_core.json_str("$base/openapi.json"))
+    kiro_core.json_obj_set(mut root, "docs", move docs)
+
+    let unauth = Vec.new<std.json.Value>()
+    unauth.push(kiro_core.json_str("/health"))
+    unauth.push(kiro_core.json_str("/healthz"))
+    unauth.push(kiro_core.json_str("/openapi.json"))
+    unauth.push(kiro_core.json_str("/docs"))
+    unauth.push(kiro_core.json_str("/llms.txt"))
+    unauth.push(kiro_core.json_str("/.well-known/agent.json"))
+
+    let authed = Vec.new<std.json.Value>()
+    authed.push(kiro_core.json_str("/v1/models"))
+    authed.push(kiro_core.json_str("/v1/chat/completions"))
+    authed.push(kiro_core.json_str("/v1/responses"))
+    authed.push(kiro_core.json_str("/v1/messages"))
+    authed.push(kiro_core.json_str("/v1/messages/count_tokens"))
+
+    let caps = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut caps, "health_path", kiro_core.json_str("/health"))
+    kiro_core.json_obj_set(mut caps, "unauthenticated_endpoints", kiro_core.json_list(move unauth))
+    kiro_core.json_obj_set(mut caps, "authenticated_endpoints", kiro_core.json_list(move authed))
+    kiro_core.json_obj_set(mut caps, "auth_header", kiro_core.json_str("Authorization: Bearer <KIRO_API_KEY>"))
+    kiro_core.json_obj_set(mut root, "capabilities", move caps)
+
+    let endpoints = Vec.new<std.json.Value>()
+    endpoints.push(agent_endpoint_entry(
+        "GET",
+        "/health",
+        "Unauthenticated liveness probe (`{\"status\":\"healthy\",\"version\":...}`).",
+    ))
+    endpoints.push(agent_endpoint_entry(
+        "GET",
+        "/openapi.json",
+        "OpenAPI 3.1 specification.",
+    ))
+    endpoints.push(agent_endpoint_entry(
+        "GET",
+        "/llms.txt",
+        "Agent-readable service guide.",
+    ))
+    endpoints.push(agent_endpoint_entry(
+        "GET",
+        "/.well-known/agent.json",
+        "Machine-readable service capability descriptor.",
+    ))
+    endpoints.push(agent_endpoint_entry(
+        "GET",
+        "/v1/models",
+        "OpenAI-compatible model catalog (requires Bearer token; returns 401 without token).",
+    ))
+    endpoints.push(agent_endpoint_entry(
+        "POST",
+        "/v1/chat/completions",
+        "OpenAI-compatible chat completions (requires Bearer token).",
+    ))
+    endpoints.push(agent_endpoint_entry(
+        "POST",
+        "/v1/responses",
+        "OpenAI Responses API (requires Bearer token).",
+    ))
+    endpoints.push(agent_endpoint_entry(
+        "POST",
+        "/v1/messages",
+        "Anthropic-compatible messages API (requires Bearer token).",
+    ))
+    kiro_core.json_obj_set(mut root, "endpoints", kiro_core.json_list(move endpoints))
+    root
+}
+
+pub fn response_llms_txt(req: http.Request) -> http.Response {
+    let body = build_llms_txt(resolve_origin(req))
+    http.Response.text(200u16, move body)
+        .with_content_type("text/plain; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+}
+
+pub fn response_agent_json(req: http.Request) -> http.Response {
+    let doc = build_agent_json(resolve_origin(req))
+    http.Response.text(200u16, doc.encode())
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+}
+
+// ----- OpenAPI 3.1.0 Specification Builder --------------------------------------------------
+
+priv fn oa_security_req(scheme: str) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    let empty_arr = Vec.new<std.json.Value>()
+    kiro_core.json_obj_set(mut obj, scheme, kiro_core.json_list(move empty_arr))
+    obj
+}
+
+priv fn oa_v1_security() -> std.json.Value {
+    let list = Vec.new<std.json.Value>()
+    list.push(oa_security_req("bearer"))
+    list.push(oa_security_req("apiKey"))
+    kiro_core.json_list(move list)
+}
+
+priv fn oa_bearer_security() -> std.json.Value {
+    let list = Vec.new<std.json.Value>()
+    list.push(oa_security_req("bearer"))
+    kiro_core.json_list(move list)
+}
+
+priv fn oa_session_security() -> std.json.Value {
+    let list = Vec.new<std.json.Value>()
+    list.push(oa_security_req("session"))
+    kiro_core.json_list(move list)
+}
+
+priv fn oa_ok_responses(with_404: bool = false) -> std.json.Value {
+    let resps = kiro_core.json_empty_obj()
+    let ok = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut ok, "description", kiro_core.json_str("OK"))
+    kiro_core.json_obj_set(mut resps, "200", move ok)
+    if with_404 {
+        let nf = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut nf, "description", kiro_core.json_str("Not found"))
+        kiro_core.json_obj_set(mut resps, "404", move nf)
+    }
+    resps
+}
+
+priv fn oa_op(tag: str, summary: str, auth: bool) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    let tags = Vec.new<std.json.Value>()
+    tags.push(kiro_core.json_str(tag))
+    kiro_core.json_obj_set(mut obj, "tags", kiro_core.json_list(move tags))
+    kiro_core.json_obj_set(mut obj, "summary", kiro_core.json_str(summary))
+    kiro_core.json_obj_set(mut obj, "responses", oa_ok_responses())
+    if auth {
+        kiro_core.json_obj_set(mut obj, "security", oa_v1_security())
+    }
+    obj
+}
+
+priv fn oa_with_body(op_val: std.json.Value, example: std.json.Value) -> std.json.Value {
+    let out = op_val.clone()
+    let schema = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut schema, "type", kiro_core.json_str("object"))
+    let app_json = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut app_json, "schema", move schema)
+    kiro_core.json_obj_set(mut app_json, "example", example.clone())
+    let content = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut content, "application/json", move app_json)
+    let rb = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut rb, "required", kiro_core.json_bool(true))
+    kiro_core.json_obj_set(mut rb, "content", move content)
+    kiro_core.json_obj_set(mut out, "requestBody", move rb)
+    out
+}
+
+priv fn oa_path_param(name: str) -> std.json.Value {
+    let schema = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut schema, "type", kiro_core.json_str("string"))
+    let p = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut p, "name", kiro_core.json_str(name))
+    kiro_core.json_obj_set(mut p, "in", kiro_core.json_str("path"))
+    kiro_core.json_obj_set(mut p, "required", kiro_core.json_bool(true))
+    kiro_core.json_obj_set(mut p, "schema", move schema)
+    p
+}
+
+priv fn oa_path_params_from_template(path: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let i: u64 = 0u64
+    let n = path.len()
+    while i < n {
+        let start = i
+        while i < n && path.byte(i) != '/' {
+            i += 1u64
+        }
+        let seg = path[start..i].clone()
+        if seg.len() >= 3u64 && seg.byte(0u64) == '{' && seg.byte(seg.len() - 1u64) == '}' {
+            out.push(oa_path_param(seg[1u64..(seg.len() - 1u64)].clone()))
+        }
+        if i < n && path.byte(i) == '/' {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn oa_put_path_method(
+    mut paths: std.json.Value,
+    path: str,
+    method: str,
+    move op_val: std.json.Value,
+) {
+    let item = match kiro_core.json_get(paths.clone(), path.clone()) {
+        .Some(existing) if existing.is_object() => existing,
+        _ => kiro_core.json_empty_obj(),
+    }
+    kiro_core.json_obj_set(mut item, method, move op_val)
+    kiro_core.json_obj_set(mut paths, path, move item)
+}
+
+priv fn oa_dash_op(path: str, method: str, summary: str) -> std.json.Value {
+    let o = oa_op("Dashboard", summary, false)
+    if kiro_core.strip_suffix(path.clone(), "/login") is .None {
+        kiro_core.json_obj_set(mut o, "security", oa_session_security())
+    }
+    let params = oa_path_params_from_template(path.clone())
+    if !params.is_empty() {
+        kiro_core.json_obj_set(mut o, "parameters", kiro_core.json_list(move params))
+    }
+    if path == "/api/dashboard/models" && method == "put" {
+        let items_schema = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut items_schema, "type", kiro_core.json_str("string"))
+        let hidden_prop = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut hidden_prop, "type", kiro_core.json_str("array"))
+        kiro_core.json_obj_set(mut hidden_prop, "items", move items_schema)
+        kiro_core.json_obj_set(
+            mut hidden_prop,
+            "description",
+            kiro_core.json_str("Model ids left out of /v1/models"),
+        )
+        let props = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut props, "hidden", move hidden_prop)
+        let req_list = Vec.new<std.json.Value>()
+        req_list.push(kiro_core.json_str("hidden"))
+        let schema = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut schema, "type", kiro_core.json_str("object"))
+        kiro_core.json_obj_set(mut schema, "required", kiro_core.json_list(move req_list))
+        kiro_core.json_obj_set(mut schema, "properties", move props)
+
+        let ex_hidden = Vec.new<std.json.Value>()
+        ex_hidden.push(kiro_core.json_str("claude-opus-4-5"))
+        let ex_obj = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut ex_obj, "hidden", kiro_core.json_list(move ex_hidden))
+
+        let app_json = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut app_json, "schema", move schema)
+        kiro_core.json_obj_set(mut app_json, "example", move ex_obj)
+        let content = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut content, "application/json", move app_json)
+        let rb = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut rb, "required", kiro_core.json_bool(true))
+        kiro_core.json_obj_set(mut rb, "content", move content)
+        kiro_core.json_obj_set(mut o, "requestBody", move rb)
+    } else if method == "post" || method == "put" || method == "patch" {
+        let schema = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut schema, "type", kiro_core.json_str("object"))
+        let app_json = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut app_json, "schema", move schema)
+        let content = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut content, "application/json", move app_json)
+        let rb = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut rb, "content", move content)
+        kiro_core.json_obj_set(mut o, "requestBody", move rb)
+    }
+    o
+}
+
+pub fn build_openapi_spec() -> std.json.Value {
+    let user_msg = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut user_msg, "role", kiro_core.json_str("user"))
+    kiro_core.json_obj_set(mut user_msg, "content", kiro_core.json_str("Hello"))
+
+    let msg_arr1 = Vec.new<std.json.Value>()
+    msg_arr1.push(user_msg.clone())
+    let msg_ex = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut msg_ex, "model", kiro_core.json_str("claude-opus-5.5"))
+    kiro_core.json_obj_set(mut msg_ex, "max_tokens", kiro_core.json_i64(1024i64))
+    kiro_core.json_obj_set(mut msg_ex, "messages", kiro_core.json_list(move msg_arr1))
+
+    let msg_arr2 = Vec.new<std.json.Value>()
+    msg_arr2.push(move user_msg)
+    let chat_ex = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut chat_ex, "model", kiro_core.json_str("claude-opus-5.5"))
+    kiro_core.json_obj_set(mut chat_ex, "messages", kiro_core.json_list(move msg_arr2))
+
+    let resp_ex = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut resp_ex, "model", kiro_core.json_str("claude-opus-5.5"))
+    kiro_core.json_obj_set(mut resp_ex, "input", kiro_core.json_str("Hello"))
+
+    let paths = kiro_core.json_empty_obj()
+    oa_put_path_method(
+        mut paths,
+        "/v1/messages",
+        "post",
+        oa_with_body(oa_op("Anthropic", "Create a message (streaming with \"stream\": true)", true), msg_ex.clone()),
+    )
+    oa_put_path_method(
+        mut paths,
+        "/v1/messages/count_tokens",
+        "post",
+        oa_with_body(oa_op("Anthropic", "Count input tokens", true), msg_ex),
+    )
+    oa_put_path_method(
+        mut paths,
+        "/v1/chat/completions",
+        "post",
+        oa_with_body(oa_op("OpenAI", "Chat completion (streaming with \"stream\": true)", true), chat_ex),
+    )
+    oa_put_path_method(
+        mut paths,
+        "/v1/responses",
+        "post",
+        oa_with_body(oa_op("OpenAI", "Responses API (Codex CLI)", true), resp_ex),
+    )
+    oa_put_path_method(mut paths, "/v1/models", "get", oa_op("Models", "List models", true))
+
+    let get_model = kiro_core.json_empty_obj()
+    let m_tags = Vec.new<std.json.Value>()
+    m_tags.push(kiro_core.json_str("Models"))
+    kiro_core.json_obj_set(mut get_model, "tags", kiro_core.json_list(move m_tags))
+    kiro_core.json_obj_set(mut get_model, "summary", kiro_core.json_str("Get one model"))
+    kiro_core.json_obj_set(mut get_model, "security", oa_v1_security())
+    let m_params = Vec.new<std.json.Value>()
+    m_params.push(oa_path_param("model_id"))
+    kiro_core.json_obj_set(mut get_model, "parameters", kiro_core.json_list(move m_params))
+    kiro_core.json_obj_set(mut get_model, "responses", oa_ok_responses(true))
+    oa_put_path_method(mut paths, "/v1/models/{model_id}", "get", move get_model)
+
+    oa_put_path_method(mut paths, "/health", "get", oa_op("Health", "Health check", false))
+    oa_put_path_method(mut paths, "/healthz", "get", oa_op("Health", "Liveness", false))
+    oa_put_path_method(mut paths, "/llms.txt", "get", oa_op("Discovery", "Agent-readable service guide", false))
+    oa_put_path_method(
+        mut paths,
+        "/.well-known/agent.json",
+        "get",
+        oa_op("Discovery", "Machine-readable service capability descriptor", false),
+    )
+
+    let metrics_op = oa_op("Observability", "Prometheus exposition", false)
+    kiro_core.json_obj_set(mut metrics_op, "security", oa_bearer_security())
+    oa_put_path_method(mut paths, "/metrics", "get", move metrics_op)
+    oa_put_path_method(mut paths, "/", "get", oa_op("Dashboard", "Dashboard page", false))
+
+    let dash_routes: Vec<(str, str, str)> = [
+        ("/api/dashboard/login", "post", "Log in"),
+        ("/api/dashboard/logout", "post", "Log out"),
+        ("/api/dashboard/keys", "get", "List API keys"),
+        ("/api/dashboard/keys", "post", "Create API key"),
+        ("/api/dashboard/keys/usage", "get", "API key usage"),
+        ("/api/dashboard/keys/{key_id}", "delete", "Delete API key"),
+        ("/api/dashboard/keys/{key_id}", "patch", "Rename an API key or change its limits"),
+        ("/api/dashboard/overview", "get", "Overview"),
+        ("/api/dashboard/accounts", "get", "List accounts"),
+        ("/api/dashboard/accounts", "post", "Register account"),
+        ("/api/dashboard/accounts/usage", "get", "Account usage"),
+        ("/api/dashboard/accounts/refresh-usage", "post", "Refresh usage"),
+        ("/api/dashboard/accounts/device-login", "post", "Start device login"),
+        ("/api/dashboard/accounts/device-login/{flow_id}", "get", "Poll device login"),
+        ("/api/dashboard/accounts/device-login/{flow_id}", "delete", "Cancel device login"),
+        ("/api/dashboard/accounts/device-login/{flow_id}/register", "post", "Register device login"),
+        ("/api/dashboard/accounts/browser-login", "post", "Start browser sign-in"),
+        ("/api/dashboard/accounts/browser-login/{flow_id}", "get", "Poll browser sign-in"),
+        ("/api/dashboard/accounts/browser-login/{flow_id}", "delete", "Cancel browser sign-in"),
+        ("/api/dashboard/accounts/browser-login/{flow_id}/callback", "post", "Finish browser sign-in from a pasted callback URL"),
+        ("/api/dashboard/accounts/browser-login/{flow_id}/register", "post", "Register browser sign-in"),
+        ("/api/dashboard/accounts/{label}", "delete", "Delete account"),
+        ("/api/dashboard/accounts/{label}/enabled", "post", "Enable or disable account"),
+        ("/api/dashboard/request-rate", "get", "Request rate"),
+        ("/api/dashboard/models/refresh", "post", "Re-read every account's model catalog"),
+        ("/api/dashboard/endpoints", "get", "Get endpoints"),
+        ("/api/dashboard/endpoints", "put", "Update endpoints"),
+        ("/api/dashboard/endpoints/test", "post", "Test endpoints"),
+        ("/api/dashboard/endpoints/ping", "post", "Ping endpoints"),
+        ("/api/dashboard/request-logs", "get", "Request logs"),
+        ("/api/dashboard/request-logs/{log_id}", "get", "Request log detail"),
+        ("/api/dashboard/data", "get", "Data overview"),
+        ("/api/dashboard/data/clear", "post", "Clear data"),
+        ("/api/dashboard/proxies", "get", "Get proxies"),
+        ("/api/dashboard/proxies", "put", "Update proxies"),
+        ("/api/dashboard/concurrency", "get", "Concurrency"),
+        ("/api/dashboard/tunables", "get", "Get tunables"),
+        ("/api/dashboard/tunables", "put", "Update tunables"),
+        ("/api/dashboard/model-costs", "get", "Model costs"),
+        ("/api/dashboard/prompt-filter", "get", "Get prompt filter"),
+        ("/api/dashboard/prompt-filter", "put", "Update prompt filter"),
+        ("/api/dashboard/models", "get", "Dashboard models"),
+        ("/api/dashboard/models", "put", "Choose the models listed in /v1/models"),
+    ]
+    for r in dash_routes {
+        oa_put_path_method(mut paths, r.0.clone(), r.1.clone(), oa_dash_op(r.0, r.1, r.2))
+    }
+
+    let info = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut info, "title", kiro_core.json_str(kiro_core.APP_TITLE))
+    kiro_core.json_obj_set(mut info, "version", kiro_core.json_str(GATEWAY_VERSION))
+    kiro_core.json_obj_set(
+        mut info,
+        "description",
+        kiro_core.json_str("Private Kiro API load balancer. OpenAI and Anthropic compatible; never fabricates reasoning content."),
+    )
+
+    let bearer_scheme = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut bearer_scheme, "type", kiro_core.json_str("http"))
+    kiro_core.json_obj_set(mut bearer_scheme, "scheme", kiro_core.json_str("bearer"))
+
+    let apikey_scheme = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut apikey_scheme, "type", kiro_core.json_str("apiKey"))
+    kiro_core.json_obj_set(mut apikey_scheme, "in", kiro_core.json_str("header"))
+    kiro_core.json_obj_set(mut apikey_scheme, "name", kiro_core.json_str("x-api-key"))
+
+    let session_scheme = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut session_scheme, "type", kiro_core.json_str("apiKey"))
+    kiro_core.json_obj_set(mut session_scheme, "in", kiro_core.json_str("cookie"))
+    kiro_core.json_obj_set(mut session_scheme, "name", kiro_core.json_str("kiro_lb_session"))
+
+    let sec_schemes = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut sec_schemes, "bearer", move bearer_scheme)
+    kiro_core.json_obj_set(mut sec_schemes, "apiKey", move apikey_scheme)
+    kiro_core.json_obj_set(mut sec_schemes, "session", move session_scheme)
+
+    let components = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut components, "securitySchemes", move sec_schemes)
+
+    let spec = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut spec, "openapi", kiro_core.json_str("3.1.0"))
+    kiro_core.json_obj_set(mut spec, "info", move info)
+    kiro_core.json_obj_set(mut spec, "components", move components)
+    kiro_core.json_obj_set(mut spec, "paths", move paths)
+    spec
+}
+
+pub fn response_openapi_json() -> http.Response {
+    http.Response.text(200u16, build_openapi_spec().encode())
+        .with_content_type("application/json; charset=utf-8")
+}
+
+pub fn response_swagger_html() -> http.Response {
+    let html = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${kiro_core.APP_TITLE} $GATEWAY_VERSION - API Docs</title>\n<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css\"></head>\n<body><div id=\"swagger-ui\"></div>\n<script src=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>\n<script>window.ui = SwaggerUIBundle({url: \"/openapi.json\", dom_id: \"#swagger-ui\", persistAuthorization: true});</script>\n</body></html>"
+    http.Response.text(200u16, move html)
+        .with_content_type("text/html; charset=utf-8")
+}
+
+test "docs_origin_llms_agent_openapi_swagger" {
+    assert(resolve_origin_from_headers(.Some("https"), .None, .Some("kiro.minpeter.internal")) == "https://kiro.minpeter.internal")
+    assert(resolve_origin_from_headers(.None, .None, .Some("kiro.minpeter.internal")) == "https://kiro.minpeter.internal")
+    assert(resolve_origin_from_headers(.None, .None, .Some("evil.com/path")) == "http://127.0.0.1:8000")
+    assert(resolve_origin_from_headers(.Some("https, http"), .Some("a.example.com, b.example.com"), .Some("local")) == "https://a.example.com")
+
+    let txt = build_llms_txt("https://kiro.minpeter.internal")
+    assert(kiro_core.str_contains(txt, "curl -sS https://kiro.minpeter.internal/health"))
+    assert(kiro_core.str_contains(txt, "GET /v1/models"))
+    assert(!kiro_core.str_contains(txt, "/api/dashboard"))
+
+    let agent = build_agent_json("https://kiro.minpeter.internal")
+    assert(kiro_core.json_get_str(agent.clone(), "id") == .Some("kiro"))
+    assert(kiro_core.json_get_str(agent.clone(), "category") == .Some("ai-llm"))
+    assert(kiro_core.json_get_str(agent.clone(), "base_url") == .Some("https://kiro.minpeter.internal"))
+    assert(kiro_core.json_get(agent.clone(), "endpoints") is .Some(.List { .. }))
+
+    let spec = build_openapi_spec()
+    assert(kiro_core.json_get_str(spec.clone(), "openapi") == .Some("3.1.0"))
+    assert(kiro_core.json_pointer(spec.clone(), "/components/securitySchemes/session/in") == .Some(kiro_core.json_str("cookie")))
+    assert(kiro_core.json_pointer(spec.clone(), "/paths/~1v1~1models~1{model_id}/get/summary") == .Some(kiro_core.json_str("Get one model")))
+    assert(kiro_core.json_pointer(spec, "/paths/~1api~1dashboard~1models/put/requestBody/required") == .Some(kiro_core.json_bool(true)))
+
+    let sw = response_swagger_html()
+    assert(sw.status == 200u16)
+}

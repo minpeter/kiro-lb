@@ -1,0 +1,642 @@
+/// Release version checking, SemVer 2.0.0 precedence comparison, and update state
+/// (`src/updates.rs`).
+///
+/// Queries `https://api.github.com/repos/minpeter/kiro-lb/releases/latest` over the audited
+/// OpenSSL `kiro_pool.HttpPool` (`send_request_buffered`), coalesces manual checks within a
+/// 60-second cooldown, and drives asynchronous in-place update installation from `updates_loop`.
+namespace kiro_server
+
+pub const UPDATES_LATEST_RELEASE_URL: str = "https://api.github.com/repos/minpeter/kiro-lb/releases/latest"
+pub const UPDATES_CHECK_INTERVAL_SECS: f64 = 3600.0
+pub const UPDATES_MIN_CHECK_INTERVAL_SECS: f64 = 60.0
+pub const UPDATES_HTTP_TIMEOUT_MS: i32 = 5_000i32
+pub const UPDATES_MAX_RESPONSE_BYTES: u64 = 524_288u64
+
+// ----- SemVer 2.0.0 Parser & Precedence Comparator ------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Vec<str>,
+    pub build: Option<str>,
+}
+
+priv fn sv_is_valid_ident_byte(b: u8) -> bool {
+    kiro_core.is_ascii_alnum(b) || b == '-'
+}
+
+priv fn sv_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !kiro_core.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn sv_parse_numeric_part(s: str) -> Option<u64> {
+    if s.is_empty() || !sv_all_digits(s.clone()) { return .None }
+    if s.len() > 1u64 && s.byte(0u64) == '0' { return .None }
+    kiro_core.parse_u64(s)
+}
+
+/// Parses a strict SemVer 2.0.0 string (`MAJOR.MINOR.PATCH[-PRE][+BUILD]`).
+/// Strips an optional leading `'v'` only when `allow_v_prefix` is true.
+pub fn parse_semver(raw: str, allow_v_prefix: bool = false) -> Option<SemVer> {
+    let s = kiro_core.str_trim(raw)
+    if allow_v_prefix {
+        if kiro_core.strip_prefix(s.clone(), "v") is .Some(rest) {
+            s = rest
+        }
+    }
+    if s.is_empty() { return .None }
+
+    // Split optional `+build`.
+    let build: Option<str> = .None
+    if kiro_core.str_split_once_byte(s.clone(), '+') is .Some((before, b)) {
+        if b.is_empty() { return .None }
+        let b_parts = kiro_core.str_split_byte(b.clone(), '.')
+        for bp in b_parts {
+            if bp.is_empty() { return .None }
+            for i in 0u64..bp.len() {
+                if !sv_is_valid_ident_byte(bp.byte(i)) { return .None }
+            }
+        }
+        build = .Some(b)
+        s = before
+    }
+
+    // Split optional `-pre`.
+    let pre = Vec.new<str>()
+    if kiro_core.str_split_once_byte(s.clone(), '-') is .Some((before, p)) {
+        if p.is_empty() { return .None }
+        let p_parts = kiro_core.str_split_byte(p, '.')
+        for pp in p_parts {
+            if pp.is_empty() { return .None }
+            for i in 0u64..pp.len() {
+                if !sv_is_valid_ident_byte(pp.byte(i)) { return .None }
+            }
+            if sv_all_digits(pp.clone()) && pp.len() > 1u64 && pp.byte(0u64) == '0' {
+                return .None
+            }
+            pre.push(pp.clone())
+        }
+        s = before
+    }
+
+    let core = kiro_core.str_split_byte(s, '.')
+    if core.len() != 3u64 { return .None }
+    let major = match sv_parse_numeric_part(core[0u64]) { .Some(v) => v, .None => return .None }
+    let minor = match sv_parse_numeric_part(core[1u64]) { .Some(v) => v, .None => return .None }
+    let patch = match sv_parse_numeric_part(core[2u64]) { .Some(v) => v, .None => return .None }
+
+    .Some(SemVer { major, minor, patch, pre, build })
+}
+
+priv fn sv_cmp_lex(a: str, b: str) -> i32 {
+    let min_len = std.num.min<u64>(a.len(), b.len())
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i32 }
+        if ba > bb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+/// Compares two SemVer versions by SemVer 2.0.0 precedence (ignoring build metadata).
+/// Returns `-1` if `a < b`, `0` if equal, `1` if `a > b`.
+pub fn compare_semver_precedence(a: SemVer, b: SemVer) -> i32 {
+    if a.major != b.major { return if a.major < b.major { -1i32 } else { 1i32 } }
+    if a.minor != b.minor { return if a.minor < b.minor { -1i32 } else { 1i32 } }
+    if a.patch != b.patch { return if a.patch < b.patch { -1i32 } else { 1i32 } }
+
+    let a_empty = a.pre.is_empty()
+    let b_empty = b.pre.is_empty()
+    if a_empty && b_empty { return 0i32 }
+    if a_empty { return 1i32 }
+    if b_empty { return -1i32 }
+
+    let n = std.num.min<u64>(a.pre.len(), b.pre.len())
+    for i in 0u64..n {
+        let ai = a.pre[i]
+        let bi = b.pre[i]
+        if ai == bi { continue }
+        let a_num = sv_all_digits(ai.clone())
+        let b_num = sv_all_digits(bi.clone())
+        if a_num && b_num {
+            let av = kiro_core.parse_u64(ai) ?? 0u64
+            let bv = kiro_core.parse_u64(bi) ?? 0u64
+            if av != bv { return if av < bv { -1i32 } else { 1i32 } }
+        } else if a_num && !b_num {
+            return -1i32
+        } else if !a_num && b_num {
+            return 1i32
+        } else {
+            return sv_cmp_lex(ai, bi)
+        }
+    }
+    if a.pre.len() < b.pre.len() { -1i32 }
+    else if a.pre.len() > b.pre.len() { 1i32 }
+    else { 0i32 }
+}
+
+// ----- Version & Installation State Types ---------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UpdateStatus {
+    Checking,
+    Latest,
+    UpdateAvailable,
+    Ahead,
+    Unavailable,
+}
+
+pub fn UpdateStatus.as_str(s: UpdateStatus) -> str {
+    match s {
+        .Checking => "checking",
+        .Latest => "latest",
+        .UpdateAvailable => "update_available",
+        .Ahead => "ahead",
+        .Unavailable => "unavailable",
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InstallStatus {
+    Idle,
+    Downloading,
+    Restarting,
+    Failed,
+}
+
+pub fn InstallStatus.as_str(s: InstallStatus) -> str {
+    match s {
+        .Idle => "idle",
+        .Downloading => "downloading",
+        .Restarting => "restarting",
+        .Failed => "failed",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct VersionInfo {
+    pub current: str,
+    pub latest: Option<str>,
+    pub status: UpdateStatus,
+    pub release_url: Option<str>,
+}
+
+pub fn VersionInfo.checking() -> VersionInfo {
+    VersionInfo {
+        current: GATEWAY_VERSION,
+        latest: .None,
+        status: UpdateStatus.Checking,
+        release_url: .None,
+    }
+}
+
+pub fn VersionInfo.as_json(v: VersionInfo) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "current", kiro_core.json_str(v.current.clone()))
+    kiro_core.json_obj_set(mut obj, "latest", json_opt_str(v.latest.clone()))
+    kiro_core.json_obj_set(mut obj, "status", kiro_core.json_str(v.status.as_str()))
+    kiro_core.json_obj_set(mut obj, "releaseUrl", json_opt_str(v.release_url.clone()))
+    obj
+}
+
+@derive(std.Eq, std.Show)
+pub struct Installation {
+    pub status: InstallStatus,
+    pub version: Option<str>,
+    pub error: Option<str>,
+    pub disabled_reason: Option<str>,
+}
+
+pub fn Installation.as_json(inst: Installation) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "status", kiro_core.json_str(inst.status.as_str()))
+    kiro_core.json_obj_set(mut obj, "version", json_opt_str(inst.version.clone()))
+    kiro_core.json_obj_set(mut obj, "error", json_opt_str(inst.error.clone()))
+    kiro_core.json_obj_set(mut obj, "disabledReason", json_opt_str(inst.disabled_reason.clone()))
+    obj
+}
+
+@derive(std.Eq, std.Show)
+pub struct InstalledUpdateInfo {
+    pub executable: str,
+    pub backup: str,
+}
+
+// ----- UpdateState --------------------------------------------------------------------------
+
+priv struct UpdateStateInner {
+    info: VersionInfo,
+    installation: Installation,
+    pending: Option<InstalledUpdateInfo>,
+    last_checked_mono_ns: u64,
+    has_checked: bool,
+    checking_in_flight: bool,
+}
+
+/// Thread-safe state for GitHub release checks and asynchronous self-update installation.
+pub struct UpdateState {
+    priv inner: std.sync.Shared<std.sync.Mutex<UpdateStateInner>>,
+    priv install_queue: std.sync.Shared<std.sync.Channel<str>>,
+}
+
+pub fn UpdateState.new(disabled_reason: Option<str> = .None) -> UpdateState {
+    let st = UpdateStateInner {
+        info: VersionInfo.checking(),
+        installation: Installation {
+            status: InstallStatus.Idle,
+            version: .None,
+            error: .None,
+            disabled_reason: disabled_reason.clone(),
+        },
+        pending: .None,
+        last_checked_mono_ns: 0u64,
+        has_checked: false,
+        checking_in_flight: false,
+    }
+    UpdateState {
+        inner: std.sync.Shared.new_mutex<UpdateStateInner>(move st),
+        install_queue: std.sync.Shared.new<std.sync.Channel<str>>(std.sync.Channel.new<str>(4u64)),
+    }
+}
+
+pub fn UpdateState.share(s: UpdateState) -> UpdateState {
+    UpdateState {
+        inner: std.sync.Shared.share<std.sync.Mutex<UpdateStateInner>>(s.inner),
+        install_queue: std.sync.Shared.share<std.sync.Channel<str>>(s.install_queue),
+    }
+}
+
+pub fn UpdateState.release(move s: UpdateState) {
+    let UpdateState { inner, install_queue } = move s
+    std.sync.Shared.release_with<std.sync.Channel<str>>(move install_queue, |move ch| {
+        ch.close()
+        ch.release()
+    })
+    std.sync.Shared.release_mutex<UpdateStateInner>(move inner)
+}
+
+pub fn UpdateState.info(s: UpdateState) -> VersionInfo {
+    std.sync.Shared.with_mutex<UpdateStateInner, VersionInfo>(s.inner, |mut st| {
+        st.info.clone()
+    })
+}
+
+pub fn UpdateState.installation(s: UpdateState) -> Installation {
+    std.sync.Shared.with_mutex<UpdateStateInner, Installation>(s.inner, |mut st| {
+        st.installation.clone()
+    })
+}
+
+pub fn UpdateState.info_json(s: UpdateState) -> std.json.Value {
+    s.info().as_json()
+}
+
+pub fn UpdateState.installation_json(s: UpdateState) -> std.json.Value {
+    s.installation().as_json()
+}
+
+pub fn UpdateState.disabled_reason(s: UpdateState) -> Option<str> {
+    std.sync.Shared.with_mutex<UpdateStateInner, Option<str>>(s.inner, |mut st| {
+        st.installation.disabled_reason.clone()
+    })
+}
+
+pub fn UpdateState.set_disabled_reason(s: UpdateState, reason: Option<str>) {
+    std.sync.Shared.with_mutex<UpdateStateInner, ()>(s.inner, |mut st| {
+        st.installation.disabled_reason = reason.clone()
+    })
+}
+
+/// Enqueues an admitted bare release version onto the background install worker channel.
+pub fn UpdateState.enqueue_install(s: UpdateState, version: str) -> bool {
+    std.sync.Shared.with<std.sync.Channel<str>, bool>(s.install_queue, |ch| {
+        ch.try_send(version.clone()).is_ok()
+    })
+}
+
+/// Waits up to `timeout_ns` for a queued install version on the background worker channel.
+pub fn UpdateState.recv_install_timeout(s: UpdateState, timeout_ns: u64) -> Option<str> {
+    std.sync.Shared.with<std.sync.Channel<str>, Option<str>>(s.install_queue, |ch| {
+        match ch.recv_timeout(timeout_ns) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    })
+}
+
+pub fn UpdateState.close_install_queue(s: UpdateState) {
+    std.sync.Shared.with<std.sync.Channel<str>, ()>(s.install_queue, |ch| {
+        ch.close()
+    })
+}
+
+/// Atomically admits an update install request for bare `version` (e.g. `"0.3.0"`),
+/// rejecting disabled deployments, concurrent installs, or unconfirmed versions.
+pub fn UpdateState.try_begin_install(s: UpdateState, version: str) -> Result<Installation, (u16, str)> {
+    let target = kiro_core.str_trim(version)
+    if target.is_empty() {
+        return .Err((400u16, "Expected a confirmed release version"))
+    }
+    std.sync.Shared.with_mutex<UpdateStateInner, Result<Installation, (u16, str)>>(s.inner, |mut st| {
+        if st.installation.disabled_reason.is_some() {
+            return .Err((409u16, "This deployment must be updated externally"))
+        }
+        if st.installation.status == InstallStatus.Downloading
+            || st.installation.status == InstallStatus.Restarting
+        {
+            return .Err((409u16, "An update is already in progress"))
+        }
+        if st.info.status != UpdateStatus.UpdateAvailable {
+            return .Err((409u16, "The available version changed; check for updates and confirm again"))
+        }
+        match st.info.latest.clone() {
+            .Some(latest) if latest == target => {},
+            _ => return .Err((409u16, "The available version changed; check for updates and confirm again")),
+        }
+        st.installation.status = InstallStatus.Downloading
+        st.installation.version = .Some(target)
+        st.installation.error = .None
+        .Ok(st.installation.clone())
+    })
+}
+
+pub fn UpdateState.mark_install_failed(s: UpdateState, version: str, error: str) {
+    std.sync.Shared.with_mutex<UpdateStateInner, ()>(s.inner, |mut st| {
+        st.installation.status = InstallStatus.Failed
+        st.installation.version = .Some(version.clone())
+        st.installation.error = .Some(error.clone())
+    })
+}
+
+pub fn UpdateState.mark_install_restarting(s: UpdateState, version: str, installed: InstalledUpdateInfo) {
+    std.sync.Shared.with_mutex<UpdateStateInner, ()>(s.inner, |mut st| {
+        st.installation.status = InstallStatus.Restarting
+        st.installation.version = .Some(version.clone())
+        st.installation.error = .None
+        st.pending = .Some(installed.clone())
+    })
+}
+
+pub fn UpdateState.pending_install(s: UpdateState) -> Option<InstalledUpdateInfo> {
+    std.sync.Shared.with_mutex<UpdateStateInner, Option<InstalledUpdateInfo>>(s.inner, |mut st| {
+        st.pending.clone()
+    })
+}
+
+pub fn UpdateState.clear_pending(s: UpdateState) {
+    std.sync.Shared.with_mutex<UpdateStateInner, ()>(s.inner, |mut st| {
+        st.pending = .None
+    })
+}
+
+pub fn UpdateState.has_restart_pending(s: UpdateState) -> bool {
+    std.sync.Shared.with_mutex<UpdateStateInner, bool>(s.inner, |mut st| {
+        st.pending.is_some()
+    })
+}
+
+// ----- Release Comparison & GitHub Check ----------------------------------------------------
+
+/// Evaluates a parsed GitHub release JSON payload against `current_version`.
+/// Stores bare semver in `latest` (no leading `'v'`, matching `src/updates.rs` and `info-panel.tsx`)
+/// and constructs the canonical GitHub release tag URL from `tag_name`.
+pub fn evaluate_release_payload(current_version: str, payload: std.json.Value) -> Option<VersionInfo> {
+    if kiro_core.json_get_bool(payload.clone(), "draft") == .Some(true) {
+        return .None
+    }
+    if kiro_core.json_get_bool(payload.clone(), "prerelease") == .Some(true) {
+        return .None
+    }
+    let tag_name = kiro_core.str_trim(kiro_core.json_get_str(payload, "tag_name") ?? "")
+    if tag_name.is_empty() { return .None }
+    let latest = kiro_core.strip_prefix(tag_name.clone(), "v") ?? tag_name.clone()
+    let latest_sv = match parse_semver(latest.clone(), false) {
+        .Some(sv) => sv,
+        .None => return .None,
+    }
+    // Reject prerelease tags even if GitHub didn't set `prerelease: true`.
+    if !latest_sv.pre.is_empty() { return .None }
+    let current_sv = match parse_semver(current_version.clone(), true) {
+        .Some(sv) => sv,
+        .None => return .None,
+    }
+    let cmp = compare_semver_precedence(current_sv, latest_sv)
+    let status = if cmp < 0i32 {
+        UpdateStatus.UpdateAvailable
+    } else if cmp > 0i32 {
+        UpdateStatus.Ahead
+    } else {
+        UpdateStatus.Latest
+    }
+    .Some(VersionInfo {
+        current: current_version.clone(),
+        latest: .Some(latest),
+        status,
+        release_url: .Some("https://github.com/minpeter/kiro-lb/releases/tag/$tag_name"),
+    })
+}
+
+/// Checks `endpoint` for the latest GitHub release and updates `s`, coalescing checks within
+/// `UPDATES_MIN_CHECK_INTERVAL_SECS` (60s) unless `force` is true.
+/// Failed checks always transition `info` to `Unavailable` with `latest: None` and `release_url: None`
+/// (matching `src/updates.rs::refresh_from`).
+pub fn UpdateState.refresh_from(
+    s: UpdateState,
+    http_pool: kiro_pool.HttpPool,
+    endpoint: str,
+    force: bool = false,
+) -> VersionInfo needs { kiro_crypto.Native, std.sys.Clock } {
+    let now_ns = kiro_core.mono_ns()
+    let min_gap_ns: u64 = 60_000_000_000u64
+
+    let should_fetch: (bool, VersionInfo) = std.sync.Shared.with_mutex<UpdateStateInner, (bool, VersionInfo)>(s.inner, |mut st| {
+        if st.checking_in_flight {
+            return (false, st.info.clone())
+        }
+        if !force && st.has_checked && st.info.status != UpdateStatus.Checking {
+            let elapsed = if now_ns >= st.last_checked_mono_ns { now_ns - st.last_checked_mono_ns } else { 0u64 }
+            if elapsed < min_gap_ns {
+                return (false, st.info.clone())
+            }
+        }
+        st.checking_in_flight = true
+        (true, st.info.clone())
+    })
+
+    let (go, cached) = should_fetch
+    if !go {
+        return cached
+    }
+
+    let headers: Vec<kiro_core.HeaderPair> = [
+        kiro_core.HeaderPair { name: "Accept", value: "application/vnd.github+json" },
+        kiro_core.HeaderPair { name: "User-Agent", value: "kiro-lb/$GATEWAY_VERSION" },
+    ]
+    let req = kiro_pool.HttpRequest {
+        method: "GET",
+        url: endpoint.clone(),
+        headers,
+        body: [],
+        connect_timeout_ms: UPDATES_HTTP_TIMEOUT_MS,
+        read_timeout_ms: UPDATES_HTTP_TIMEOUT_MS,
+        proxy_url: .None,
+    }
+    let next_info: Option<VersionInfo> = match kiro_pool.send_request_buffered(http_pool, req, UPDATES_MAX_RESPONSE_BYTES) {
+        .Ok((head, bytes)) if head.status >= 200u16 && head.status < 300u16 => {
+            let text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move bytes))
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { _ => .None }
+            match parsed {
+                .Some(doc) => evaluate_release_payload(GATEWAY_VERSION, doc),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+
+    let finished_ns = kiro_core.mono_ns()
+    std.sync.Shared.with_mutex<UpdateStateInner, VersionInfo>(s.inner, |mut st| {
+        st.checking_in_flight = false
+        st.last_checked_mono_ns = finished_ns
+        st.has_checked = true
+        let resolved = match next_info {
+            .Some(v) => v,
+            .None => VersionInfo {
+                current: GATEWAY_VERSION,
+                latest: .None,
+                status: UpdateStatus.Unavailable,
+                release_url: .None,
+            },
+        }
+        st.info = resolved.clone()
+        resolved
+    })
+}
+
+/// Checks GitHub's latest release endpoint and updates `s`.
+pub fn UpdateState.check_now(
+    s: UpdateState,
+    http_pool: kiro_pool.HttpPool,
+    force: bool = false,
+) -> VersionInfo needs { kiro_crypto.Native, std.sys.Clock } {
+    s.refresh_from(http_pool, UPDATES_LATEST_RELEASE_URL, force)
+}
+
+// ----- Background Loop & Dashboard Handler --------------------------------------------------
+
+/// Performs one update-check tick using `app.http_pool`.
+pub fn updates_tick(
+    app: AppState,
+    updates: UpdateState,
+) -> VersionInfo needs { kiro_crypto.Native, std.sys.Clock } {
+    updates.check_now(app.http_pool, false)
+}
+
+/// Periodic background task that:
+/// 1. Checks for new releases on startup and once per hour.
+/// 2. Listens on `updates.install_queue` for admitted install requests from
+///    `POST /api/dashboard/updates/install`, executing downloads/verification/replacement
+///    asynchronously off the HTTP worker lane.
+/// 3. Signals `app.reactor_handle` to shut down gracefully once an update is installed
+///    and ready for restart (`updates.has_restart_pending()`).
+pub fn updates_loop(
+    move app: AppState,
+    move updates: UpdateState,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let _ = updates.check_now(app.http_pool, false)
+    let ticks: u64 = 0u64
+    // 200ms slices -> 18,000 slices = 3,600 seconds (1 hour).
+    while !app.is_quiesced() && !std.tasks.scope_cancelled() {
+        if updates.recv_install_timeout(200_000_000u64) is .Some(version) {
+            let _ = run_update_install(app, updates, version)
+            if updates.has_restart_pending() {
+                std.sync.Shared.with_mutex<Option<http.ServerHandle>, ()>(app.reactor_handle, |mut cur| {
+                    if cur is .Some(h) {
+                        h.shutdown()
+                    }
+                })
+                break
+            }
+            continue
+        }
+        if app.is_quiesced() || std.tasks.scope_cancelled() { break }
+        ticks += 1u64
+        if ticks >= 18_000u64 {
+            ticks = 0u64
+            let _ = updates.check_now(app.http_pool, true)
+        }
+    }
+    updates.release()
+    app.release()
+}
+
+/// `POST /api/dashboard/updates/check`
+pub fn handle_dash_updates_check(
+    app: AppState,
+    updates: UpdateState,
+    _req: http.Request,
+) -> http.Response needs { kiro_crypto.Native, std.sys.Clock } {
+    let info = updates.check_now(app.http_pool, false)
+    json_response(200u16, info.as_json())
+}
+
+// ----- Unit Tests ---------------------------------------------------------------------------
+
+test "updates_semver_parsing_and_release_evaluation" {
+    provide { std.sys.Host } {
+        assert(parse_semver("0.2.20", false).is_some())
+        assert(parse_semver("v1.2.3", true).is_some())
+        assert(parse_semver("v1.2.3", false).is_none())
+        assert(parse_semver("01.2.3", false).is_none())
+        assert(parse_semver("1.2.3-01", false).is_none())
+        assert(parse_semver("1.2.3-alpha.1+build.42", false).is_some())
+
+        let v1 = parse_semver("1.0.0-alpha.1", false) ?? SemVer { major: 0u64, minor: 0u64, patch: 0u64, pre: [], build: .None }
+        let v2 = parse_semver("1.0.0-alpha.beta", false) ?? SemVer { major: 0u64, minor: 0u64, patch: 0u64, pre: [], build: .None }
+        let v3 = parse_semver("1.0.0", false) ?? SemVer { major: 0u64, minor: 0u64, patch: 0u64, pre: [], build: .None }
+        let v3b = parse_semver("1.0.0+20261226", false) ?? SemVer { major: 0u64, minor: 0u64, patch: 0u64, pre: [], build: .None }
+
+        assert(compare_semver_precedence(v1.clone(), v2.clone()) == -1i32)
+        assert(compare_semver_precedence(v2, v3.clone()) == -1i32)
+        assert(compare_semver_precedence(v3.clone(), v3b) == 0i32)
+
+        let rel = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut rel, "tag_name", kiro_core.json_str("v0.3.0"))
+        kiro_core.json_obj_set(mut rel, "draft", kiro_core.json_bool(false))
+        kiro_core.json_obj_set(mut rel, "prerelease", kiro_core.json_bool(false))
+        let eval = evaluate_release_payload("0.2.20", rel)
+        assert(eval.is_some())
+        if eval is .Some(info) {
+            assert(info.status == UpdateStatus.UpdateAvailable)
+            assert(info.latest == .Some("0.3.0"))
+            assert(info.release_url == .Some("https://github.com/minpeter/kiro-lb/releases/tag/v0.3.0"))
+        }
+
+        // Verify explicit JSON nulls on VersionInfo and Installation.
+        let checking_json = VersionInfo.checking().as_json().encode()
+        assert(kiro_core.str_contains(checking_json.clone(), "\"latest\":null"))
+        assert(kiro_core.str_contains(checking_json, "\"releaseUrl\":null"))
+
+        let inst_json = Installation {
+            status: InstallStatus.Idle,
+            version: .None,
+            error: .None,
+            disabled_reason: .None,
+        }.as_json().encode()
+        assert(kiro_core.str_contains(inst_json.clone(), "\"version\":null"))
+        assert(kiro_core.str_contains(inst_json.clone(), "\"error\":null"))
+        assert(kiro_core.str_contains(inst_json, "\"disabledReason\":null"))
+
+        let pre_rel = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut pre_rel, "tag_name", kiro_core.json_str("v0.3.0-rc.1"))
+        kiro_core.json_obj_set(mut pre_rel, "draft", kiro_core.json_bool(false))
+        kiro_core.json_obj_set(mut pre_rel, "prerelease", kiro_core.json_bool(false))
+        assert(evaluate_release_payload("0.2.20", pre_rel).is_none())
+    }
+}

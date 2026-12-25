@@ -1,0 +1,378 @@
+/// Shared protocol helpers, JSON builders, equality/truthiness checks, and text utilities
+/// for `kiro_proto`.
+namespace kiro_proto
+
+pub const PROTO_VERSION: u64 = 1u64
+
+/// Parses a JSON string into `std.json.Value`, returning `.None` on syntax error.
+pub fn json_parse_opt(s: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(s)?) } catch { _ => .None }
+}
+
+/// Python-compatible truthiness check on an optional JSON value.
+pub fn json_is_truthy(v: Option<std.json.Value>) -> bool {
+    match v {
+        .None => false,
+        .Some(val) => json_value_truthy(val),
+    }
+}
+
+/// Python-compatible truthiness check on a JSON value.
+pub fn json_value_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Number { .. } => {
+            match v.as_f64() {
+                .Some(n) => n != 0.0,
+                .None => false,
+            }
+        },
+        .List { items } => items.len() > 0u64,
+        .Object { keys, .. } => keys.len() > 0u64,
+    }
+}
+
+/// True when a JSON value is null, false, numeric 0, empty string, empty array, or empty object.
+pub fn json_is_zero(v: std.json.Value) -> bool {
+    !json_value_truthy(v)
+}
+
+/// Structural equality on `std.json.Value` (exact key/order independent for objects).
+pub fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value } => match b {
+            .Bool { value: bv } => value == bv,
+            _ => false,
+        },
+        .Str { value } => match b {
+            .Str { value: bv } => value == bv,
+            _ => false,
+        },
+        .Number { value } => match b {
+            .Number { value: bv } => {
+                if value.text == bv.text {
+                    true
+                } else {
+                    match (a.as_f64(), b.as_f64()) {
+                        (.Some(fa), .Some(fb)) => fa == fb,
+                        _ => false,
+                    }
+                }
+            },
+            _ => false,
+        },
+        .List { items } => match b {
+            .List { items: bitems } => {
+                if items.len() != bitems.len() { return false }
+                for i in 0u64..items.len() {
+                    if !json_eq(items.get(i), bitems.get(i)) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys, values } => match b {
+            .Object { keys: bkeys, values: bvalues } => {
+                let na = std.num.min<u64>(keys.len(), values.len())
+                let nb = std.num.min<u64>(bkeys.len(), bvalues.len())
+                if na != nb { return false }
+                for i in 0u64..na {
+                    let k = keys.get(i)
+                    let va = kiro_core.json_get(a, k)
+                    let vb = kiro_core.json_get(b, k)
+                    match (va, vb) {
+                        (.Some(xa), .Some(xb)) => {
+                            if !json_eq(xa, xb) { return false }
+                        },
+                        _ => return false,
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+/// True if `obj` is a JSON object containing `key`.
+pub fn json_obj_has(obj: std.json.Value, key: str) -> bool {
+    kiro_core.json_get(obj, key) is .Some(_)
+}
+
+/// Returns all keys of a JSON object in stored order (empty for non-objects).
+pub fn json_obj_keys(obj: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    match obj {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                out.push(keys.get(i).clone())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Extracts items of a JSON array into a `Vec<std.json.Value>` (empty for non-arrays).
+pub fn json_list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                out.push(items.get(i).clone())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Builds a JSON array of strings.
+pub fn json_str_list(items: [str]) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    for s in items {
+        out.push(kiro_core.json_str(s.clone()))
+    }
+    kiro_core.json_list(move out)
+}
+
+/// Convenience builder for a 1-field JSON object.
+pub fn json_obj1(k1: str, move v1: std.json.Value) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, k1, move v1)
+    obj
+}
+
+/// Convenience builder for a 2-field JSON object.
+pub fn json_obj2(
+    k1: str,
+    move v1: std.json.Value,
+    k2: str,
+    move v2: std.json.Value,
+) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, k1, move v1)
+    kiro_core.json_obj_set(mut obj, k2, move v2)
+    obj
+}
+
+/// Convenience builder for a 3-field JSON object.
+pub fn json_obj3(
+    k1: str,
+    move v1: std.json.Value,
+    k2: str,
+    move v2: std.json.Value,
+    k3: str,
+    move v3: std.json.Value,
+) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, k1, move v1)
+    kiro_core.json_obj_set(mut obj, k2, move v2)
+    kiro_core.json_obj_set(mut obj, k3, move v3)
+    obj
+}
+
+/// Convenience builder for a 4-field JSON object.
+pub fn json_obj4(
+    k1: str,
+    move v1: std.json.Value,
+    k2: str,
+    move v2: std.json.Value,
+    k3: str,
+    move v3: std.json.Value,
+    k4: str,
+    move v4: std.json.Value,
+) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, k1, move v1)
+    kiro_core.json_obj_set(mut obj, k2, move v2)
+    kiro_core.json_obj_set(mut obj, k3, move v3)
+    kiro_core.json_obj_set(mut obj, k4, move v4)
+    obj
+}
+
+/// Mirrors Python's `str(val)` for JSON values (unquoted string, JSON for other types).
+pub fn py_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => v.encode(),
+    }
+}
+
+/// Mirrors Python's `repr()`/`str()` of a dict/list/scalar used when converting tool calls to text.
+pub fn py_repr(v: std.json.Value) -> str {
+    match v {
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => {
+            let escaped = kiro_core.str_replace_all(value, "\\", "\\\\")
+            let escaped2 = kiro_core.str_replace_all(escaped, "'", "\\'")
+            "'$escaped2'"
+        },
+        .List { items } => {
+            let out = std.text.with_capacity(32u64)
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(py_repr(items.get(i)))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let out = std.text.with_capacity(32u64)
+            out.push("{")
+            for i in 0u64..n {
+                if i > 0u64 { out.push(", ") }
+                let k = keys.get(i)
+                out.push("'$k': ")
+                out.push(py_repr(values.get(i)))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// True if `s` starts with `prefix`.
+pub fn str_starts_with(s: str, prefix: str) -> bool {
+    kiro_core.strip_prefix(s, prefix) is .Some(_)
+}
+
+/// True if `s` ends with `suffix`.
+pub fn str_ends_with(s: str, suffix: str) -> bool {
+    kiro_core.strip_suffix(s, suffix) is .Some(_)
+}
+
+/// Trims trailing ASCII whitespace.
+pub fn str_trim_end(s: str) -> str {
+    let hi = s.len()
+    while hi > 0u64 && kiro_core.is_ascii_ws(s.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    s[0u64..hi].clone()
+}
+
+/// Finds the last byte offset of `needle` in `hay`, or `.None`.
+pub fn str_rfind_substr(hay: str, needle: str) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 { return .Some(hn) }
+    if nn > hn { return .None }
+    let i = hn - nn
+    let first = needle.byte(0u64)
+    loop {
+        if hay.byte(i) == first {
+            let matched = true
+            for j in 1u64..nn {
+                if hay.byte(i + j) != needle.byte(j) {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return .Some(i) }
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .None
+}
+
+/// Counts UTF-8 Unicode scalar values in `s`.
+pub fn str_char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..s.len() {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns a prefix of `s` containing at most `max_chars` UTF-8 scalar values.
+pub fn str_take_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 { return "" }
+    let n = s.len()
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            if seen == max_chars {
+                return s[0u64..i].clone()
+            }
+            seen += 1u64
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+/// Splits `s` into lines on `\n` (stripping trailing `\r` on each line).
+pub fn str_lines(s: str) -> Vec<str> {
+    let raw = kiro_core.str_split_byte(s, '\n')
+    let out = Vec.with_capacity<str>(raw.len())
+    for line in raw {
+        if line.len() > 0u64 && line.byte(line.len() - 1u64) == '\r' {
+            out.push(line[0u64..(line.len() - 1u64)].clone())
+        } else {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// Sorts a `Vec<str>` lexicographically in place (insertion sort).
+pub fn sort_strs(mut items: Vec<str>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64] > cur {
+            let prev = items[j - 1u64].clone()
+            items.set(j, move prev) ?? ()
+            j -= 1u64
+        }
+        items.set(j, move cur) ?? ()
+        i += 1u64
+    }
+}
+
+/// Sorts a `Vec<u64>` ascending in place.
+pub fn sort_u64s(mut items: Vec<u64>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let cur = items[i]
+        let j = i
+        while j > 0u64 && items[j - 1u64] > cur {
+            let prev = items[j - 1u64]
+            items.set(j, prev) ?? ()
+            j -= 1u64
+        }
+        items.set(j, cur) ?? ()
+        i += 1u64
+    }
+}
+
+/// Formats an `i64` as decimal text.
+pub fn i64_to_str(n: i64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_i64(n)
+    std.bytes.Bytes.into_str(move b) ?? "0"
+}
+
+/// Formats a `u64` as decimal text.
+pub fn u64_to_str(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64(n)
+    std.bytes.Bytes.into_str(move b) ?? "0"
+}

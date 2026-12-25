@@ -1,0 +1,631 @@
+/// Payload guard: cl100k token measurement of compact JSON with image bytes and
+/// protocol thinking signatures blanked, image dimension token estimation, and
+/// history auto-trimming with orphan tool-result repair (`src/payload_guard.rs`).
+namespace kiro_core
+
+pub const IMAGE_TOKEN_FALLBACK: u64 = 1600u64
+pub const SYSTEM_PROMPT_ACK: str = "Understood. I will follow these instructions."
+
+priv const B64_PREFIX_CHARS: u64 = 87_384u64
+
+priv fn b64_std_val(c: u8) -> i32 {
+    if c >= 'A' && c <= 'Z' { (c - 'A').to_i32() }
+    else if c >= 'a' && c <= 'z' { (c - 'a').to_i32() + 26i32 }
+    else if c >= '0' && c <= '9' { (c - '0').to_i32() + 52i32 }
+    else if c == '+' { 62i32 }
+    else if c == '/' { 63i32 }
+    else { -1i32 }
+}
+
+/// Decodes up to 87,384 standard Base64 chars (~65 KiB prefix) matching `src/payload_guard.rs`.
+/// Returns `.None` on invalid Base64 characters or empty input.
+priv fn b64_decode_std_prefix(s: str) -> Option<Vec<u8>> {
+    let take_len = if s.len() > B64_PREFIX_CHARS { B64_PREFIX_CHARS } else { s.len() }
+    take_len = take_len - (take_len % 4u64)
+    if take_len == 0u64 { return .None }
+    let out = Vec.with_capacity<u8>((take_len / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < take_len {
+        let c0 = s.byte(i)
+        let c1 = s.byte(i + 1u64)
+        let c2 = s.byte(i + 2u64)
+        let c3 = s.byte(i + 3u64)
+        let v0 = b64_std_val(c0)
+        let v1 = b64_std_val(c1)
+        if v0 < 0i32 || v1 < 0i32 { return .None }
+        if c2 == '=' {
+            if c3 != '=' || i + 4u64 != take_len { return .None }
+            let n = (v0.to_u32() << 18u32) | (v1.to_u32() << 12u32)
+            out.push(((n >> 16u32) & 0xffu32).to_u8())
+            break
+        }
+        let v2 = b64_std_val(c2)
+        if v2 < 0i32 { return .None }
+        if c3 == '=' {
+            if i + 4u64 != take_len { return .None }
+            let n = (v0.to_u32() << 18u32) | (v1.to_u32() << 12u32) | (v2.to_u32() << 6u32)
+            out.push(((n >> 16u32) & 0xffu32).to_u8())
+            out.push(((n >> 8u32) & 0xffu32).to_u8())
+            break
+        }
+        let v3 = b64_std_val(c3)
+        if v3 < 0i32 { return .None }
+        let n = (v0.to_u32() << 18u32)
+            | (v1.to_u32() << 12u32)
+            | (v2.to_u32() << 6u32)
+            | v3.to_u32()
+        out.push(((n >> 16u32) & 0xffu32).to_u8())
+        out.push(((n >> 8u32) & 0xffu32).to_u8())
+        out.push((n & 0xffu32).to_u8())
+        i += 4u64
+    }
+    .Some(move out)
+}
+
+priv fn read_u16_be(b: Vec<u8>, off: u64) -> u32 {
+    (b[off].to_u32() << 8u32) | b[off + 1u64].to_u32()
+}
+
+priv fn read_u16_le(b: Vec<u8>, off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32)
+}
+
+priv fn read_u32_be(b: Vec<u8>, off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn read_u32_le(b: Vec<u8>, off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn image_dimensions(raw: Vec<u8>) -> Option<(u32, u32)> {
+    let n = raw.len()
+    // PNG: \x89PNG\r\n\x1a\n + IHDR width at 16..20, height at 20..24
+    if n >= 24u64
+        && raw[0u64] == 0x89u8
+        && raw[1u64] == 'P'
+        && raw[2u64] == 'N'
+        && raw[3u64] == 'G'
+        && raw[4u64] == 0x0du8
+        && raw[5u64] == 0x0au8
+        && raw[6u64] == 0x1au8
+        && raw[7u64] == 0x0au8
+    {
+        let w = read_u32_be(raw, 16u64)
+        let h = read_u32_be(raw, 20u64)
+        return .Some((w, h))
+    }
+    // GIF: GIF8 (GIF87a / GIF89a) width u16 LE at 6, height u16 LE at 8
+    if n >= 10u64
+        && raw[0u64] == 'G'
+        && raw[1u64] == 'I'
+        && raw[2u64] == 'F'
+        && raw[3u64] == '8'
+    {
+        let w = read_u16_le(raw, 6u64)
+        let h = read_u16_le(raw, 8u64)
+        return .Some((w, h))
+    }
+    // WebP: RIFF....WEBP + VP8  / VP8L / VP8X
+    if n >= 16u64
+        && raw[0u64] == 'R'
+        && raw[1u64] == 'I'
+        && raw[2u64] == 'F'
+        && raw[3u64] == 'F'
+        && raw[8u64] == 'W'
+        && raw[9u64] == 'E'
+        && raw[10u64] == 'B'
+        && raw[11u64] == 'P'
+    {
+        let b12 = raw[12u64]
+        let b13 = raw[13u64]
+        let b14 = raw[14u64]
+        let b15 = raw[15u64]
+        if b12 == 'V' && b13 == 'P' && b14 == '8' && b15 == ' ' {
+            if n >= 30u64 {
+                let w = read_u16_le(raw, 26u64) & 0x3fffu32
+                let h = read_u16_le(raw, 28u64) & 0x3fffu32
+                return .Some((w, h))
+            }
+            return .None
+        }
+        if b12 == 'V' && b13 == 'P' && b14 == '8' && b15 == 'L' {
+            if n >= 25u64 {
+                let bits = read_u32_le(raw, 21u64)
+                let w = (bits & 0x3fffu32) + 1u32
+                let h = ((bits >> 14u32) & 0x3fffu32) + 1u32
+                return .Some((w, h))
+            }
+            return .None
+        }
+        if b12 == 'V' && b13 == 'P' && b14 == '8' && b15 == 'X' {
+            if n >= 30u64 {
+                let w = (raw[24u64].to_u32()
+                    | (raw[25u64].to_u32() << 8u32)
+                    | (raw[26u64].to_u32() << 16u32)) + 1u32
+                let h = (raw[27u64].to_u32()
+                    | (raw[28u64].to_u32() << 8u32)
+                    | (raw[29u64].to_u32() << 16u32)) + 1u32
+                return .Some((w, h))
+            }
+            return .None
+        }
+        return .None
+    }
+    // JPEG: FF D8, scan segments (skipping EXIF/ICC/etc.) for SOF markers
+    if n >= 4u64 && raw[0u64] == 0xffu8 && raw[1u64] == 0xd8u8 {
+        let i: u64 = 2u64
+        while i + 9u64 < n {
+            if raw[i] != 0xffu8 {
+                i += 1u64
+                continue
+            }
+            // Skip repeated 0xFF fill bytes before marker byte.
+            while i + 1u64 < n && raw[i + 1u64] == 0xffu8 {
+                i += 1u64
+            }
+            if i + 9u64 >= n { break }
+            let marker = raw[i + 1u64]
+            let is_sof = marker >= 0xc0u8
+                && marker <= 0xcfu8
+                && marker != 0xc4u8
+                && marker != 0xc8u8
+                && marker != 0xccu8
+            if is_sof {
+                let w = read_u16_be(raw, i + 7u64)
+                let h = read_u16_be(raw, i + 5u64)
+                return .Some((w, h))
+            }
+            if marker == 0xd8u8 || marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) {
+                i += 2u64
+                continue
+            }
+            let seg_len = read_u16_be(raw, i + 2u64).to_u64()
+            if seg_len < 2u64 { break }
+            i += 2u64 + seg_len
+        }
+    }
+    .None
+}
+
+/// Estimates tokens for a base64-encoded image: `ceil(w * h / 750)` capped at `IMAGE_TOKEN_FALLBACK` (1600).
+pub fn estimate_image_tokens(b64_data: str) -> u64 {
+    let raw = match b64_decode_std_prefix(b64_data) {
+        .Some(b) => move b,
+        .None => return IMAGE_TOKEN_FALLBACK,
+    }
+    match image_dimensions(raw) {
+        .Some((w, h)) if w > 0u32 && h > 0u32 => {
+            let pixels = w.to_u64() * h.to_u64()
+            let est = (pixels + 749u64) / 750u64
+            if est > IMAGE_TOKEN_FALLBACK { IMAGE_TOKEN_FALLBACK } else { est }
+        },
+        _ => IMAGE_TOKEN_FALLBACK,
+    }
+}
+
+priv fn blank_image(image: std.json.Value, mut image_tokens: u64) -> std.json.Value {
+    match image {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let nk = std.buf.new<str>()
+            let nv = std.buf.new<std.json.Value>()
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                let v = values.get(i).clone()
+                if k == "source" {
+                    match v {
+                        .Object { keys: sk, values: sv } => {
+                            let sn = std.num.min<u64>(sk.len(), sv.len())
+                            let nsk = std.buf.new<str>()
+                            let nsv = std.buf.new<std.json.Value>()
+                            for j in 0u64..sn {
+                                let fk = sk.get(j).clone()
+                                let fv = sv.get(j).clone()
+                                if fk == "bytes" {
+                                    let b64 = fv.as_str() ?? ""
+                                    image_tokens += estimate_image_tokens(b64)
+                                    nsk.push(fk)
+                                    nsv.push(json_str(""))
+                                } else {
+                                    nsk.push(fk)
+                                    nsv.push(fv)
+                                }
+                            }
+                            nk.push(k)
+                            nv.push(std.json.Value.Object { keys: nsk, values: nsv })
+                        },
+                        other => {
+                            nk.push(k)
+                            nv.push(other)
+                        },
+                    }
+                } else {
+                    nk.push(k)
+                    nv.push(v)
+                }
+            }
+            std.json.Value.Object { keys: nk, values: nv }
+        },
+        other => other.clone(),
+    }
+}
+
+/// Produces a copy of `v` with only `images[].source.bytes` blanked, accumulating
+/// image token estimates into `image_tokens`.
+priv fn without_image_data(v: std.json.Value, mut image_tokens: u64) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                out.push(without_image_data(items.get(i).clone(), mut image_tokens))
+            }
+            std.json.Value.List { items: out }
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let nk = std.buf.new<str>()
+            let nv = std.buf.new<std.json.Value>()
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                let val = values.get(i).clone()
+                if k == "images" {
+                    match val {
+                        .List { items } => {
+                            let scrubbed_imgs = std.buf.new<std.json.Value>()
+                            for j in 0u64..items.len() {
+                                scrubbed_imgs.push(blank_image(items.get(j).clone(), mut image_tokens))
+                            }
+                            nk.push(k)
+                            nv.push(std.json.Value.List { items: scrubbed_imgs })
+                        },
+                        other => {
+                            nk.push(k)
+                            nv.push(without_image_data(other.clone(), mut image_tokens))
+                        },
+                    }
+                } else {
+                    nk.push(k)
+                    nv.push(without_image_data(val, mut image_tokens))
+                }
+            }
+            std.json.Value.Object { keys: nk, values: nv }
+        },
+        other => other.clone(),
+    }
+}
+
+/// Blanks ONLY `/conversationState/history/*/assistantResponseMessage/reasoningContent/reasoningText/signature`
+/// and `/conversationState/history/*/assistantResponseMessage/reasoningContent/redactedContent` (when string).
+/// Tool arguments named `signature` or `redactedContent` are untouched.
+priv fn blank_protocol_thinking_signatures(payload: std.json.Value) -> std.json.Value {
+    let cs = match json_get(payload.clone(), "conversationState") {
+        .Some(v) if v.is_object() => v,
+        _ => return payload.clone(),
+    }
+    let hist = match json_get(cs.clone(), "history") {
+        .Some(.List { items }) => items,
+        _ => return payload.clone(),
+    }
+    let next_hist = Vec.with_capacity<std.json.Value>(hist.len())
+    for i in 0u64..hist.len() {
+        let entry = hist.get(i).clone()
+        if json_get(entry.clone(), "assistantResponseMessage") is .Some(arm) && arm.is_object() {
+            if json_get(arm.clone(), "reasoningContent") is .Some(rc) && rc.is_object() {
+                let rc_changed = false
+                if json_get(rc.clone(), "reasoningText") is .Some(rt) && rt.is_object() {
+                    if json_get(rt.clone(), "signature") is .Some(.Str { .. }) {
+                        json_obj_set(mut rt, "signature", json_str(""))
+                        json_obj_set(mut rc, "reasoningText", move rt)
+                        rc_changed = true
+                    }
+                }
+                if json_get(rc.clone(), "redactedContent") is .Some(.Str { .. }) {
+                    json_obj_set(mut rc, "redactedContent", json_str(""))
+                    rc_changed = true
+                }
+                if rc_changed {
+                    json_obj_set(mut arm, "reasoningContent", move rc)
+                    json_obj_set(mut entry, "assistantResponseMessage", move arm)
+                }
+            }
+        }
+        next_hist.push(move entry)
+    }
+    json_obj_set(mut cs, "history", json_list(move next_hist))
+    let out = payload.clone()
+    json_obj_set(mut out, "conversationState", move cs)
+    out
+}
+
+pub fn compact_json(payload: std.json.Value) -> str {
+    payload.encode()
+}
+
+pub fn measure_text(serialized: str) -> (u64, u64) needs { kiro_tiktoken.Native } {
+    (count_tokens_raw(serialized.clone(), TokenEncoding.Cl100k), serialized.len())
+}
+
+/// Measures `(tokens, bytes)` of a Kiro payload matching `src/payload_guard.rs`.
+pub fn measure_payload(payload: std.json.Value) -> (u64, u64) needs { kiro_tiktoken.Native } {
+    let img_tokens: u64 = 0u64
+    let no_img = without_image_data(payload, mut img_tokens)
+    let text = blank_protocol_thinking_signatures(no_img)
+    let (tokens, bytes) = measure_text(compact_json(text))
+    (tokens + img_tokens, bytes)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TrimStats {
+    pub original_bytes: u64 = 0u64,
+    pub final_bytes: u64 = 0u64,
+    pub original_entries: u64 = 0u64,
+    pub final_entries: u64 = 0u64,
+    pub original_tokens: u64 = 0u64,
+    pub final_tokens: u64 = 0u64,
+}
+
+priv fn pg_over_limit(
+    payload: std.json.Value,
+    max_bytes: Option<u64>,
+    max_tokens: Option<u64>,
+) -> bool needs { kiro_tiktoken.Native } {
+    let (tokens, bytes) = measure_payload(payload)
+    let over_t = match max_tokens { .Some(t) => tokens > t, .None => false }
+    let over_b = match max_bytes { .Some(b) => bytes > b, .None => false }
+    over_t || over_b
+}
+
+priv fn pg_json_obj_is_empty(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => keys.len() == 0u64,
+        _ => false,
+    }
+}
+
+priv fn pg_repair_entry(
+    mut entry: std.json.Value,
+    mut prev_ids: std.Map<str, bool>,
+) {
+    if json_get(entry.clone(), "assistantResponseMessage") is .Some(a) {
+        let next_ids = std.Map.new<str, bool>()
+        if json_get(a, "toolUses") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if json_get_str(items.get(i).clone(), "toolUseId") is .Some(uid) {
+                    next_ids.insert(uid, true)
+                }
+            }
+        }
+        prev_ids = move next_ids
+        return
+    }
+    let valid = prev_ids.clone()
+    prev_ids = std.Map.new<str, bool>()
+    let user = match json_get(entry.clone(), "userInputMessage") {
+        .Some(u) if u.is_object() => u,
+        _ => return,
+    }
+    let ctx = match json_get(user.clone(), "userInputMessageContext") {
+        .Some(c) if c.is_object() => c,
+        _ => return,
+    }
+    let results = match json_get(ctx.clone(), "toolResults") {
+        .Some(.List { items }) => items,
+        _ => return,
+    }
+    let kept = Vec.new<std.json.Value>()
+    let orphaned = Vec.new<std.json.Value>()
+    for i in 0u64..results.len() {
+        let r = results.get(i).clone()
+        let is_valid = match json_get_str(r.clone(), "toolUseId") {
+            .Some(id) => valid.index_of_opt(id) is .Some(_),
+            .None => false,
+        }
+        if is_valid {
+            kept.push(move r)
+        } else {
+            orphaned.push(move r)
+        }
+    }
+    if orphaned.is_empty() {
+        return
+    }
+    let texts = Vec.new<str>()
+    for orph in orphaned {
+        match json_get(orph, "content") {
+            .Some(.List { items: parts }) => {
+                for j in 0u64..parts.len() {
+                    if json_get_str(parts.get(j).clone(), "text") is .Some(t) && !t.is_empty() {
+                        texts.push(t)
+                    }
+                }
+            },
+            .Some(.Str { value }) if !value.is_empty() => texts.push(value),
+            _ => {},
+        }
+    }
+    if kept.is_empty() {
+        json_obj_remove(mut ctx, "toolResults")
+        if pg_json_obj_is_empty(ctx.clone()) {
+            json_obj_remove(mut user, "userInputMessageContext")
+        } else {
+            json_obj_set(mut user, "userInputMessageContext", move ctx)
+        }
+    } else {
+        json_obj_set(mut ctx, "toolResults", json_list(move kept))
+        json_obj_set(mut user, "userInputMessageContext", move ctx)
+    }
+    if !texts.is_empty() {
+        let cur_content = json_get_str(user.clone(), "content") ?? ""
+        let joined = str_join(texts.view_of(), "; ")
+        json_obj_set(mut user, "content", json_str("$cur_content\n[trimmed tool result] $joined"))
+    }
+    json_obj_set(mut entry, "userInputMessage", move user)
+}
+
+priv fn pg_write_history(mut payload: std.json.Value, history: Vec<std.json.Value>) {
+    let cs = json_get(payload.clone(), "conversationState") ?? json_empty_obj()
+    if history.is_empty() {
+        json_obj_remove(mut cs, "history")
+    } else {
+        json_obj_set(mut cs, "history", json_list(history.clone()))
+    }
+    json_obj_set(mut payload, "conversationState", move cs)
+}
+
+/// Trims conversation history while preserving the leading system-prompt pair (`SYSTEM_PROMPT_ACK`),
+/// stripping empty `toolUses: []`, byte-proportional fast-forwarding, stripping leading non-user
+/// entries, and repairing orphaned `toolResults` across `history` and `currentMessage`.
+pub fn trim_to_limit(
+    mut payload: std.json.Value,
+    max_bytes: Option<u64>,
+    max_tokens: Option<u64>,
+    known: Option<(u64, u64)> = .None,
+) -> TrimStats needs { kiro_tiktoken.Native } {
+    let (orig_tokens, orig_bytes) = match known {
+        .Some(k) => k,
+        .None => measure_payload(payload.clone()),
+    }
+    let history: Vec<std.json.Value> = match json_pointer(payload.clone(), "/conversationState/history") {
+        .Some(.List { items }) => {
+            let v = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { v.push(items.get(i).clone()) }
+            v
+        },
+        _ => {
+            return TrimStats {
+                original_bytes: orig_bytes,
+                final_bytes: orig_bytes,
+                original_tokens: orig_tokens,
+                final_tokens: orig_tokens,
+            }
+        },
+    }
+    let orig_entries = history.len()
+    if orig_entries == 0u64 {
+        return TrimStats {
+            original_bytes: orig_bytes,
+            final_bytes: orig_bytes,
+            original_tokens: orig_tokens,
+            final_tokens: orig_tokens,
+        }
+    }
+    let keep: u64 = if orig_entries >= 2u64
+        && json_get(history[0u64], "userInputMessage") is .Some(_)
+        && json_pointer(history[1u64], "/assistantResponseMessage/content") is .Some(.Str { value })
+        && value == SYSTEM_PROMPT_ACK
+    {
+        2u64
+    } else {
+        0u64
+    }
+    // Strip empty `toolUses: []` on assistant history entries.
+    for i in 0u64..history.len() {
+        let entry = history[i].clone()
+        if json_get(entry.clone(), "assistantResponseMessage") is .Some(arm) && arm.is_object() {
+            if json_get(arm.clone(), "toolUses") is .Some(.List { items }) && items.len() == 0u64 {
+                json_obj_remove(mut arm, "toolUses")
+                json_obj_set(mut entry, "assistantResponseMessage", move arm)
+                history[i] = move entry
+            }
+        }
+    }
+    // Byte-proportional fast-forward drop before exact BPE refinement.
+    let entry_bytes = Vec.with_capacity<u64>(history.len())
+    for i in 0u64..history.len() {
+        let dummy_imgs: u64 = 0u64
+        let clean = without_image_data(history[i].clone(), mut dummy_imgs)
+        entry_bytes.push(compact_json(clean).len() + 1u64)
+    }
+    let tokens_per_byte = if orig_bytes > 0u64 {
+        orig_tokens.to_f64() / orig_bytes.to_f64()
+    } else {
+        0.0
+    }
+    let rem_t = orig_tokens.to_f64()
+    let rem_b = orig_bytes.to_f64()
+    let target_t: Option<f64> = match max_tokens {
+        .Some(t) => .Some(t.to_f64() * 0.97),
+        .None => .None,
+    }
+    let index = keep
+    while index < history.len() {
+        let over_t = match target_t { .Some(t) => rem_t > t, .None => false }
+        let over_b = match max_bytes { .Some(b) => rem_b > b.to_f64(), .None => false }
+        if !over_t && !over_b { break }
+        for _ in 0u64..2u64 {
+            if index < history.len() {
+                rem_t -= entry_bytes[index].to_f64() * tokens_per_byte
+                rem_b -= entry_bytes[index].to_f64()
+                index += 1u64
+            }
+        }
+    }
+    // Drain keep..index
+    let trimmed = Vec.with_capacity<std.json.Value>(history.len())
+    for i in 0u64..keep { trimmed.push(history[i].clone()) }
+    for i in index..history.len() { trimmed.push(history[i].clone()) }
+    history = move trimmed
+
+    // Exact refinement loop (drop up to 2 entries after `keep` at a time).
+    pg_write_history(mut payload, history.clone())
+    loop {
+        if history.len() <= keep || !pg_over_limit(payload.clone(), max_bytes, max_tokens) {
+            break
+        }
+        let avail = history.len() - keep
+        let drop_n = if avail < 2u64 { avail } else { 2u64 }
+        let next_h = Vec.with_capacity<std.json.Value>(history.len() - drop_n)
+        for i in 0u64..keep { next_h.push(history[i].clone()) }
+        for i in (keep + drop_n)..history.len() { next_h.push(history[i].clone()) }
+        history = move next_h
+        pg_write_history(mut payload, history.clone())
+    }
+
+    // Strip any leading non-userInputMessage entries.
+    let first_user: u64 = 0u64
+    while first_user < history.len() && json_get(history[first_user], "userInputMessage") is .None {
+        first_user += 1u64
+    }
+    if first_user > 0u64 {
+        let cleaned = Vec.with_capacity<std.json.Value>(history.len() - first_user)
+        for i in first_user..history.len() { cleaned.push(history[i].clone()) }
+        history = move cleaned
+    }
+
+    // Repair orphaned toolResults across history and currentMessage.
+    let prev_ids = std.Map.new<str, bool>()
+    for i in 0u64..history.len() {
+        let entry = history[i].clone()
+        pg_repair_entry(mut entry, mut prev_ids)
+        history[i] = move entry
+    }
+    let cs = json_get(payload.clone(), "conversationState") ?? json_empty_obj()
+    if json_get(cs.clone(), "currentMessage") is .Some(cur_msg) {
+        pg_repair_entry(mut cur_msg, mut prev_ids)
+        json_obj_set(mut cs, "currentMessage", move cur_msg)
+    }
+    let final_entries = history.len()
+    if final_entries == 0u64 {
+        json_obj_remove(mut cs, "history")
+    } else {
+        json_obj_set(mut cs, "history", json_list(history.clone()))
+    }
+    json_obj_set(mut payload, "conversationState", move cs)
+
+    let (final_tokens, final_bytes) = measure_payload(payload.clone())
+    TrimStats {
+        original_bytes: orig_bytes,
+        final_bytes,
+        original_entries: orig_entries,
+        final_entries,
+        original_tokens: orig_tokens,
+        final_tokens,
+    }
+}

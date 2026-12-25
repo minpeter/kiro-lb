@@ -1,0 +1,923 @@
+/// Unified message/tool conversion to Kiro `GenerateAssistantResponse` payloads.
+/// Both OpenAI and Anthropic adapters funnel through `build_kiro_payload`.
+namespace kiro_proto
+
+pub const AGENT_TASK_TYPE: str = "vibe"
+pub const KIRO_ORIGIN: str = kiro_core.KIRO_ORIGIN
+pub const SYSTEM_PROMPT_ACK: str = kiro_core.SYSTEM_PROMPT_ACK
+
+pub struct UnifiedMessage {
+    pub role: str,
+    pub content: std.json.Value,
+    pub tool_calls: Option<Vec<std.json.Value>>,
+    pub tool_results: Option<Vec<std.json.Value>>,
+    pub images: Option<Vec<std.json.Value>>,
+    pub reasoning: Option<str>,
+    pub reasoning_signature: Option<str>,
+    pub redacted_reasoning: Option<str>,
+}
+
+pub fn UnifiedMessage.text(role: str, content: str) -> UnifiedMessage {
+    UnifiedMessage {
+        role: role.clone(),
+        content: kiro_core.json_str(content.clone()),
+        tool_calls: .None,
+        tool_results: .None,
+        images: .None,
+        reasoning: .None,
+        reasoning_signature: .None,
+        redacted_reasoning: .None,
+    }
+}
+
+pub struct UnifiedTool {
+    pub name: str,
+    pub description: Option<str>,
+    pub input_schema: Option<std.json.Value>,
+    pub strict: Option<bool>,
+    pub diagnostics: Vec<Diagnostic> = [],
+}
+
+pub struct KiroPayloadResult {
+    pub payload: std.json.Value,
+    pub serialized: str,
+    pub tool_name_map: std.Map<str, str>,
+    pub estimated_tokens: u64,
+    pub tool_documentation: str,
+    pub tool_diagnostics: Vec<Diagnostic> = [],
+    pub shorten_stats: Option<kiro_core.ShortenStats> = .None,
+    pub shortened_tool_names: Vec<str> = [],
+}
+
+/// Extracts plain text from string, block-array, or scalar message content.
+pub fn extract_text_content(content: std.json.Value) -> str {
+    if content.is_null() { return "" }
+    if content.as_str() is .Some(s) { return s }
+    if content.as_bool() is .Some(b) {
+        return if b { "True" } else { "False" }
+    }
+    if content.is_array() {
+        let items = json_list_items(content)
+        let out = std.text.with_capacity(64u64)
+        for item in move items {
+            if item.is_object() {
+                let ty = kiro_core.json_get_str(item.clone(), "type") ?? ""
+                if ty == "image" || ty == "image_url" || ty == "tool_reference" {
+                    continue
+                }
+                if kiro_core.json_get(item.clone(), "text") is .Some(tv) {
+                    if tv.as_str() is .Some(ts) {
+                        out.push(ts)
+                    }
+                }
+            } else if item.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+        return out
+    }
+    content.encode()
+}
+
+priv fn cc_parse_data_url(url: str) -> Option<(str, str)> {
+    let rest = match kiro_core.strip_prefix(url, "data:") {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let (header, data) = match kiro_core.str_split_once_byte(rest, ',') {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    if data.is_empty() { return .None }
+    let media = match kiro_core.str_split_once_byte(header, ';') {
+        .Some((m, _)) => m,
+        .None => header,
+    }
+    .Some((media, data))
+}
+
+/// Extracts base64 images from OpenAI (`image_url`) or Anthropic (`image`) content arrays.
+pub fn extract_images_from_content(content: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if !content.is_array() { return out }
+    let items = json_list_items(content)
+    for item in move items {
+        let ty = kiro_core.json_get_str(item.clone(), "type") ?? ""
+        if ty == "image_url" {
+            let url = match kiro_core.json_pointer(item.clone(), "/image_url/url") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            if str_starts_with(url, "data:") {
+                if cc_parse_data_url(url) is .Some((media, data)) {
+                    out.push(json_obj2(
+                        "media_type", kiro_core.json_str(media),
+                        "data", kiro_core.json_str(data),
+                    ))
+                }
+            }
+        } else if ty == "image" {
+            if kiro_core.json_get(item.clone(), "source") is .Some(src) {
+                let stype = kiro_core.json_get_str(src.clone(), "type") ?? ""
+                if stype == "base64" {
+                    let data = kiro_core.json_get_str(src.clone(), "data") ?? ""
+                    if !data.is_empty() {
+                        let media = kiro_core.json_get_str(src, "media_type") ?? "image/jpeg"
+                        out.push(json_obj2(
+                            "media_type", kiro_core.json_str(media),
+                            "data", kiro_core.json_str(data),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Converts normalized `{media_type, data}` images to Kiro `{format, source: {bytes}}` entries.
+pub fn convert_images_to_kiro_format(images: [std.json.Value]) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for img in images {
+        let media = kiro_core.json_get_str(img.clone(), "media_type") ?? "image/jpeg"
+        let data = kiro_core.json_get_str(img.clone(), "data") ?? ""
+        if data.is_empty() { continue }
+        if str_starts_with(data, "data:") {
+            if cc_parse_data_url(data.clone()) is .Some((extracted_media, actual)) {
+                if !extracted_media.is_empty() {
+                    media = extracted_media
+                }
+                data = actual
+            }
+        }
+        let fmt = match str_rfind_substr(media, "/") {
+            .Some(idx) => media[(idx + 1u64)..media.len()].clone(),
+            .None => media.clone(),
+        }
+        let src = json_obj1("bytes", kiro_core.json_str(data))
+        out.push(json_obj2("format", kiro_core.json_str(fmt), "source", move src))
+    }
+    out
+}
+
+priv fn cc_tool_result_text(content: std.json.Value) -> str {
+    let text = match content.as_str() {
+        .Some(s) => s,
+        .None => extract_text_content(content),
+    }
+    if text.is_empty() { "(empty result)" } else { text }
+}
+
+priv fn cc_is_error_flag(tr: std.json.Value) -> bool {
+    json_is_truthy(kiro_core.json_get(tr, "is_error"))
+}
+
+/// Converts unified tool result objects into Kiro `userInputMessageContext.toolResults` items.
+pub fn convert_tool_results_to_kiro_format(results: [std.json.Value]) -> Vec<std.json.Value> {
+    let out = Vec.with_capacity<std.json.Value>(results.len())
+    for tr in results {
+        let c = kiro_core.json_get(tr.clone(), "content") ?? kiro_core.json_str("")
+        let text = cc_tool_result_text(c)
+        let status = if cc_is_error_flag(tr.clone()) { "error" } else { "success" }
+        let tid = kiro_core.json_get(tr.clone(), "tool_use_id") ?? kiro_core.json_str("")
+        let content_arr = Vec.new<std.json.Value>()
+        content_arr.push(json_obj1("text", kiro_core.json_str(text)))
+        out.push(json_obj3(
+            "content", kiro_core.json_list(move content_arr),
+            "status", kiro_core.json_str(status),
+            "toolUseId", move tid,
+        ))
+    }
+    out
+}
+
+/// Extracts Kiro-formatted tool results from an Anthropic content block array.
+pub fn extract_tool_results_from_content(content: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if !content.is_array() { return out }
+    let items = json_list_items(content)
+    for item in move items {
+        if kiro_core.json_get_str(item.clone(), "type") != .Some("tool_result") {
+            continue
+        }
+        let raw_c = kiro_core.json_get(item.clone(), "content") ?? kiro_core.json_str("")
+        let text = extract_text_content(raw_c)
+        let final_text = if text.is_empty() { "(empty result)" } else { text }
+        let status = if cc_is_error_flag(item.clone()) { "error" } else { "success" }
+        let tid = kiro_core.json_get(item, "tool_use_id") ?? kiro_core.json_str("")
+        let content_arr = Vec.new<std.json.Value>()
+        content_arr.push(json_obj1("text", kiro_core.json_str(final_text)))
+        out.push(json_obj3(
+            "content", kiro_core.json_list(move content_arr),
+            "status", kiro_core.json_str(status),
+            "toolUseId", move tid,
+        ))
+    }
+    out
+}
+
+/// Extracts Kiro `assistantResponseMessage.toolUses` from unified `tool_calls` and content blocks.
+pub fn extract_tool_uses_from_message(
+    content: std.json.Value,
+    tool_calls: Option<Vec<std.json.Value>>,
+) -> Result<Vec<std.json.Value>, str> {
+    let uses = Vec.new<std.json.Value>()
+    if tool_calls is .Some(calls) {
+        for i in 0u64..calls.len() {
+            let tc = calls[i].clone()
+            if !tc.is_object() { continue }
+            let func = kiro_core.json_get(tc.clone(), "function") ?? kiro_core.json_empty_obj()
+            let input_val: std.json.Value = match kiro_core.json_get(func.clone(), "arguments") {
+                .None => kiro_core.json_empty_obj(),
+                .Some(v) => {
+                    if v.is_null() {
+                        kiro_core.json_empty_obj()
+                    } else if v.as_str() is .Some(s) {
+                        if kiro_core.str_trim(s).is_empty() {
+                            kiro_core.json_empty_obj()
+                        } else {
+                            match json_parse_opt(s) {
+                                .Some(parsed) if parsed.is_object() => parsed,
+                                .Some(_) => return Result.Err("Invalid tool call arguments: expected a JSON object"),
+                                .None => return Result.Err("Invalid tool call arguments: malformed JSON"),
+                            }
+                        }
+                    } else if v.is_object() {
+                        v
+                    } else if json_is_zero(v) {
+                        kiro_core.json_empty_obj()
+                    } else {
+                        return Result.Err("Invalid tool call arguments: expected a JSON object")
+                    }
+                },
+            }
+            let name = kiro_core.json_get(func, "name") ?? kiro_core.json_str("")
+            let tid = kiro_core.json_get(tc, "id") ?? kiro_core.json_str("")
+            uses.push(json_obj3("name", move name, "input", move input_val, "toolUseId", move tid))
+        }
+    }
+    if content.is_array() {
+        let items = json_list_items(content)
+        for item in move items {
+            if kiro_core.json_get_str(item.clone(), "type") != .Some("tool_use") {
+                continue
+            }
+            let name = kiro_core.json_get(item.clone(), "name") ?? kiro_core.json_str("")
+            let inp = kiro_core.json_get(item.clone(), "input") ?? kiro_core.json_empty_obj()
+            let tid = kiro_core.json_get(item, "id") ?? kiro_core.json_str("")
+            uses.push(json_obj3("name", move name, "input", move inp, "toolUseId", move tid))
+        }
+    }
+    Result.Ok(move uses)
+}
+
+priv fn cc_tool_calls_to_text(calls: [std.json.Value]) -> str {
+    let parts = Vec.with_capacity<str>(calls.len())
+    for tc in calls {
+        let f = kiro_core.json_get(tc.clone(), "function") ?? kiro_core.json_empty_obj()
+        let name = kiro_core.json_get_str(f.clone(), "name") ?? "unknown"
+        let args = match kiro_core.json_get(f, "arguments") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s,
+                .None => py_repr(v),
+            },
+            .None => "{}",
+        }
+        let id = kiro_core.json_get_str(tc.clone(), "id") ?? ""
+        if !id.is_empty() {
+            parts.push("[Tool: $name ($id)]\n$args")
+        } else {
+            parts.push("[Tool: $name]\n$args")
+        }
+    }
+    kiro_core.str_join(parts.view_of(), "\n\n")
+}
+
+/// Formats tool results as plain text when tools are disabled or unmatched.
+pub fn tool_results_to_text(results: [std.json.Value]) -> str {
+    let parts = Vec.with_capacity<str>(results.len())
+    for tr in results {
+        let c = kiro_core.json_get(tr.clone(), "content") ?? kiro_core.json_str("")
+        let text = cc_tool_result_text(c)
+        let id = kiro_core.json_get_str(tr.clone(), "tool_use_id") ?? ""
+        if !id.is_empty() {
+            parts.push("[Tool Result ($id)]\n$text")
+        } else {
+            parts.push("[Tool Result]\n$text")
+        }
+    }
+    kiro_core.str_join(parts.view_of(), "\n\n")
+}
+
+/// Keeps a mid-conversation system/developer message in place as `<system-reminder>` user text
+/// so Kiro's per-account prompt cache prefix stays stable.
+pub fn in_place_system_message(text: str) -> std.json.Value {
+    json_obj2(
+        "role", kiro_core.json_str("user"),
+        "content", kiro_core.json_str("<system-reminder>\n$text\n</system-reminder>"),
+    )
+}
+
+priv fn cc_images_of(msg: UnifiedMessage) -> Vec<std.json.Value> {
+    match msg.images {
+        .Some(imgs) if !imgs.is_empty() => imgs.clone(),
+        _ => extract_images_from_content(msg.content.clone()),
+    }
+}
+
+priv fn cc_strip_all_tool_content(move messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+    let out = Vec.with_capacity<UnifiedMessage>(messages.len())
+    for msg in move messages {
+        let has_calls = match msg.tool_calls {
+            .Some(c) => !c.is_empty(),
+            .None => false,
+        }
+        let has_results = match msg.tool_results {
+            .Some(r) => !r.is_empty(),
+            .None => false,
+        }
+        if !has_calls && !has_results {
+            out.push(move msg)
+            continue
+        }
+        let parts = Vec.new<str>()
+        let existing = extract_text_content(msg.content.clone())
+        if !existing.is_empty() { parts.push(existing) }
+        if msg.tool_calls is .Some(c) && !c.is_empty() {
+            parts.push(cc_tool_calls_to_text(c.view_of()))
+        }
+        if msg.tool_results is .Some(r) && !r.is_empty() {
+            parts.push(tool_results_to_text(r.view_of()))
+        }
+        let joined = kiro_core.str_join(parts.view_of(), "\n\n")
+        out.push(UnifiedMessage {
+            role: msg.role.clone(),
+            content: kiro_core.json_str(joined),
+            tool_calls: .None,
+            tool_results: .None,
+            images: msg.images.clone(),
+            reasoning: msg.reasoning.clone(),
+            reasoning_signature: msg.reasoning_signature.clone(),
+            redacted_reasoning: msg.redacted_reasoning.clone(),
+        })
+    }
+    out
+}
+
+priv fn cc_merge_adjacent(move messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+    let merged = Vec.with_capacity<UnifiedMessage>(messages.len())
+    for msg in move messages {
+        if merged.is_empty() || merged[merged.len() - 1u64].role != msg.role {
+            merged.push(move msg)
+            continue
+        }
+        let last_idx = merged.len() - 1u64
+        let last = merged[last_idx].clone()
+        let cur_imgs = cc_images_of(msg.clone())
+        let prev_imgs = cc_images_of(last.clone())
+
+        // Merge content
+        let new_content: std.json.Value = if last.content.is_array() && msg.content.is_array() {
+            let a = json_list_items(last.content.clone())
+            let b = json_list_items(msg.content.clone())
+            for item in move b { a.push(move item) }
+            kiro_core.json_list(move a)
+        } else if last.content.is_array() {
+            let a = json_list_items(last.content.clone())
+            a.push(json_obj2("type", kiro_core.json_str("text"), "text", kiro_core.json_str(extract_text_content(msg.content.clone()))))
+            kiro_core.json_list(move a)
+        } else if msg.content.is_array() {
+            let a = Vec.new<std.json.Value>()
+            a.push(json_obj2("type", kiro_core.json_str("text"), "text", kiro_core.json_str(extract_text_content(last.content.clone()))))
+            let b = json_list_items(msg.content.clone())
+            for item in move b { a.push(move item) }
+            kiro_core.json_list(move a)
+        } else {
+            let ptxt = extract_text_content(last.content.clone())
+            let ctxt = extract_text_content(msg.content.clone())
+            kiro_core.json_str("$ptxt\n$ctxt")
+        }
+        last.content = new_content
+
+        if msg.role == "assistant" {
+            if msg.tool_calls is .Some(calls) && !calls.is_empty() {
+                let acc = match last.tool_calls {
+                    .Some(prev) => prev.clone(),
+                    .None => Vec.new<std.json.Value>(),
+                }
+                for c in calls { acc.push(c.clone()) }
+                last.tool_calls = .Some(move acc)
+            }
+            let msg_has_signed = (match msg.reasoning { .Some(r) => !r.is_empty(), .None => false })
+                && (match msg.reasoning_signature { .Some(s) => !s.is_empty(), .None => false })
+            let msg_has_redacted = match msg.redacted_reasoning { .Some(d) => !d.is_empty(), .None => false }
+            let last_has_signed = (match last.reasoning { .Some(r) => !r.is_empty(), .None => false })
+                && (match last.reasoning_signature { .Some(s) => !s.is_empty(), .None => false })
+            let last_has_redacted = match last.redacted_reasoning { .Some(d) => !d.is_empty(), .None => false }
+            if msg_has_signed {
+                last.reasoning = msg.reasoning.clone()
+                last.reasoning_signature = msg.reasoning_signature.clone()
+                last.redacted_reasoning = .None
+            } else if msg_has_redacted {
+                last.redacted_reasoning = msg.redacted_reasoning.clone()
+                last.reasoning = .None
+                last.reasoning_signature = .None
+            } else if msg.reasoning is .Some(r) && !r.is_empty() && !last_has_signed && !last_has_redacted {
+                last.reasoning = msg.reasoning.clone()
+                last.reasoning_signature = msg.reasoning_signature.clone()
+            }
+        }
+        if msg.role == "user" {
+            if msg.tool_results is .Some(results) && !results.is_empty() {
+                let acc = match last.tool_results {
+                    .Some(prev) => prev.clone(),
+                    .None => Vec.new<std.json.Value>(),
+                }
+                for r in results { acc.push(r.clone()) }
+                last.tool_results = .Some(move acc)
+            }
+        }
+        if !cur_imgs.is_empty() {
+            let all = prev_imgs
+            for im in move cur_imgs { all.push(move im) }
+            last.images = .Some(move all)
+        }
+        merged.set(last_idx, move last) ?? ()
+    }
+    merged
+}
+
+priv fn cc_ensure_assistant_before_tool_results(move messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+    let result = Vec.with_capacity<UnifiedMessage>(messages.len())
+    for msg in move messages {
+        if msg.tool_results is .Some(results) && !results.is_empty() {
+            let valid = std.Set.new<str>()
+            let idx = result.len()
+            while idx > 0u64 {
+                idx -= 1u64
+                if result[idx].role != "assistant" { break }
+                if result[idx].tool_calls is .Some(calls) {
+                    for call in calls {
+                        let id_opt: Option<str> = match kiro_core.json_get_str(call.clone(), "id") {
+                            .Some(s) if !s.is_empty() => .Some(s),
+                            _ => kiro_core.json_get_str(call.clone(), "toolUseId"),
+                        }
+                        if id_opt is .Some(id) && !id.is_empty() {
+                            let _ = valid.insert(id)
+                        }
+                    }
+                }
+            }
+            let matching = Vec.new<std.json.Value>()
+            let unmatched = Vec.new<std.json.Value>()
+            for tr in results {
+                let is_ok = match kiro_core.json_get_str(tr.clone(), "tool_use_id") {
+                    .Some(id) => valid.contains(id),
+                    .None => false,
+                }
+                if is_ok {
+                    matching.push(tr.clone())
+                } else {
+                    unmatched.push(tr.clone())
+                }
+            }
+            if !unmatched.is_empty() {
+                let text = tool_results_to_text(unmatched.view_of())
+                let orig = extract_text_content(msg.content.clone())
+                let combined = if !orig.is_empty() && !text.is_empty() {
+                    "$orig\n\n$text"
+                } else if !text.is_empty() {
+                    text
+                } else {
+                    orig
+                }
+                let next_results: Option<Vec<std.json.Value>> = if matching.is_empty() {
+                    .None
+                } else {
+                    .Some(move matching)
+                }
+                result.push(UnifiedMessage {
+                    role: msg.role.clone(),
+                    content: kiro_core.json_str(combined),
+                    tool_calls: msg.tool_calls.clone(),
+                    tool_results: move next_results,
+                    images: msg.images.clone(),
+                    reasoning: msg.reasoning.clone(),
+                    reasoning_signature: msg.reasoning_signature.clone(),
+                    redacted_reasoning: msg.redacted_reasoning.clone(),
+                })
+                continue
+            }
+        }
+        result.push(move msg)
+    }
+    result
+}
+
+/// Normalizes conversation roles so Kiro receives strictly alternating user/assistant turns,
+/// never emits `toolResults` without preceding assistant `toolUses`, and starts with a user turn.
+/// Matches `src/convert_core.rs`: strip tool content if `!has_tools`, merge adjacent same-role
+/// turns, match tool results to preceding assistant tool uses, prepend leading user turn if
+/// needed, normalize non-user/assistant roles to `"user"`, then separate consecutive user turns.
+pub fn ensure_alternating_roles(messages: Vec<UnifiedMessage>, has_tools: bool) -> Vec<UnifiedMessage> {
+    let owned_messages = messages.clone()
+    let prepared = if has_tools {
+        owned_messages
+    } else {
+        cc_strip_all_tool_content(move owned_messages)
+    }
+    let merged = cc_merge_adjacent(move prepared)
+    if has_tools {
+        merged = cc_ensure_assistant_before_tool_results(move merged)
+    }
+    let with_leading_user = Vec.with_capacity<UnifiedMessage>(merged.len() + 1u64)
+    if !merged.is_empty() && merged[0u64].role != "user" {
+        with_leading_user.push(UnifiedMessage.text("user", ""))
+    }
+    for m in move merged {
+        let fixed = m
+        if fixed.role != "user" && fixed.role != "assistant" {
+            fixed.role = "user"
+        }
+        with_leading_user.push(move fixed)
+    }
+    let alternating = Vec.with_capacity<UnifiedMessage>(with_leading_user.len() * 2u64)
+    for m in move with_leading_user {
+        if m.role == "user" && !alternating.is_empty() && alternating[alternating.len() - 1u64].role == "user" {
+            alternating.push(UnifiedMessage.text("assistant", ""))
+        }
+        alternating.push(move m)
+    }
+    alternating
+}
+
+priv fn cc_build_user_entry(msg: UnifiedMessage) -> std.json.Value {
+    let user = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut user, "content", kiro_core.json_str(extract_text_content(msg.content.clone())))
+    let raw_imgs = cc_images_of(msg.clone())
+    let images = convert_images_to_kiro_format(raw_imgs.view_of())
+    if !images.is_empty() {
+        kiro_core.json_obj_set(mut user, "images", kiro_core.json_list(move images))
+    }
+    let results = match msg.tool_results {
+        .Some(r) if !r.is_empty() => convert_tool_results_to_kiro_format(r.view_of()),
+        _ => extract_tool_results_from_content(msg.content.clone()),
+    }
+    if !results.is_empty() {
+        kiro_core.json_obj_set(
+            mut user,
+            "userInputMessageContext",
+            json_obj1("toolResults", kiro_core.json_list(move results)),
+        )
+    }
+    kiro_core.json_obj_set(mut user, "origin", kiro_core.json_str(KIRO_ORIGIN))
+    json_obj1("userInputMessage", move user)
+}
+
+priv fn cc_build_assistant_entry(msg: UnifiedMessage) -> Result<std.json.Value, str> {
+    let a = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut a, "content", kiro_core.json_str(extract_text_content(msg.content.clone())))
+    let has_r = match msg.reasoning { .Some(r) => !r.is_empty(), .None => false }
+    let has_s = match msg.reasoning_signature { .Some(s) => !s.is_empty(), .None => false }
+    if has_r && has_s {
+        let r = msg.reasoning ?? ""
+        let s = msg.reasoning_signature ?? ""
+        let rt = json_obj2("text", kiro_core.json_str(r), "signature", kiro_core.json_str(s))
+        kiro_core.json_obj_set(mut a, "reasoningContent", json_obj1("reasoningText", move rt))
+    } else if msg.redacted_reasoning is .Some(d) && !d.is_empty() {
+        kiro_core.json_obj_set(mut a, "reasoningContent", json_obj1("redactedContent", kiro_core.json_str(d)))
+    }
+    let uses = match extract_tool_uses_from_message(msg.content.clone(), msg.tool_calls.clone()) {
+        .Ok(u) => u,
+        .Err(e) => return Result.Err(e),
+    }
+    if !uses.is_empty() {
+        kiro_core.json_obj_set(mut a, "toolUses", kiro_core.json_list(move uses))
+    }
+    Result.Ok(json_obj1("assistantResponseMessage", move a))
+}
+
+priv fn cc_push_system_prompt_entries(mut history: Vec<std.json.Value>, system: str) {
+    let u = json_obj2(
+        "content", kiro_core.json_str(system),
+        "origin", kiro_core.json_str(KIRO_ORIGIN),
+    )
+    let a = json_obj1("content", kiro_core.json_str(SYSTEM_PROMPT_ACK))
+    history.push(json_obj1("userInputMessage", move u))
+    history.push(json_obj1("assistantResponseMessage", move a))
+}
+
+// ----- Native thinking support (`src/native_thinking.rs` + `kiro_core`) -----------------
+
+priv fn cc_is_gpt_native_thinking(model_id: str) -> bool {
+    model_id == "gpt-5.6-sol" || model_id == "gpt-5.6-terra" || model_id == "gpt-5.6-luna"
+}
+
+/// True when `model_id` accepts Kiro `additionalModelRequestFields` for native reasoning.
+pub fn supports_native_thinking(model_id: str) -> bool {
+    model_id == "claude-opus-4.6"
+        || model_id == "claude-opus-4.7"
+        || model_id == "claude-opus-4.8"
+        || model_id == "claude-opus-5"
+        || model_id == "claude-opus-5.5"
+        || model_id == "claude-sonnet-4.6"
+        || model_id == "claude-sonnet-5"
+        || model_id == "claude-sonnet-5.5"
+        || model_id == "claude-haiku-5.5"
+        || model_id == "kimi-k3"
+        || cc_is_gpt_native_thinking(model_id)
+}
+
+priv fn cc_is_disabling_effort(effort: str) -> bool {
+    let v = kiro_core.to_ascii_lower(kiro_core.str_trim(effort))
+    v == "none" || v == "off" || v == "disabled" || v == "0"
+}
+
+pub fn normalize_thinking_effort(effort: Option<str>) -> Option<str> {
+    let raw = match effort {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    let v = kiro_core.to_ascii_lower(kiro_core.str_trim(raw))
+    if v.is_empty() || cc_is_disabling_effort(v.clone()) {
+        return .None
+    }
+    if v == "low" || v == "medium" || v == "high" || v == "xhigh" || v == "max" {
+        return .Some(v)
+    }
+    if v == "minimal" {
+        return .Some("low")
+    }
+    .None
+}
+
+/// Injects Kiro `additionalModelRequestFields` for native reasoning without dropping
+/// the adaptive `thinking` block required by Claude reasoning models.
+pub fn apply_native_thinking(mut payload: std.json.Value, model_id: str, effort: Option<str>) {
+    if !supports_native_thinking(model_id) {
+        return
+    }
+    if cc_is_gpt_native_thinking(model_id) {
+        let raw = match effort {
+            .Some(e) => e.clone(),
+            .None => return,
+        }
+        let gpt_eff: Option<str> = if cc_is_disabling_effort(raw.clone()) {
+            .Some("none")
+        } else {
+            normalize_thinking_effort(.Some(raw))
+        }
+        if gpt_eff is .Some(e) {
+            let fields = json_obj1("reasoning", json_obj1("effort", kiro_core.json_str(e)))
+            kiro_core.json_obj_set(mut payload, "additionalModelRequestFields", move fields)
+        }
+        return
+    }
+    if normalize_thinking_effort(effort) is .Some(e) {
+        let thinking = json_obj2(
+            "type", kiro_core.json_str("adaptive"),
+            "display", kiro_core.json_str("summarized"),
+        )
+        let oc = json_obj1("effort", kiro_core.json_str(e))
+        let fields = json_obj2("thinking", move thinking, "output_config", move oc)
+        kiro_core.json_obj_set(mut payload, "additionalModelRequestFields", move fields)
+    }
+}
+
+priv fn cc_host_os() -> str {
+    if std.os.linux() {
+        "linux"
+    } else if std.os.windows() {
+        "windows"
+    } else if std.os.macos() {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// Builds a complete Kiro `GenerateAssistantResponse` payload with validation,
+/// long-description relocation, system-prompt pair, alternating roles,
+/// and payload guard enforcement + auto-trimming.
+///
+/// Note: Claude Code tool description shortening and Write/Edit hints are strictly
+/// Anthropic Claude Code behavior (`convert_anthropic.blood`) and NEVER run here or
+/// mutate the system prompt. The legacy `shorten_tools` / `write_hint` / `shorten_threshold`
+/// parameters are kept solely for call-site compatibility.
+pub fn build_kiro_payload(
+    messages: Vec<UnifiedMessage>,
+    system_prompt: str,
+    model_id: str,
+    tools: Option<Vec<UnifiedTool>>,
+    conversation_id: str,
+    profile_arn: str,
+    shorten_tools: bool = false,
+    write_hint: bool = false,
+    shorten_threshold: u64 = 800u64,
+    max_payload_tokens: i64 = 900_000i64,
+    max_payload_bytes: i64 = 0i64,
+    auto_trim: bool = true,
+    tool_description_max_length: u64 = 10_000u64,
+) -> Result<KiroPayloadResult, str> needs { kiro_tiktoken.Native } {
+    let _ = shorten_tools
+    let _ = write_hint
+    let _ = shorten_threshold
+
+    let tool_list: Vec<UnifiedTool> = match tools {
+        .Some(t) => t.clone(),
+        .None => Vec.new<UnifiedTool>(),
+    }
+    let has_tools = !tool_list.is_empty()
+
+    // Validate portable & unique tool names (local 400 on duplicates/invalid names).
+    if has_tools {
+        let names = Vec.with_capacity<str>(tool_list.len())
+        for t in tool_list { names.push(t.name.clone()) }
+        match validate_unique_tool_names(names) {
+            .Ok(()) => {},
+            .Err(e) => return Result.Err(e),
+        }
+    }
+
+    // Collect pre-attached tool diagnostics (e.g. Claude Code prompt_filter diagnostics)
+    // and populate tool_name_map before relocating >tool_description_max_length descriptions.
+    let tool_name_map = std.Map.new<str, str>()
+    let pre_diagnostics = Vec.new<Diagnostic>()
+    for i in 0u64..tool_list.len() {
+        let t = tool_list[i].clone()
+        tool_name_map.insert(t.name.clone(), t.name.clone())
+        for di in 0u64..t.diagnostics.len() {
+            pre_diagnostics.push(t.diagnostics[di].clone())
+        }
+    }
+
+    let relocated = relocate_long_tool_descriptions(tool_list, tool_description_max_length)
+    let processed_tools = relocated.tools
+    let tool_documentation = relocated.documentation
+    let tool_diagnostics = pre_diagnostics
+    for di in 0u64..relocated.diagnostics.len() {
+        tool_diagnostics.push(relocated.diagnostics[di].clone())
+    }
+
+    let full_system = if tool_documentation.is_empty() {
+        system_prompt.clone()
+    } else if system_prompt.is_empty() {
+        kiro_core.str_trim(tool_documentation.clone())
+    } else {
+        "$system_prompt$tool_documentation"
+    }
+
+    let alternating = ensure_alternating_roles(messages, has_tools)
+    if alternating.is_empty() {
+        return Result.Err("No messages to send")
+    }
+
+    let last_idx = alternating.len() - 1u64
+    let current = alternating[last_idx].clone()
+    alternating.truncate(last_idx)
+
+    let history = Vec.with_capacity<std.json.Value>(alternating.len() + 3u64)
+    if !full_system.is_empty() {
+        cc_push_system_prompt_entries(mut history, full_system)
+    }
+    for msg in move alternating {
+        if msg.role == "user" {
+            history.push(cc_build_user_entry(msg))
+        } else if msg.role == "assistant" {
+            match cc_build_assistant_entry(msg) {
+                .Ok(entry) => history.push(move entry),
+                .Err(e) => return Result.Err(e),
+            }
+        }
+    }
+
+    let current_content = extract_text_content(current.content.clone())
+    if current.role == "assistant" {
+        match cc_build_assistant_entry(current.clone()) {
+            .Ok(entry) => history.push(move entry),
+            .Err(e) => return Result.Err(e),
+        }
+        current_content = ""
+    }
+
+    // Images always go on `userInputMessage.images`, NEVER inside `userInputMessageContext`.
+    let cur_imgs = cc_images_of(current.clone())
+    let kiro_images = convert_images_to_kiro_format(cur_imgs.view_of())
+
+    let context = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut context, "envState", json_obj1("operatingSystem", kiro_core.json_str(cc_host_os())))
+    let results = match current.tool_results {
+        .Some(r) if !r.is_empty() => convert_tool_results_to_kiro_format(r.view_of()),
+        _ => extract_tool_results_from_content(current.content.clone()),
+    }
+    if !results.is_empty() {
+        kiro_core.json_obj_set(mut context, "toolResults", kiro_core.json_list(move results))
+    }
+
+    if !processed_tools.is_empty() {
+        let profile = TargetProfile.kiro_tool_spec()
+        let kiro_tools = Vec.with_capacity<std.json.Value>(processed_tools.len())
+        for tool in move processed_tools {
+            let compiled = compile_tool_schema(
+                tool.name.clone(),
+                tool.input_schema.clone(),
+                tool.strict,
+                profile.clone(),
+            )
+            if compiled.has_blocking_error() {
+                let reasons = Vec.new<str>()
+                for d in compiled.diagnostics {
+                    if d.is_blocking() {
+                        reasons.push("[${d.code}] ${d.path}: ${d.message}")
+                    }
+                }
+                let reason = kiro_core.str_join(reasons.view_of(), "; ")
+                return Result.Err("Invalid tool schema for '${tool.name}': $reason")
+            }
+            for d in compiled.diagnostics {
+                tool_diagnostics.push(d.clone())
+            }
+            let wire_schema = compiled.wire_schema
+                ?? sanitize_kiro_schema_passthrough(tool.input_schema.clone())
+            let desc_text = match tool.description {
+                .Some(d) if !kiro_core.str_trim(d).is_empty() => d,
+                _ => "Tool: ${tool.name}",
+            }
+            let spec = json_obj3(
+                "name", kiro_core.json_str(tool.name),
+                "description", kiro_core.json_str(desc_text),
+                "inputSchema", json_obj1("json", move wire_schema),
+            )
+            kiro_tools.push(json_obj1("toolSpecification", move spec))
+        }
+        kiro_core.json_obj_set(mut context, "tools", kiro_core.json_list(move kiro_tools))
+    }
+
+    let user_input = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut user_input, "content", kiro_core.json_str(current_content))
+    if !kiro_images.is_empty() {
+        kiro_core.json_obj_set(mut user_input, "images", kiro_core.json_list(move kiro_images))
+    }
+    kiro_core.json_obj_set(mut user_input, "userInputMessageContext", move context)
+    kiro_core.json_obj_set(mut user_input, "origin", kiro_core.json_str(KIRO_ORIGIN))
+    kiro_core.json_obj_set(mut user_input, "modelId", kiro_core.json_str(model_id.clone()))
+
+    let state = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut state, "conversationId", kiro_core.json_str(conversation_id))
+    if !history.is_empty() {
+        kiro_core.json_obj_set(mut state, "history", kiro_core.json_list(move history))
+    }
+    kiro_core.json_obj_set(mut state, "currentMessage", json_obj1("userInputMessage", move user_input))
+    kiro_core.json_obj_set(mut state, "chatTriggerType", kiro_core.json_str("MANUAL"))
+    kiro_core.json_obj_set(mut state, "agentTaskType", kiro_core.json_str(AGENT_TASK_TYPE))
+
+    let payload = json_obj1("conversationState", move state)
+    if !profile_arn.is_empty() {
+        kiro_core.json_obj_set(mut payload, "profileArn", kiro_core.json_str(profile_arn))
+    }
+
+    // Payload guard & auto-trim (preserving leading SYSTEM_PROMPT_ACK pair).
+    let (tokens, bytes) = kiro_core.measure_payload(payload.clone())
+    let token_cap_opt: Option<u64> = if max_payload_tokens > 0i64 { .Some(max_payload_tokens.to_u64()) } else { .None }
+    let byte_cap_opt: Option<u64> = if max_payload_bytes > 0i64 { .Some(max_payload_bytes.to_u64()) } else { .None }
+    let over_tokens = match token_cap_opt { .Some(cap) => tokens > cap, .None => false }
+    let over_bytes = match byte_cap_opt { .Some(cap) => bytes > cap, .None => false }
+    let sent_tokens = tokens
+
+    if over_tokens || over_bytes {
+        if auto_trim {
+            let stats = kiro_core.trim_to_limit(mut payload, byte_cap_opt, token_cap_opt)
+            sent_tokens = stats.final_tokens
+            if token_cap_opt is .Some(cap) && stats.final_tokens > cap {
+                let s_t = u64_to_str(stats.final_tokens)
+                let s_c = u64_to_str(cap)
+                return Result.Err("Payload too large: $s_t tokens exceeds limit of $s_c tokens")
+            }
+            if byte_cap_opt is .Some(cap) && stats.final_bytes > cap {
+                let s_b = u64_to_str(stats.final_bytes)
+                let s_c = u64_to_str(cap)
+                return Result.Err("Payload too large: $s_b bytes exceeds limit of $s_c bytes")
+            }
+        } else if over_tokens {
+            let cap = token_cap_opt ?? 0u64
+            let s_t = u64_to_str(tokens)
+            let s_c = u64_to_str(cap)
+            return Result.Err("Payload too large: $s_t tokens exceeds limit of $s_c tokens")
+        } else {
+            let cap = byte_cap_opt ?? 0u64
+            let s_b = u64_to_str(bytes)
+            let s_c = u64_to_str(cap)
+            return Result.Err("Payload too large: $s_b bytes exceeds limit of $s_c bytes")
+        }
+    }
+
+    let serialized = payload.encode()
+    Result.Ok(KiroPayloadResult {
+        payload,
+        serialized,
+        tool_name_map,
+        estimated_tokens: sent_tokens,
+        tool_documentation,
+        tool_diagnostics,
+    })
+}

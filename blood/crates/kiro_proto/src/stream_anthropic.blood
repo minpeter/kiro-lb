@@ -1,0 +1,1114 @@
+/// Kiro events to Anthropic Messages SSE frames and collected responses (`src/stream_anthropic.rs`).
+namespace kiro_proto
+
+/// Formats an Anthropic SSE event frame (`event: <name>\ndata: <json>\n\n`).
+pub fn anthropic_sse(event: str, data: std.json.Value) -> str {
+    let enc = data.encode()
+    "event: $event\ndata: $enc\n\n"
+}
+
+/// Returns an Anthropic SSE ping keepalive frame (`event: ping\ndata: {"type":"ping"}\n\n`).
+pub fn anthropic_keepalive_sse() -> str {
+    "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+}
+
+/// Formats an Anthropic mid-stream SSE error frame (`event: error\ndata: ...\n\n`).
+pub fn anthropic_error_sse(err_type: str, message: str) -> str {
+    let err_obj = json_obj2(
+        "type", kiro_core.json_str(err_type),
+        "message", kiro_core.json_str(message),
+    )
+    let body = json_obj2(
+        "type", kiro_core.json_str("error"),
+        "error", move err_obj,
+    )
+    anthropic_sse("error", body)
+}
+
+priv fn sa_apply_cache_fields(mut usage: std.json.Value, upstream: UpstreamTokenUsage) {
+    if upstream.cache_read_input_tokens is .Some(n) {
+        kiro_core.json_obj_set(mut usage, "cache_read_input_tokens", kiro_core.json_i64(n))
+    }
+    if upstream.cache_write_input_tokens is .Some(n) {
+        kiro_core.json_obj_set(mut usage, "cache_creation_input_tokens", kiro_core.json_i64(n))
+    }
+}
+
+/// Resolves `(anthropic_input_tokens, total_input_for_accounting, from_upstream)`.
+/// In Anthropic's usage schema `input_tokens` excludes cached tokens, while
+/// `contextUsagePercentage` and gateway accounting track total input tokens.
+pub fn resolve_anthropic_input(
+    upstream: UpstreamTokenUsage,
+    estimated_total: i64,
+    reported_total: Option<i64>,
+) -> (i64, i64, bool) {
+    if upstream.uncached_input_tokens is .Some(uncached) {
+        let total = uncached + upstream.cache_total()
+        return (uncached, total, true)
+    }
+    let (base_total, from_upstream) = match reported_total {
+        .Some(p) => (p, true),
+        .None => (estimated_total, false),
+    }
+    if upstream.has_cache_fields() {
+        let cache_total = upstream.cache_total()
+        let uncached = if base_total > cache_total { base_total - cache_total } else { 0i64 }
+        let total = if base_total > cache_total { base_total } else { cache_total }
+        return (uncached, total, true)
+    }
+    (base_total, base_total, from_upstream)
+}
+
+priv fn sa_tool_input(tool: std.json.Value) -> Result<std.json.Value, str> {
+    if kiro_core.json_get(tool.clone(), "_parse_error") is .Some(v) && !v.is_null() {
+        return Result.Err(MALFORMED_TOOL_INPUT)
+    }
+    let raw: std.json.Value = match kiro_core.json_pointer(tool.clone(), "/function/arguments") {
+        .Some(v) if !json_is_zero(v.clone()) => v,
+        _ => kiro_core.json_get(tool, "input") ?? kiro_core.json_empty_obj(),
+    }
+    let parsed: std.json.Value = match raw.as_str() {
+        .Some(s) => {
+            if kiro_core.str_trim(s).is_empty() {
+                kiro_core.json_empty_obj()
+            } else {
+                match json_parse_opt(s) {
+                    .Some(v) => v,
+                    .None => return Result.Err(MALFORMED_TOOL_INPUT),
+                }
+            }
+        },
+        .None => raw,
+    }
+    if !parsed.is_object() {
+        return Result.Err(MALFORMED_TOOL_INPUT)
+    }
+    Result.Ok(parsed)
+}
+
+priv fn sa_tool_name(tool: std.json.Value) -> str {
+    if kiro_core.json_pointer(tool.clone(), "/function/name") is .Some(v) {
+        if v.as_str() is .Some(s) && !s.is_empty() {
+            return s
+        }
+    }
+    kiro_core.json_get_str(tool, "name") ?? ""
+}
+
+priv struct SaToolBlock {
+    id: str,
+    name: str,
+    input: std.json.Value,
+}
+
+/// Pure incremental state machine converting `KiroEvent`s into Anthropic Messages SSE frames.
+pub struct AnthropicStreamState {
+    pub model: str,
+    pub message_id: str,
+    pub input_tokens: i64,
+    pub max_input_tokens: u64,
+    pub intercept_web_search: bool,
+    pub intercepted_web_search: Option<InterceptedWebSearch>,
+    pub cut_reason: Option<str>,
+    priv validator: AnthropicValidator,
+    priv started: bool,
+    priv received: bool,
+    priv cut: bool,
+    priv index: i64,
+    priv thinking_open: bool,
+    priv thinking_index: i64,
+    priv text_open: bool,
+    priv text_index: i64,
+    priv pending: Vec<str>,
+    priv tool_blocks: Vec<SaToolBlock>,
+    priv intercepted: std.Set<str>,
+    priv stop_reason: Option<str>,
+    priv context_usage: Option<f64>,
+    priv metering_or_usage_reported: bool,
+    priv credits: Option<f64>,
+    priv upstream_usage: UpstreamTokenUsage,
+    priv full_content: str,
+    priv full_thinking: str,
+    priv synth_tool_seq: u64,
+}
+
+pub fn AnthropicStreamState.new(
+    model: str,
+    message_id: str,
+    input_tokens: i64,
+    max_input_tokens: u64,
+    intercept_web_search: bool = false,
+) -> AnthropicStreamState {
+    AnthropicStreamState {
+        model: model.clone(),
+        message_id: message_id.clone(),
+        input_tokens,
+        max_input_tokens,
+        intercept_web_search,
+        intercepted_web_search: .None,
+        cut_reason: .None,
+        validator: AnthropicValidator.new(),
+        started: false,
+        received: false,
+        cut: false,
+        index: 0i64,
+        thinking_open: false,
+        thinking_index: 0i64,
+        text_open: false,
+        text_index: 0i64,
+        pending: Vec.new<str>(),
+        tool_blocks: Vec.new<SaToolBlock>(),
+        intercepted: std.Set.new<str>(),
+        stop_reason: .None,
+        context_usage: .None,
+        metering_or_usage_reported: false,
+        credits: .None,
+        upstream_usage: UpstreamTokenUsage.new(),
+        full_content: "",
+        full_thinking: "",
+        synth_tool_seq: 0u64,
+    }
+}
+
+/// Records the exact upstream cut reason (e.g. from `CutTracker.cut_reason`) on the stream state.
+pub fn AnthropicStreamState.set_cut_reason(mut s: AnthropicStreamState, reason: Option<str>) {
+    if reason is .Some(r) && !r.is_empty() {
+        s.cut = true
+        s.cut_reason = .Some(r.clone())
+    }
+}
+
+/// Takes and clears the most recently intercepted `web_search` tool call (if any).
+pub fn AnthropicStreamState.take_intercepted_web_search(
+    mut s: AnthropicStreamState,
+) -> Option<InterceptedWebSearch> {
+    let cur = s.intercepted_web_search.clone()
+    s.intercepted_web_search = .None
+    cur
+}
+
+/// Emits Anthropic `server_tool_use` + `web_search_tool_result` SSE blocks and resets
+/// per-turn terminal metadata so the MCP follow-up turn streams seamlessly on the same
+/// `AnthropicStreamState` and `AnthropicValidator` (matching `src/stream_anthropic.rs:288-303`).
+pub fn AnthropicStreamState.emit_web_search_result_and_reset(
+    mut s: AnthropicStreamState,
+    srv_id: str,
+    query: str,
+    search_content: std.json.Value,
+) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    if !s.started {
+        match s.start() {
+            .Ok(init_frames) => {
+                for i in 0u64..init_frames.len() { out.push(init_frames[i].clone()) }
+            },
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    let srv_blk = json_obj4(
+        "id", kiro_core.json_str(srv_id.clone()),
+        "type", kiro_core.json_str("server_tool_use"),
+        "name", kiro_core.json_str("web_search"),
+        "input", kiro_core.json_empty_obj(),
+    )
+    let srv_start = json_obj3(
+        "type", kiro_core.json_str("content_block_start"),
+        "index", kiro_core.json_i64(s.index),
+        "content_block", move srv_blk,
+    )
+    match sa_emit(mut s, mut out, "content_block_start", move srv_start) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    let query_json = kiro_core.pyjson_dumps(json_obj1("query", kiro_core.json_str(query)))
+    let srv_delta = json_obj3(
+        "type", kiro_core.json_str("content_block_delta"),
+        "index", kiro_core.json_i64(s.index),
+        "delta", json_obj2(
+            "type", kiro_core.json_str("input_json_delta"),
+            "partial_json", kiro_core.json_str(query_json),
+        ),
+    )
+    match sa_emit(mut s, mut out, "content_block_delta", move srv_delta) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    let srv_stop = json_obj2(
+        "type", kiro_core.json_str("content_block_stop"),
+        "index", kiro_core.json_i64(s.index),
+    )
+    match sa_emit(mut s, mut out, "content_block_stop", move srv_stop) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    s.index += 1i64
+
+    let res_blk = json_obj3(
+        "type", kiro_core.json_str("web_search_tool_result"),
+        "tool_use_id", kiro_core.json_str(srv_id),
+        "content", search_content.clone(),
+    )
+    let res_start = json_obj3(
+        "type", kiro_core.json_str("content_block_start"),
+        "index", kiro_core.json_i64(s.index),
+        "content_block", move res_blk,
+    )
+    match sa_emit(mut s, mut out, "content_block_start", move res_start) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    let res_stop = json_obj2(
+        "type", kiro_core.json_str("content_block_stop"),
+        "index", kiro_core.json_i64(s.index),
+    )
+    match sa_emit(mut s, mut out, "content_block_stop", move res_stop) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    s.index += 1i64
+
+    s.stop_reason = .None
+    s.context_usage = .None
+    s.metering_or_usage_reported = false
+    s.upstream_usage = UpstreamTokenUsage.new()
+    s.intercepted_web_search = .None
+    Result.Ok(out)
+}
+
+priv fn sa_emit(
+    mut s: AnthropicStreamState,
+    mut out: Vec<str>,
+    event: str,
+    move data: std.json.Value,
+) -> Result<(), str> {
+    match s.validator.accept(event.clone(), data.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    out.push(anthropic_sse(event, data))
+    Result.Ok(())
+}
+
+priv fn sa_next_toolu_id(mut s: AnthropicStreamState) -> str {
+    s.synth_tool_seq += 1u64
+    let n = u64_to_str(s.synth_tool_seq)
+    "toolu_${s.message_id}_$n"
+}
+
+priv fn sa_flush_pending(mut s: AnthropicStreamState, mut out: Vec<str>) -> Result<(), str> {
+    if s.pending.is_empty() {
+        return Result.Ok(())
+    }
+    if s.thinking_open {
+        let stop_blk = json_obj2(
+            "type", kiro_core.json_str("content_block_stop"),
+            "index", kiro_core.json_i64(s.thinking_index),
+        )
+        match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+            .Ok(_) => {},
+            .Err(e) => return Result.Err(e),
+        }
+        s.thinking_open = false
+        s.index += 1i64
+    }
+    if !s.text_open {
+        s.text_index = s.index
+        let start_blk = json_obj3(
+            "type", kiro_core.json_str("content_block_start"),
+            "index", kiro_core.json_i64(s.text_index),
+            "content_block", json_obj2("type", kiro_core.json_str("text"), "text", kiro_core.json_str("")),
+        )
+        match sa_emit(mut s, mut out, "content_block_start", move start_blk) {
+            .Ok(_) => {},
+            .Err(e) => return Result.Err(e),
+        }
+        s.text_open = true
+    }
+    for i in 0u64..s.pending.len() {
+        let t = s.pending[i].clone()
+        let delta_blk = json_obj3(
+            "type", kiro_core.json_str("content_block_delta"),
+            "index", kiro_core.json_i64(s.text_index),
+            "delta", json_obj2("type", kiro_core.json_str("text_delta"), "text", kiro_core.json_str(t)),
+        )
+        match sa_emit(mut s, mut out, "content_block_delta", move delta_blk) {
+            .Ok(_) => {},
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    s.pending = Vec.new<str>()
+    Result.Ok(())
+}
+
+/// Emits the initial `message_start` SSE frame.
+pub fn AnthropicStreamState.start(mut s: AnthropicStreamState) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    if s.started {
+        return Result.Ok(out)
+    }
+    s.started = true
+    let usage = json_obj2(
+        "input_tokens", kiro_core.json_i64(s.input_tokens),
+        "output_tokens", kiro_core.json_i64(0i64),
+    )
+    let msg = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut msg, "id", kiro_core.json_str(s.message_id.clone()))
+    kiro_core.json_obj_set(mut msg, "type", kiro_core.json_str("message"))
+    kiro_core.json_obj_set(mut msg, "role", kiro_core.json_str("assistant"))
+    kiro_core.json_obj_set(mut msg, "content", kiro_core.json_empty_list())
+    kiro_core.json_obj_set(mut msg, "model", kiro_core.json_str(s.model.clone()))
+    kiro_core.json_obj_set(mut msg, "stop_reason", kiro_core.json_null())
+    kiro_core.json_obj_set(mut msg, "stop_sequence", kiro_core.json_null())
+    kiro_core.json_obj_set(mut msg, "usage", move usage)
+    let start_data = json_obj2("type", kiro_core.json_str("message_start"), "message", move msg)
+    match sa_emit(mut s, mut out, "message_start", move start_data) {
+        .Ok(_) => Result.Ok(out),
+        .Err(e) => Result.Err(e),
+    }
+}
+
+/// Marks a tool call signature as intercepted (e.g. Path B web_search) so bracket recovery skips it.
+pub fn AnthropicStreamState.mark_intercepted(mut s: AnthropicStreamState, signature: str) {
+    let _ = s.intercepted.insert(signature.clone())
+}
+
+/// Pushes one `KiroEvent` into the Anthropic Messages SSE state machine.
+pub fn AnthropicStreamState.push_event(
+    mut s: AnthropicStreamState,
+    ev: KiroEvent,
+) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    if !s.started {
+        match s.start() {
+            .Ok(init_frames) => {
+                for i in 0u64..init_frames.len() { out.push(init_frames[i].clone()) }
+            },
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    if ev is .Done { cut } {
+        if cut { s.cut = true }
+        return Result.Ok(out)
+    }
+    s.received = true
+
+    let keep_pending = match ev {
+        .Content(_) => true,
+        .ThinkingSignature(_) => true,
+        _ => false,
+    }
+    if !s.pending.is_empty() && !keep_pending {
+        match sa_flush_pending(mut s, mut out) {
+            .Ok(_) => {},
+            .Err(e) => return Result.Err(e),
+        }
+    }
+
+    match ev {
+        .Thinking { text, is_first: _ } => {
+            if text.is_empty() { return Result.Ok(out) }
+            s.full_thinking.push(text)
+            if s.text_open {
+                let stop_blk = json_obj2(
+                    "type", kiro_core.json_str("content_block_stop"),
+                    "index", kiro_core.json_i64(s.text_index),
+                )
+                match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+                s.text_open = false
+                s.index += 1i64
+            }
+            if !s.thinking_open {
+                s.thinking_index = s.index
+                let blk = json_obj3(
+                    "type", kiro_core.json_str("thinking"),
+                    "thinking", kiro_core.json_str(""),
+                    "signature", kiro_core.json_str(""),
+                )
+                let start_blk = json_obj3(
+                    "type", kiro_core.json_str("content_block_start"),
+                    "index", kiro_core.json_i64(s.thinking_index),
+                    "content_block", move blk,
+                )
+                match sa_emit(mut s, mut out, "content_block_start", move start_blk) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+                s.thinking_open = true
+            }
+            let delta_blk = json_obj3(
+                "type", kiro_core.json_str("content_block_delta"),
+                "index", kiro_core.json_i64(s.thinking_index),
+                "delta", json_obj2("type", kiro_core.json_str("thinking_delta"), "thinking", kiro_core.json_str(text.clone())),
+            )
+            match sa_emit(mut s, mut out, "content_block_delta", move delta_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+        },
+        .ThinkingSignature(sig) => {
+            if sig.is_empty() { return Result.Ok(out) }
+            if s.text_open {
+                return Result.Err(BAD_ORDER)
+            }
+            if !s.thinking_open {
+                s.thinking_index = s.index
+                let blk = json_obj3(
+                    "type", kiro_core.json_str("thinking"),
+                    "thinking", kiro_core.json_str(""),
+                    "signature", kiro_core.json_str(""),
+                )
+                let start_blk = json_obj3(
+                    "type", kiro_core.json_str("content_block_start"),
+                    "index", kiro_core.json_i64(s.thinking_index),
+                    "content_block", move blk,
+                )
+                match sa_emit(mut s, mut out, "content_block_start", move start_blk) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+            }
+            let sig_delta = json_obj3(
+                "type", kiro_core.json_str("content_block_delta"),
+                "index", kiro_core.json_i64(s.thinking_index),
+                "delta", json_obj2("type", kiro_core.json_str("signature_delta"), "signature", kiro_core.json_str(sig.clone())),
+            )
+            match sa_emit(mut s, mut out, "content_block_delta", move sig_delta) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            let stop_blk = json_obj2(
+                "type", kiro_core.json_str("content_block_stop"),
+                "index", kiro_core.json_i64(s.thinking_index),
+            )
+            match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            s.thinking_open = false
+            s.index += 1i64
+            if !s.pending.is_empty() {
+                match sa_flush_pending(mut s, mut out) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+            }
+        },
+        .RedactedThinking(data) => {
+            if data.is_empty() { return Result.Ok(out) }
+            if s.thinking_open {
+                let stop_blk = json_obj2(
+                    "type", kiro_core.json_str("content_block_stop"),
+                    "index", kiro_core.json_i64(s.thinking_index),
+                )
+                match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+                s.thinking_open = false
+                s.index += 1i64
+            }
+            if s.text_open {
+                let stop_blk = json_obj2(
+                    "type", kiro_core.json_str("content_block_stop"),
+                    "index", kiro_core.json_i64(s.text_index),
+                )
+                match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+                s.text_open = false
+                s.index += 1i64
+            }
+            let start_blk = json_obj3(
+                "type", kiro_core.json_str("content_block_start"),
+                "index", kiro_core.json_i64(s.index),
+                "content_block", json_obj2("type", kiro_core.json_str("redacted_thinking"), "data", kiro_core.json_str(data.clone())),
+            )
+            match sa_emit(mut s, mut out, "content_block_start", move start_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            let stop_blk = json_obj2(
+                "type", kiro_core.json_str("content_block_stop"),
+                "index", kiro_core.json_i64(s.index),
+            )
+            match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            s.index += 1i64
+        },
+        .Content(c) => {
+            if c.is_empty() { return Result.Ok(out) }
+            s.full_content.push(c)
+            if s.thinking_open {
+                s.pending.push(c.clone())
+                return Result.Ok(out)
+            }
+            if !s.text_open {
+                s.text_index = s.index
+                let start_blk = json_obj3(
+                    "type", kiro_core.json_str("content_block_start"),
+                    "index", kiro_core.json_i64(s.text_index),
+                    "content_block", json_obj2("type", kiro_core.json_str("text"), "text", kiro_core.json_str("")),
+                )
+                match sa_emit(mut s, mut out, "content_block_start", move start_blk) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+                s.text_open = true
+            }
+            let delta_blk = json_obj3(
+                "type", kiro_core.json_str("content_block_delta"),
+                "index", kiro_core.json_i64(s.text_index),
+                "delta", json_obj2("type", kiro_core.json_str("text_delta"), "text", kiro_core.json_str(c.clone())),
+            )
+            match sa_emit(mut s, mut out, "content_block_delta", move delta_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+        },
+        .ToolUse(tool) => {
+            if s.thinking_open {
+                let stop_blk = json_obj2(
+                    "type", kiro_core.json_str("content_block_stop"),
+                    "index", kiro_core.json_i64(s.thinking_index),
+                )
+                match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+                s.thinking_open = false
+                s.index += 1i64
+            }
+            if s.text_open {
+                let stop_blk = json_obj2(
+                    "type", kiro_core.json_str("content_block_stop"),
+                    "index", kiro_core.json_i64(s.text_index),
+                )
+                match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+                s.text_open = false
+                s.index += 1i64
+            }
+            let id = match kiro_core.json_get_str(tool.clone(), "id") {
+                .Some(t_id) if !t_id.is_empty() => t_id,
+                _ => sa_next_toolu_id(mut s),
+            }
+            let name = sa_tool_name(tool.clone())
+            let input = match sa_tool_input(tool.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            if s.intercept_web_search && name == "web_search" {
+                if kiro_core.json_get_str(input.clone(), "query") is .Some(query) && !query.is_empty() {
+                    let synth = json_obj1(
+                        "function",
+                        json_obj2(
+                            "name", kiro_core.json_str(name),
+                            "arguments", kiro_core.json_str(kiro_core.pyjson_dumps(input)),
+                        ),
+                    )
+                    let signature = tool_call_signature(synth)
+                    let _ = s.intercepted.insert(signature.clone())
+                    s.intercepted_web_search = .Some(InterceptedWebSearch {
+                        tool_use_id: id,
+                        query,
+                        signature,
+                    })
+                    return Result.Ok(out)
+                }
+            }
+            let blk = json_obj4(
+                "type", kiro_core.json_str("tool_use"),
+                "id", kiro_core.json_str(id.clone()),
+                "name", kiro_core.json_str(name.clone()),
+                "input", kiro_core.json_empty_obj(),
+            )
+            let start_blk = json_obj3(
+                "type", kiro_core.json_str("content_block_start"),
+                "index", kiro_core.json_i64(s.index),
+                "content_block", move blk,
+            )
+            match sa_emit(mut s, mut out, "content_block_start", move start_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            let delta_blk = json_obj3(
+                "type", kiro_core.json_str("content_block_delta"),
+                "index", kiro_core.json_i64(s.index),
+                "delta", json_obj2(
+                    "type", kiro_core.json_str("input_json_delta"),
+                    "partial_json", kiro_core.json_str(input.encode()),
+                ),
+            )
+            match sa_emit(mut s, mut out, "content_block_delta", move delta_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            let stop_blk = json_obj2(
+                "type", kiro_core.json_str("content_block_stop"),
+                "index", kiro_core.json_i64(s.index),
+            )
+            match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            s.tool_blocks.push(SaToolBlock { id, name, input })
+            s.index += 1i64
+        },
+        .ContextUsage(p) => {
+            s.context_usage = .Some(p)
+        },
+        .Metering(m) => {
+            s.metering_or_usage_reported = true
+            if m.credits() is .Some(c) {
+                let cur = s.credits ?? 0.0
+                s.credits = .Some(cur + c)
+            }
+            s.upstream_usage.merge_from(m.raw.clone())
+        },
+        .Usage(u) => {
+            s.metering_or_usage_reported = true
+            s.upstream_usage.merge_from(u.clone())
+        },
+        .StopReason(sr) => {
+            if !sr.is_empty() {
+                s.stop_reason = .Some(sr.clone())
+            }
+        },
+        .Done { cut: _ } => {},
+    }
+    Result.Ok(out)
+}
+
+/// Finalizes the Anthropic Messages SSE stream: flushes pending text, recovers bracket tool calls,
+/// closes open blocks, emits `message_delta` + `message_stop`, and returns `(frames, StreamMetrics)`.
+pub fn AnthropicStreamState.finish(
+    mut s: AnthropicStreamState,
+) -> Result<(Vec<str>, StreamMetrics), str> needs { kiro_tiktoken.Native, kiro_crypto.Native } {
+    if !s.received && !s.cut {
+        return Result.Err(NO_EVENTS)
+    }
+    let out = Vec.new<str>()
+    if !s.started {
+        match s.start() {
+            .Ok(init_frames) => {
+                for i in 0u64..init_frames.len() { out.push(init_frames[i].clone()) }
+            },
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    let completed = (s.context_usage is .Some(_)) || s.metering_or_usage_reported
+    if !s.pending.is_empty() {
+        match sa_flush_pending(mut s, mut out) {
+            .Ok(_) => {},
+            .Err(e) => return Result.Err(e),
+        }
+    }
+
+    let native_count = s.tool_blocks.len()
+    let native_sigs = std.Set.new<str>()
+    for i in 0u64..s.tool_blocks.len() {
+        let tb = s.tool_blocks[i].clone()
+        let synth = json_obj1(
+            "function",
+            json_obj2(
+                "name", kiro_core.json_str(tb.name),
+                "arguments", kiro_core.json_str(kiro_core.pyjson_dumps(tb.input)),
+            ),
+        )
+        let _ = native_sigs.insert(tool_call_signature(synth))
+    }
+    let inter_ks = s.intercepted.items_view()
+    for i in 0u64..inter_ks.len() {
+        let _ = native_sigs.insert(inter_ks[i].clone())
+    }
+
+    let raw_bracket = parse_bracket_tool_calls(s.full_content.clone())
+    let bracket = Vec.new<std.json.Value>()
+    for i in 0u64..raw_bracket.len() {
+        let tc = raw_bracket[i].clone()
+        if !native_sigs.contains(tool_call_signature(tc.clone())) {
+            bracket.push(move tc)
+        }
+    }
+
+    if !bracket.is_empty() {
+        if s.thinking_open {
+            let stop_blk = json_obj2(
+                "type", kiro_core.json_str("content_block_stop"),
+                "index", kiro_core.json_i64(s.thinking_index),
+            )
+            match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            s.thinking_open = false
+            s.index += 1i64
+        }
+        if s.text_open {
+            let stop_blk = json_obj2(
+                "type", kiro_core.json_str("content_block_stop"),
+                "index", kiro_core.json_i64(s.text_index),
+            )
+            match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            s.text_open = false
+            s.index += 1i64
+        }
+        for i in 0u64..bracket.len() {
+            let tc = bracket[i].clone()
+            let id = match kiro_core.json_get_str(tc.clone(), "id") {
+                .Some(t_id) if !t_id.is_empty() => t_id,
+                _ => sa_next_toolu_id(mut s),
+            }
+            let name = sa_tool_name(tc.clone())
+            let input = match sa_tool_input(tc) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            let blk = json_obj4(
+                "type", kiro_core.json_str("tool_use"),
+                "id", kiro_core.json_str(id.clone()),
+                "name", kiro_core.json_str(name.clone()),
+                "input", kiro_core.json_empty_obj(),
+            )
+            let start_blk = json_obj3(
+                "type", kiro_core.json_str("content_block_start"),
+                "index", kiro_core.json_i64(s.index),
+                "content_block", move blk,
+            )
+            match sa_emit(mut s, mut out, "content_block_start", move start_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            let delta_blk = json_obj3(
+                "type", kiro_core.json_str("content_block_delta"),
+                "index", kiro_core.json_i64(s.index),
+                "delta", json_obj2(
+                    "type", kiro_core.json_str("input_json_delta"),
+                    "partial_json", kiro_core.json_str(input.encode()),
+                ),
+            )
+            match sa_emit(mut s, mut out, "content_block_delta", move delta_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            let stop_blk = json_obj2(
+                "type", kiro_core.json_str("content_block_stop"),
+                "index", kiro_core.json_i64(s.index),
+            )
+            match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+                .Ok(_) => {},
+                .Err(e) => return Result.Err(e),
+            }
+            s.tool_blocks.push(SaToolBlock { id, name, input })
+            s.index += 1i64
+        }
+    }
+
+    if s.thinking_open {
+        let stop_blk = json_obj2(
+            "type", kiro_core.json_str("content_block_stop"),
+            "index", kiro_core.json_i64(s.thinking_index),
+        )
+        match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+            .Ok(_) => {},
+            .Err(e) => return Result.Err(e),
+        }
+        s.thinking_open = false
+    }
+    if s.text_open {
+        let stop_blk = json_obj2(
+            "type", kiro_core.json_str("content_block_stop"),
+            "index", kiro_core.json_i64(s.text_index),
+        )
+        match sa_emit(mut s, mut out, "content_block_stop", move stop_blk) {
+            .Ok(_) => {},
+            .Err(e) => return Result.Err(e),
+        }
+        s.text_open = false
+    }
+
+    let truncated = !completed && !s.full_content.is_empty() && s.tool_blocks.is_empty() && s.intercepted.is_empty()
+    let tool_text = ""
+    for i in 0u64..native_count {
+        let tb = s.tool_blocks[i].clone()
+        tool_text.push(tool_call_text_for_usage(tb.name, kiro_core.pyjson_dumps(tb.input)))
+    }
+    let output_text = "${s.full_content}${s.full_thinking}$tool_text"
+    let local_output = kiro_core.count_tokens(output_text, true, s.model.clone()).to_i64()
+    let output_tokens = match s.upstream_usage.output_tokens {
+        .Some(n) if n > 0i64 => n,
+        _ => local_output,
+    }
+    let reported_total: Option<i64> = match tokens_from_context_usage(s.context_usage, output_tokens, s.max_input_tokens) {
+        .Some((p, _)) => .Some(p),
+        .None => .None,
+    }
+    let has_upstream_input_tokens = (s.upstream_usage.total_input_tokens() is .Some(_))
+        || (reported_total is .Some(_))
+    let (anthropic_input_tokens, total_input_tokens, from_upstream) = resolve_anthropic_input(
+        s.upstream_usage.clone(),
+        s.input_tokens,
+        reported_total,
+    )
+    let mapped = stop_reason_to_anthropic(s.stop_reason.clone())
+    let intercepted_only = !s.intercepted.is_empty() && s.tool_blocks.is_empty()
+    let final_reason = if s.cut || truncated || stop_reason_is_truncated(s.stop_reason.clone()) {
+        "max_tokens"
+    } else if !s.tool_blocks.is_empty() || (mapped == .Some("tool_use") && !intercepted_only) {
+        "tool_use"
+    } else if intercepted_only && mapped == .Some("tool_use") {
+        "end_turn"
+    } else {
+        mapped ?? "end_turn"
+    }
+
+    let usage = json_obj1("output_tokens", kiro_core.json_i64(output_tokens))
+    sa_apply_cache_fields(mut usage, s.upstream_usage.clone())
+    if from_upstream {
+        kiro_core.json_obj_set(mut usage, "input_tokens", kiro_core.json_i64(anthropic_input_tokens))
+    }
+    let msg_delta = json_obj3(
+        "type", kiro_core.json_str("message_delta"),
+        "delta", json_obj2(
+            "stop_reason", kiro_core.json_str(final_reason.clone()),
+            "stop_sequence", kiro_core.json_null(),
+        ),
+        "usage", move usage,
+    )
+    match sa_emit(mut s, mut out, "message_delta", move msg_delta) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    let msg_stop = json_obj1("type", kiro_core.json_str("message_stop"))
+    match sa_emit(mut s, mut out, "message_stop", move msg_stop) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err(e),
+    }
+
+    let final_cut_reason: Option<str> = match s.cut_reason.clone() {
+        .Some(r) => .Some(r),
+        .None => if truncated { .Some("truncated") } else { .None },
+    }
+    let metrics = StreamMetrics {
+        input_tokens: total_input_tokens,
+        output_tokens,
+        cache_read_tokens: s.upstream_usage.cache_read_input_tokens ?? 0i64,
+        cache_write_tokens: s.upstream_usage.cache_write_input_tokens ?? 0i64,
+        credits_used: s.credits,
+        context_usage_pct: s.context_usage,
+        stop_reason: final_reason,
+        cut: s.cut || truncated,
+        cut_reason: final_cut_reason,
+        tool_call_count: s.tool_blocks.len(),
+        has_upstream_input_tokens,
+        intercepted_web_search: s.intercepted_web_search.clone(),
+    }
+    Result.Ok((out, metrics))
+}
+
+/// Collects a slice of `KiroEvent`s into a non-streaming Anthropic Messages JSON response.
+/// When `intercept_web_search` is true and upstream emits a `web_search` tool call with a
+/// non-empty `query`, that block is suppressed and returned in `metrics.intercepted_web_search`
+/// so the caller can run MCP web search and invoke a follow-up turn with `prefix_blocks`.
+pub fn collect_anthropic(
+    events: [KiroEvent],
+    model: str,
+    message_id: str,
+    input_tokens: i64,
+    max_input_tokens: u64,
+    intercept_web_search: bool = false,
+    cut_reason: Option<str> = .None,
+    prefix_blocks: Vec<std.json.Value> = [],
+) -> Result<(std.json.Value, StreamMetrics), str> needs { kiro_tiktoken.Native, kiro_crypto.Native } {
+    let result = match collect_kiro_events(events) {
+        .Ok(r) => r,
+        .Err(e) => return Result.Err(e),
+    }
+    if cut_reason is .Some(r) && !r.is_empty() {
+        result.cut = true
+        result.cut_reason = .Some(r.clone())
+    }
+    let blocks = result.content_blocks.clone()
+    if blocks.is_empty() {
+        if !result.thinking_content.is_empty() {
+            blocks.push(json_obj3(
+                "type", kiro_core.json_str("thinking"),
+                "thinking", kiro_core.json_str(result.thinking_content.clone()),
+                "signature", kiro_core.json_str(result.thinking_signature.clone()),
+            ))
+        }
+        if !result.content.is_empty() {
+            blocks.push(json_obj2(
+                "type", kiro_core.json_str("text"),
+                "text", kiro_core.json_str(result.content.clone()),
+            ))
+        }
+        for i in 0u64..result.tool_calls.len() {
+            blocks.push(json_obj2(
+                "type", kiro_core.json_str("tool_use"),
+                "tool", result.tool_calls[i].clone(),
+            ))
+        }
+    }
+
+    let content = Vec.with_capacity<std.json.Value>(prefix_blocks.len() + blocks.len())
+    for i in 0u64..prefix_blocks.len() {
+        content.push(prefix_blocks[i].clone())
+    }
+    let synth_seq: u64 = 0u64
+    let tool_text = ""
+    let has_tools = false
+    let tool_count: u64 = 0u64
+    let intercepted_ws: Option<InterceptedWebSearch> = .None
+
+    for i in 0u64..blocks.len() {
+        let b = blocks[i].clone()
+        let btype = kiro_core.json_get_str(b.clone(), "type") ?? ""
+        if btype == "thinking" {
+            content.push(json_obj3(
+                "type", kiro_core.json_str("thinking"),
+                "thinking", kiro_core.json_get(b.clone(), "thinking") ?? kiro_core.json_str(""),
+                "signature", kiro_core.json_get(b, "signature") ?? kiro_core.json_str(""),
+            ))
+        } else if btype == "redacted_thinking" {
+            content.push(json_obj2(
+                "type", kiro_core.json_str("redacted_thinking"),
+                "data", kiro_core.json_get(b, "data") ?? kiro_core.json_str(""),
+            ))
+        } else if btype == "text" {
+            content.push(json_obj2(
+                "type", kiro_core.json_str("text"),
+                "text", kiro_core.json_get(b, "text") ?? kiro_core.json_str(""),
+            ))
+        } else if btype == "server_tool_use" || btype == "web_search_tool_result" {
+            content.push(move b)
+        } else {
+            let t = kiro_core.json_get(b, "tool") ?? kiro_core.json_empty_obj()
+            let id = match kiro_core.json_get_str(t.clone(), "id") {
+                .Some(t_id) if !t_id.is_empty() => t_id,
+                _ => {
+                    synth_seq += 1u64
+                    let n = u64_to_str(synth_seq)
+                    "toolu_${message_id}_$n"
+                },
+            }
+            let name = sa_tool_name(t.clone())
+            let input = match sa_tool_input(t.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            if intercept_web_search && (intercepted_ws is .None) && name == "web_search" {
+                if kiro_core.json_get_str(input.clone(), "query") is .Some(query) && !query.is_empty() {
+                    let synth = json_obj1(
+                        "function",
+                        json_obj2(
+                            "name", kiro_core.json_str(name),
+                            "arguments", kiro_core.json_str(kiro_core.pyjson_dumps(input)),
+                        ),
+                    )
+                    intercepted_ws = .Some(InterceptedWebSearch {
+                        tool_use_id: id,
+                        query,
+                        signature: tool_call_signature(synth),
+                    })
+                    continue
+                }
+            }
+            has_tools = true
+            tool_count += 1u64
+            if !json_obj_has(t, "_bracket") {
+                tool_text.push(tool_call_text_for_usage(name.clone(), kiro_core.pyjson_dumps(input.clone())))
+            }
+            content.push(json_obj4(
+                "type", kiro_core.json_str("tool_use"),
+                "id", kiro_core.json_str(id),
+                "name", kiro_core.json_str(name),
+                "input", move input,
+            ))
+        }
+    }
+
+    let output_text = "${result.content}${result.thinking_content}$tool_text"
+    let local_output = kiro_core.count_tokens(output_text, true, model.clone()).to_i64()
+    let output_tokens = match result.upstream_usage.output_tokens {
+        .Some(n) if n > 0i64 => n,
+        _ => local_output,
+    }
+    let reported_total: Option<i64> = match tokens_from_context_usage(result.context_usage_percentage, output_tokens, max_input_tokens) {
+        .Some((p, _)) => .Some(p),
+        .None => .None,
+    }
+    let has_upstream_input_tokens = (result.upstream_usage.total_input_tokens() is .Some(_))
+        || (reported_total is .Some(_))
+    let (anthropic_input_tokens, total_input_tokens, _) = resolve_anthropic_input(
+        result.upstream_usage.clone(),
+        input_tokens,
+        reported_total,
+    )
+    let completed = (result.context_usage_percentage is .Some(_))
+        || (result.metering is .Some(_))
+        || result.usage_reported
+    let truncated = !completed && !result.content.is_empty() && !has_tools && (intercepted_ws is .None)
+    let mapped = stop_reason_to_anthropic(result.stop_reason.clone())
+    let intercepted_only = (intercepted_ws is .Some(_)) && !has_tools
+    let reason = if result.cut || truncated || stop_reason_is_truncated(result.stop_reason.clone()) {
+        "max_tokens"
+    } else if has_tools || (mapped == .Some("tool_use") && !intercepted_only) {
+        "tool_use"
+    } else if intercepted_only && mapped == .Some("tool_use") {
+        "end_turn"
+    } else {
+        mapped ?? "end_turn"
+    }
+
+    let usage = json_obj2(
+        "input_tokens", kiro_core.json_i64(anthropic_input_tokens),
+        "output_tokens", kiro_core.json_i64(output_tokens),
+    )
+    sa_apply_cache_fields(mut usage, result.upstream_usage.clone())
+
+    let resp = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut resp, "id", kiro_core.json_str(message_id))
+    kiro_core.json_obj_set(mut resp, "type", kiro_core.json_str("message"))
+    kiro_core.json_obj_set(mut resp, "role", kiro_core.json_str("assistant"))
+    kiro_core.json_obj_set(mut resp, "content", kiro_core.json_list(move content))
+    kiro_core.json_obj_set(mut resp, "model", kiro_core.json_str(model))
+    kiro_core.json_obj_set(mut resp, "stop_reason", kiro_core.json_str(reason.clone()))
+    kiro_core.json_obj_set(mut resp, "stop_sequence", kiro_core.json_null())
+    kiro_core.json_obj_set(mut resp, "usage", move usage)
+
+    let credits_used: Option<f64> = match result.metering {
+        .Some(m) => m.credits(),
+        .None => .None,
+    }
+    let final_cut_reason: Option<str> = match result.cut_reason.clone() {
+        .Some(r) => .Some(r),
+        .None => if truncated { .Some("truncated") } else { .None },
+    }
+    let metrics = StreamMetrics {
+        input_tokens: total_input_tokens,
+        output_tokens,
+        cache_read_tokens: result.upstream_usage.cache_read_input_tokens ?? 0i64,
+        cache_write_tokens: result.upstream_usage.cache_write_input_tokens ?? 0i64,
+        credits_used,
+        context_usage_pct: result.context_usage_percentage,
+        stop_reason: reason,
+        cut: result.cut || truncated,
+        cut_reason: final_cut_reason,
+        tool_call_count: tool_count,
+        has_upstream_input_tokens,
+        intercepted_web_search: intercepted_ws,
+    }
+    Result.Ok((resp, metrics))
+}

@@ -1,0 +1,549 @@
+/// Prometheus `/metrics` exposition reading strictly from stored data (`src/metrics.rs`).
+///
+/// Security & invariant rules (AGENTS.md):
+/// - Accepts `Authorization: Bearer <token>` ONLY (rejects `x-api-key`, never dashboard keys or cookies).
+/// - Matches `METRICS_TOKEN` or env `PROXY_API_KEY` via constant-time comparison (`kiro_crypto.ct_eq_str`).
+/// - Flushes pending usage rows before reading SQLite.
+/// - Clamps all client-controlled `model` labels to known pool/fallback/alias IDs (`other` otherwise)
+///   and re-aggregates AFTER clamping so duplicate series are never emitted.
+/// - Traffic counters count generation routes only (never `/v1/models` or `count_tokens`).
+namespace kiro_server
+
+pub const METRICS_CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+
+priv fn prom_escape(v: str) -> str {
+    let out = ""
+    for i in 0u64..v.len() {
+        let b = v.byte(i)
+        if b == '\\' {
+            out.push("\\\\")
+        } else if b == '"' {
+            out.push("\\\"")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else {
+            out.push(v[i..(i + 1u64)])
+        }
+    }
+    out
+}
+
+/// Formats a Prometheus sample value matching `src/metrics.rs::number`:
+/// exact integers with `|v| < 1e15` have no `.0`; non-integers print up to 6 decimals
+/// with trailing zeros trimmed.
+pub fn prom_number(v: f64) -> str {
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    if abs_v < 1_000_000_000_000_000.0 {
+        let as_i = v.to_i64()
+        if as_i.to_f64() == v {
+            return "$as_i"
+        }
+        let scaled = (abs_v * 1_000_000.0 + 0.5).to_u64()
+        let whole = scaled / 1_000_000u64
+        let frac = scaled % 1_000_000u64
+        let sign = if neg && (whole > 0u64 || frac > 0u64) { "-" } else { "" }
+        if frac == 0u64 {
+            return "$sign$whole"
+        }
+        let raw_frac = "$frac"
+        let pad_len = if raw_frac.len() < 6u64 { 6u64 - raw_frac.len() } else { 0u64 }
+        let padded = ""
+        for _ in 0u64..pad_len {
+            padded.push("0")
+        }
+        padded.push(raw_frac)
+        let end = padded.len()
+        while end > 0u64 && padded.byte(end - 1u64) == '0' {
+            end -= 1u64
+        }
+        if end == 0u64 {
+            return "$sign$whole"
+        }
+        return "$sign$whole.${padded[0u64..end]}"
+    }
+    "$v"
+}
+
+priv fn prom_line(name: str, labels: [(str, str)], v: f64) -> str {
+    let num = prom_number(v)
+    if labels.is_empty() {
+        return "$name $num"
+    }
+    let out = "$name{"
+    for i in 0u64..labels.len() {
+        if i > 0u64 { out.push(",") }
+        let (k, val) = labels[i]
+        out.push("$k=\"${prom_escape(val)}\"")
+    }
+    out.push("} $num")
+    out
+}
+
+pub fn prom_protocol(route: str) -> str {
+    if route == "/v1/chat/completions" || route == "/v1/responses" || route == "/v1/models" {
+        return "openai"
+    }
+    if route == "/v1/messages" || route == "/v1/messages/count_tokens" {
+        return "anthropic"
+    }
+    "other"
+}
+
+priv fn prom_is_generation_route(route: str) -> bool {
+    route == "/v1/chat/completions" || route == "/v1/messages" || route == "/v1/responses"
+}
+
+pub fn prom_status_class(code: i64) -> str {
+    if code <= 0i64 {
+        "unknown"
+    } else {
+        "${code / 100i64}xx"
+    }
+}
+
+pub fn prom_clamp_model(raw: Option<str>, known: std.Map<str, bool>) -> str {
+    let v = match raw {
+        .Some(s) if !s.is_empty() => s.clone(),
+        _ => return "unknown",
+    }
+    if known.index_of_opt(v.clone()) is .Some(_) {
+        return v
+    }
+    let n = kiro_core.normalize_model_name(v)
+    if known.index_of_opt(n.clone()) is .Some(_) {
+        n
+    } else {
+        "other"
+    }
+}
+
+priv fn prom_sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = xs[i].clone()
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > cur {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn prom_sorted_keys_i64(m: std.Map<str, i64>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ks = m.keys_view()
+    for i in 0u64..ks.len() { out.push(ks[i].clone()) }
+    prom_sort_strings(mut out)
+    out
+}
+
+priv fn prom_sorted_keys_pair(m: std.Map<str, (i64, i64)>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ks = m.keys_view()
+    for i in 0u64..ks.len() { out.push(ks[i].clone()) }
+    prom_sort_strings(mut out)
+    out
+}
+
+priv fn prom_sorted_keys_triple(m: std.Map<str, (i64, i64, i64)>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ks = m.keys_view()
+    for i in 0u64..ks.len() { out.push(ks[i].clone()) }
+    prom_sort_strings(mut out)
+    out
+}
+
+priv fn prom_map_add_i64(mut m: std.Map<str, i64>, k: str, delta: i64) {
+    let prev: i64 = match m.index_of_opt(k.clone()) {
+        .Some(idx) => m.values_view()[idx],
+        .None => 0i64,
+    }
+    m.insert(k.clone(), prev + delta)
+}
+
+priv fn prom_map_add_pair(mut m: std.Map<str, (i64, i64)>, k: str, d0: i64, d1: i64) {
+    let (p0, p1): (i64, i64) = match m.index_of_opt(k.clone()) {
+        .Some(idx) => m.values_view()[idx],
+        .None => (0i64, 0i64),
+    }
+    m.insert(k.clone(), (p0 + d0, p1 + d1))
+}
+
+priv fn prom_map_add_triple(mut m: std.Map<str, (i64, i64, i64)>, k: str, d0: i64, d1: i64, d2: i64) {
+    let (p0, p1, p2): (i64, i64, i64) = match m.index_of_opt(k.clone()) {
+        .Some(idx) => m.values_view()[idx],
+        .None => (0i64, 0i64, 0i64),
+    }
+    m.insert(k.clone(), (p0 + d0, p1 + d1, p2 + d2))
+}
+
+priv fn prom_emit_headers(mut out: Vec<str>) {
+    let families: Vec<(str, str, str)> = [
+        ("kiro_lb_up", "gauge", "Always 1; scrape liveness for the gateway process."),
+        ("kiro_lb_uptime_seconds", "gauge", "Seconds since the gateway process started."),
+        ("kiro_lb_build_info", "gauge", "Gateway version, as a label on a constant 1."),
+        ("kiro_lb_requests_total", "counter", "Data-plane requests by model, protocol and status class."),
+        ("kiro_lb_request_latency_seconds", "summary", "Latency of successful requests by model and protocol."),
+        ("kiro_lb_tokens_total", "counter", "Tokens attributed to an API key, by model and direction."),
+        ("kiro_lb_generation_seconds_total", "counter", "Upstream generation time, by model. Denominator for tokens/sec."),
+        ("kiro_lb_timed_output_tokens_total", "counter", "Output tokens from requests that were also timed. Numerator for tokens/sec."),
+        ("kiro_lb_key_requests_total", "counter", "Requests attributed to an API key, by model."),
+        ("kiro_lb_account_tokens_total", "counter", "Tokens attributed to the serving account, by model and direction."),
+        ("kiro_lb_account_model_requests_total", "counter", "Requests attributed to the serving account, by model."),
+        ("kiro_lb_accounts", "gauge", "Accounts in the pool by routing state."),
+        ("kiro_lb_account_requests_total", "counter", "Upstream requests per account by outcome."),
+        ("kiro_lb_account_failures", "gauge", "Consecutive failures feeding the circuit breaker, per account."),
+        ("kiro_lb_account_eligible_in_seconds", "gauge", "Seconds until an excluded account may serve traffic again."),
+        ("kiro_lb_account_quota_used", "gauge", "Credits consumed this period, per account."),
+        ("kiro_lb_account_quota_limit", "gauge", "Credit allowance for the period, per account."),
+        ("kiro_lb_account_quota_percent", "gauge", "Percentage of the credit allowance consumed, per account."),
+        ("kiro_lb_account_quota_reset_seconds", "gauge", "Seconds until the credit allowance resets, per account."),
+        ("kiro_lb_models", "gauge", "Models the pool can currently serve."),
+    ]
+    for (name, kind, help) in families {
+        out.push("# HELP $name $help")
+        out.push("# TYPE $name $kind")
+    }
+}
+
+/// Checks `Authorization: Bearer <token>` strictly (never `x-api-key`) against
+/// `METRICS_TOKEN` or env `PROXY_API_KEY` using constant-time comparison.
+pub fn metrics_authorized(app: AppState, req: http.Request) -> bool needs { kiro_crypto.Native } {
+    let supplied = match req.header("authorization") {
+        .Some(auth) => match kiro_core.strip_prefix(auth, "Bearer ") {
+            .Some(tok) if !tok.is_empty() => tok,
+            _ => return false,
+        },
+        .None => return false,
+    }
+    let matches_metrics = !app.cfg.metrics_token.is_empty()
+        && kiro_crypto.ct_eq_str(supplied.clone(), app.cfg.metrics_token)
+    let matches_proxy = !app.cfg.proxy_api_key.is_empty()
+        && kiro_crypto.ct_eq_str(supplied, app.cfg.proxy_api_key)
+    matches_metrics || matches_proxy
+}
+
+/// Renders the full Prometheus 0.0.4 exposition text matching `src/metrics.rs::render`.
+pub fn render_metrics(app: AppState) -> str needs { kiro_crypto.Native, kiro_sqlite.Native, std.sys.Clock } {
+    let _ = app.usage.flush(app.store)
+
+    let key_names = std.Map.new<str, str>()
+    key_names.insert(kiro_pool.ROOT_KEY_ID.clone(), "root")
+    for k in kiro_pool.list_data_api_keys(app.store) {
+        if kiro_core.json_get_str(k.clone(), "id") is .Some(kid) {
+            if kiro_core.json_get_str(k, "name") is .Some(kname) {
+                key_names.insert(kid, kname)
+            }
+        }
+    }
+
+    let known = std.Map.new<str, bool>()
+    for m in app.pool.all_available_models() {
+        known.insert(m.clone(), true)
+    }
+    if known.len() == 0u64 {
+        for fm in kiro_core.fallback_models() {
+            known.insert(fm.model_id.clone(), true)
+        }
+    }
+    for alias in kiro_core.model_alias_keys() {
+        known.insert(alias.clone(), true)
+    }
+
+    let out = Vec.new<str>()
+    prom_emit_headers(mut out)
+
+    let no_labels: Vec<(str, str)> = []
+    out.push(prom_line("kiro_lb_up", no_labels.view_of(), 1.0))
+
+    let now = kiro_pool.now_f64()
+    let uptime_floor: i64 = if now > app.started_at { (now - app.started_at).to_i64() } else { 0i64 }
+    out.push(prom_line("kiro_lb_uptime_seconds", no_labels.view_of(), uptime_floor.to_f64()))
+
+    let build_labels: Vec<(str, str)> = [("version", GATEWAY_VERSION)]
+    out.push(prom_line("kiro_lb_build_info", build_labels.view_of(), 1.0))
+    out.push(prom_line("kiro_lb_models", no_labels.view_of(), known.len().to_f64()))
+
+    let empty: Vec<kiro_sqlite.SqlValue> = []
+
+    // 1. kiro_lb_requests_total from request_metric_rollups (generation routes only, re-aggregated after clamp)
+    let counted = std.Map.new<str, i64>()
+    let counted_meta = std.Map.new<str, (str, str, str)>()
+    if app.store.query(
+        "SELECT route, model, status_code, requests FROM request_metric_rollups",
+        empty.view_of(),
+    ) is .Ok(rows) {
+        for r in rows {
+            let route = r.get_str(0u64) ?? ""
+            if !prom_is_generation_route(route.clone()) { continue }
+            let raw_model = r.get_str(1u64)
+            let code = r.get_i64(2u64) ?? 0i64
+            let reqs = r.get_i64(3u64) ?? 0i64
+            let m = prom_clamp_model(raw_model, known)
+            let p = prom_protocol(route)
+            let s = prom_status_class(code)
+            let key = "$m\x1f$p\x1f$s"
+            counted_meta.insert(key.clone(), (m, p, s))
+            prom_map_add_i64(mut counted, key, reqs)
+        }
+    }
+    for k in prom_sorted_keys_i64(counted) {
+        if counted.index_of_opt(k.clone()) is .Some(ci) && counted_meta.index_of_opt(k) is .Some(mi) {
+            let n = counted.values_view()[ci]
+            let (m, p, s) = counted_meta.values_view()[mi]
+            let lbs: Vec<(str, str)> = [("model", m.clone()), ("protocol", p.clone()), ("status_class", s.clone())]
+            out.push(prom_line("kiro_lb_requests_total", lbs.view_of(), n.to_f64()))
+        }
+    }
+
+    // 2. kiro_lb_request_latency_seconds_{sum,count} from request_latency_rollups (generation routes only)
+    let timed = std.Map.new<str, (i64, i64)>()
+    let timed_meta = std.Map.new<str, (str, str)>()
+    if app.store.query(
+        "SELECT route, model, requests, latency_ms FROM request_latency_rollups",
+        empty.view_of(),
+    ) is .Ok(rows) {
+        for r in rows {
+            let route = r.get_str(0u64) ?? ""
+            if !prom_is_generation_route(route.clone()) { continue }
+            let raw_model = r.get_str(1u64)
+            let reqs = r.get_i64(2u64) ?? 0i64
+            let latency_ms = r.get_i64(3u64) ?? 0i64
+            let m = prom_clamp_model(raw_model, known)
+            let p = prom_protocol(route)
+            let key = "$m\x1f$p"
+            timed_meta.insert(key.clone(), (m, p))
+            prom_map_add_pair(mut timed, key, latency_ms, reqs)
+        }
+    }
+    for k in prom_sorted_keys_pair(timed) {
+        if timed.index_of_opt(k.clone()) is .Some(ti) && timed_meta.index_of_opt(k) is .Some(mi) {
+            let (ms, n) = timed.values_view()[ti]
+            let (m, p) = timed_meta.values_view()[mi]
+            let lbs: Vec<(str, str)> = [("model", m.clone()), ("protocol", p.clone())]
+            out.push(prom_line("kiro_lb_request_latency_seconds_sum", lbs.view_of(), ms.to_f64() / 1000.0))
+            out.push(prom_line("kiro_lb_request_latency_seconds_count", lbs.view_of(), n.to_f64()))
+        }
+    }
+
+    // 3. kiro_lb_tokens_total, kiro_lb_key_requests_total, kiro_lb_generation_seconds_total,
+    //    kiro_lb_timed_output_tokens_total from key_model_usage (re-aggregated after clamp)
+    let key_totals = std.Map.new<str, (i64, i64, i64)>()
+    let key_meta = std.Map.new<str, (str, str)>()
+    let gen_ms_by_model = std.Map.new<str, i64>()
+    let timed_out_by_model = std.Map.new<str, i64>()
+    if app.store.query(
+        "SELECT key_id, model, prompt_tokens, completion_tokens, requests, generation_ms, timed_completion_tokens FROM key_model_usage",
+        empty.view_of(),
+    ) is .Ok(rows) {
+        for r in rows {
+            let kid = r.get_str(0u64) ?? kiro_pool.ROOT_KEY_ID
+            let m = prom_clamp_model(r.get_str(1u64), known)
+            let pt = r.get_i64(2u64) ?? 0i64
+            let ct = r.get_i64(3u64) ?? 0i64
+            let reqs = r.get_i64(4u64) ?? 0i64
+            let gms = r.get_i64(5u64) ?? 0i64
+            let tct = r.get_i64(6u64) ?? 0i64
+            let key = "$kid\x1f$m"
+            key_meta.insert(key.clone(), (kid, m.clone()))
+            prom_map_add_triple(mut key_totals, key, pt, ct, reqs)
+            prom_map_add_i64(mut gen_ms_by_model, m.clone(), gms)
+            prom_map_add_i64(mut timed_out_by_model, m, tct)
+        }
+    }
+    for k in prom_sorted_keys_triple(key_totals) {
+        if key_totals.index_of_opt(k.clone()) is .Some(ti) && key_meta.index_of_opt(k) is .Some(mi) {
+            let (pt, ct, reqs) = key_totals.values_view()[ti]
+            let (kid, m) = key_meta.values_view()[mi]
+            let kname = match key_names.index_of_opt(kid.clone()) {
+                .Some(idx) => key_names.values_view()[idx].clone(),
+                .None => kid.clone(),
+            }
+            let in_lbs: Vec<(str, str)> = [
+                ("key_id", kid.clone()),
+                ("key_name", kname.clone()),
+                ("model", m.clone()),
+                ("direction", "input"),
+            ]
+            let out_lbs: Vec<(str, str)> = [
+                ("key_id", kid.clone()),
+                ("key_name", kname.clone()),
+                ("model", m.clone()),
+                ("direction", "output"),
+            ]
+            let req_lbs: Vec<(str, str)> = [
+                ("key_id", kid.clone()),
+                ("key_name", kname.clone()),
+                ("model", m.clone()),
+            ]
+            out.push(prom_line("kiro_lb_tokens_total", in_lbs.view_of(), pt.to_f64()))
+            out.push(prom_line("kiro_lb_tokens_total", out_lbs.view_of(), ct.to_f64()))
+            out.push(prom_line("kiro_lb_key_requests_total", req_lbs.view_of(), reqs.to_f64()))
+        }
+    }
+    for m in prom_sorted_keys_i64(gen_ms_by_model) {
+        let gms = match gen_ms_by_model.index_of_opt(m.clone()) {
+            .Some(idx) => gen_ms_by_model.values_view()[idx],
+            .None => 0i64,
+        }
+        let tct = match timed_out_by_model.index_of_opt(m.clone()) {
+            .Some(idx) => timed_out_by_model.values_view()[idx],
+            .None => 0i64,
+        }
+        let lbs: Vec<(str, str)> = [("model", m.clone())]
+        out.push(prom_line("kiro_lb_generation_seconds_total", lbs.view_of(), gms.to_f64() / 1000.0))
+        out.push(prom_line("kiro_lb_timed_output_tokens_total", lbs.view_of(), tct.to_f64()))
+    }
+
+    // 4. kiro_lb_account_tokens_total and kiro_lb_account_model_requests_total from account_model_usage
+    let acct_totals = std.Map.new<str, (i64, i64, i64)>()
+    let acct_meta = std.Map.new<str, (str, str)>()
+    if app.store.query(
+        "SELECT account_id, model, SUM(prompt_tokens), SUM(completion_tokens), SUM(requests) FROM account_model_usage GROUP BY account_id, model",
+        empty.view_of(),
+    ) is .Ok(rows) {
+        for r in rows {
+            let aid = r.get_str(0u64) ?? kiro_pool.UNKNOWN_ACCOUNT_ID
+            let label = if aid == kiro_pool.UNKNOWN_ACCOUNT_ID {
+                aid.clone()
+            } else {
+                kiro_pool.account_label(aid)
+            }
+            let m = prom_clamp_model(r.get_str(1u64), known)
+            let pt = r.get_i64(2u64) ?? 0i64
+            let ct = r.get_i64(3u64) ?? 0i64
+            let reqs = r.get_i64(4u64) ?? 0i64
+            let key = "$label\x1f$m"
+            acct_meta.insert(key.clone(), (label, m))
+            prom_map_add_triple(mut acct_totals, key, pt, ct, reqs)
+        }
+    }
+    for k in prom_sorted_keys_triple(acct_totals) {
+        if acct_totals.index_of_opt(k.clone()) is .Some(ti) && acct_meta.index_of_opt(k) is .Some(mi) {
+            let (pt, ct, reqs) = acct_totals.values_view()[ti]
+            let (a, m) = acct_meta.values_view()[mi]
+            let in_lbs: Vec<(str, str)> = [("account", a.clone()), ("model", m.clone()), ("direction", "input")]
+            let out_lbs: Vec<(str, str)> = [("account", a.clone()), ("model", m.clone()), ("direction", "output")]
+            let req_lbs: Vec<(str, str)> = [("account", a.clone()), ("model", m.clone())]
+            out.push(prom_line("kiro_lb_account_tokens_total", in_lbs.view_of(), pt.to_f64()))
+            out.push(prom_line("kiro_lb_account_tokens_total", out_lbs.view_of(), ct.to_f64()))
+            out.push(prom_line("kiro_lb_account_model_requests_total", req_lbs.view_of(), reqs.to_f64()))
+        }
+    }
+
+    // 5. Pool routing states (all 8 states) and per-account runtime + cached quota gauges
+    let routing_states: Vec<str> = [
+        "available",
+        "uninitialized",
+        "cooling_down",
+        "rate_limited",
+        "quota_exhausted",
+        "quota_depleted",
+        "suspended",
+        "auth_dead",
+    ]
+    let state_counts = std.Map.new<str, i64>()
+    for rs in routing_states {
+        state_counts.insert(rs.clone(), 0i64)
+    }
+
+    let account_lines = Vec.new<str>()
+    let ids = app.pool.account_ids()
+    for id in ids {
+        if app.pool.account_state(id.clone()) is .Some(st) {
+            let h_opt = app.pool.get(id.clone())
+            let has_auth = match move h_opt {
+                .Some(h) => {
+                    let ok = h.auth.is_some()
+                    h.release()
+                    ok
+                },
+                .None => false,
+            }
+            let (rstate, eligible) = kiro_pool.routing_state(st.clone(), has_auth, now, app.cfg.clone())
+            prom_map_add_i64(mut state_counts, rstate, 1i64)
+            let label = kiro_pool.account_label(id.clone())
+
+            let succ_lbs: Vec<(str, str)> = [("account", label.clone()), ("outcome", "success")]
+            let fail_lbs: Vec<(str, str)> = [("account", label.clone()), ("outcome", "failure")]
+            let acct_lbs: Vec<(str, str)> = [("account", label.clone())]
+            account_lines.push(prom_line("kiro_lb_account_requests_total", succ_lbs.view_of(), st.stats.success.to_f64()))
+            account_lines.push(prom_line("kiro_lb_account_requests_total", fail_lbs.view_of(), st.stats.failed.to_f64()))
+            account_lines.push(prom_line("kiro_lb_account_failures", acct_lbs.view_of(), st.failures.to_f64()))
+            account_lines.push(prom_line("kiro_lb_account_eligible_in_seconds", acct_lbs.view_of(), eligible.to_f64()))
+
+            let usage = kiro_pool.cached_usage(app.store, id)
+            if kiro_core.json_get_f64(usage.clone(), "currentUsage") is .Some(v) {
+                account_lines.push(prom_line("kiro_lb_account_quota_used", acct_lbs.view_of(), v))
+            }
+            if kiro_core.json_get_f64(usage.clone(), "usageLimit") is .Some(v) {
+                account_lines.push(prom_line("kiro_lb_account_quota_limit", acct_lbs.view_of(), v))
+            }
+            if kiro_core.json_get_f64(usage.clone(), "usagePercent") is .Some(v) {
+                account_lines.push(prom_line("kiro_lb_account_quota_percent", acct_lbs.view_of(), v))
+            }
+            if kiro_core.json_get_f64(usage, "daysUntilReset") is .Some(days) {
+                account_lines.push(prom_line("kiro_lb_account_quota_reset_seconds", acct_lbs.view_of(), days * 86400.0))
+            }
+        }
+    }
+
+    for rs in routing_states {
+        let cnt = match state_counts.index_of_opt(rs.clone()) {
+            .Some(idx) => state_counts.values_view()[idx],
+            .None => 0i64,
+        }
+        let lbs: Vec<(str, str)> = [("state", rs.clone())]
+        out.push(prom_line("kiro_lb_accounts", lbs.view_of(), cnt.to_f64()))
+    }
+    for ln in account_lines {
+        out.push(ln.clone())
+    }
+
+    let body = ""
+    for ln in out {
+        body.push(ln)
+        body.push("\n")
+    }
+    body
+}
+
+/// `GET /metrics`
+pub fn handle_metrics(app: AppState, req: http.Request) -> http.Response needs { kiro_crypto.Native, kiro_sqlite.Native, std.sys.Clock } {
+    if !metrics_authorized(app, req) {
+        return detail_response(401u16, "Invalid or missing API Key")
+            .with_header("WWW-Authenticate", "Bearer")
+    }
+    let body = render_metrics(app)
+    http.Response.text(200u16, body)
+        .with_content_type(METRICS_CONTENT_TYPE)
+}
+
+// ----- Unit Tests ---------------------------------------------------------------------------
+
+test "metrics_formatting_and_clamping" {
+    assert(prom_number(0.0) == "0")
+    assert(prom_number(42.0) == "42")
+    assert(prom_number(1.5) == "1.5")
+    assert(prom_number(0.001) == "0.001")
+    assert(prom_escape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd")
+    assert(prom_protocol("/v1/chat/completions") == "openai")
+    assert(prom_protocol("/v1/responses") == "openai")
+    assert(prom_protocol("/v1/messages") == "anthropic")
+    assert(prom_protocol("/v1/other") == "other")
+    assert(prom_status_class(200i64) == "2xx")
+    assert(prom_status_class(0i64) == "unknown")
+
+    let known = std.Map.new<str, bool>()
+    known.insert("claude-sonnet-4.6", true)
+    known.insert("auto-kiro", true)
+    assert(prom_clamp_model(.None, known) == "unknown")
+    assert(prom_clamp_model(.Some(""), known) == "unknown")
+    assert(prom_clamp_model(.Some("claude-sonnet-4.6"), known) == "claude-sonnet-4.6")
+    assert(prom_clamp_model(.Some("claude-sonnet-4-6"), known) == "claude-sonnet-4.6")
+    assert(prom_clamp_model(.Some("evil-unbounded-label"), known) == "other")
+}

@@ -1,0 +1,339 @@
+/// Claude Code tool description shortening and Write/Edit tool hint (`src/prompt_filter.rs`).
+/// Shortening never removes a tool or touches a schema, and never mutates the system prompt.
+namespace kiro_core
+
+pub const WRITE_HINT: str =
+    "Long responses can be cut off before they finish, and a tool call that is cut off is lost entirely. Keep each call small: write a large file in parts of up to about 500 lines."
+
+pub const SHORTENED_MARKER: str = "\n\n(…)"
+
+priv const CLAUDE_CODE_MIN_LENGTH: u64 = 1500u64
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ShortenStats {
+    pub tools_seen: u64 = 0u64,
+    pub tools_shortened: u64 = 0u64,
+    pub bytes_before: u64 = 0u64,
+    pub bytes_after: u64 = 0u64,
+}
+
+pub fn ShortenStats.as_json(s: ShortenStats) -> std.json.Value {
+    let obj = json_empty_obj()
+    json_obj_set(mut obj, "toolsSeen", json_u64(s.tools_seen))
+    json_obj_set(mut obj, "toolsShortened", json_u64(s.tools_shortened))
+    json_obj_set(mut obj, "bytesBefore", json_u64(s.bytes_before))
+    json_obj_set(mut obj, "bytesAfter", json_u64(s.bytes_after))
+    obj
+}
+
+pub struct PromptFilterTracker {
+    priv inner: std.sync.Shared<std.sync.Mutex<Option<ShortenStats>>>,
+}
+
+pub fn PromptFilterTracker.new() -> PromptFilterTracker {
+    PromptFilterTracker {
+        inner: std.sync.Shared.new_mutex<Option<ShortenStats>>(.None),
+    }
+}
+
+pub fn PromptFilterTracker.share(t: PromptFilterTracker) -> PromptFilterTracker {
+    PromptFilterTracker {
+        inner: std.sync.Shared.share<std.sync.Mutex<Option<ShortenStats>>>(t.inner),
+    }
+}
+
+pub fn PromptFilterTracker.release(move t: PromptFilterTracker) {
+    let PromptFilterTracker { inner } = move t
+    std.sync.Shared.release_mutex<Option<ShortenStats>>(move inner)
+}
+
+pub fn PromptFilterTracker.record(t: PromptFilterTracker, stats: ShortenStats) {
+    std.sync.Shared.with_mutex<Option<ShortenStats>, ()>(t.inner, |mut cur| {
+        cur = .Some(stats)
+    })
+}
+
+pub fn PromptFilterTracker.last_stats_json(t: PromptFilterTracker) -> std.json.Value {
+    let opt = std.sync.Shared.with_mutex<Option<ShortenStats>, Option<ShortenStats>>(t.inner, |mut cur| {
+        cur
+    })
+    let obj = json_empty_obj()
+    match opt {
+        .Some(s) => json_obj_set(mut obj, "lastShorten", s.as_json()),
+        .None => json_obj_set(mut obj, "lastShorten", json_null()),
+    }
+    obj
+}
+
+/// Counts Unicode scalar values in UTF-8 string `s`.
+priv fn pf_char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..s.len() {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Takes the first `max_chars` Unicode scalar values of UTF-8 string `s`.
+priv fn pf_take_chars(s: str, max_chars: u64) -> str {
+    let chars: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            if chars >= max_chars { break }
+            chars += 1u64
+        }
+        i += 1u64
+    }
+    s[0u64..i].clone()
+}
+
+/// Finds last byte offset of `needle` inside `hay`, or `.None`.
+priv fn pf_rfind_substr(hay: str, needle: str) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 || nn > hn { return .None }
+    let i = hn - nn
+    loop {
+        let matched = true
+        for j in 0u64..nn {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return .Some(i) }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .None
+}
+
+pub fn with_write_hint(name: str, description: Option<str>) -> Option<str> {
+    if name != "Write" && name != "Edit" && name != "MultiEdit" && name != "NotebookEdit" {
+        return description.clone()
+    }
+    match description {
+        .Some(d) if !d.is_empty() => .Some("$d\n\n$WRITE_HINT"),
+        _ => .Some(WRITE_HINT.clone()),
+    }
+}
+
+pub fn is_claude_code_prompt(text: str) -> bool {
+    if pf_char_count(text.clone()) < CLAUDE_CODE_MIN_LENGTH {
+        return false
+    }
+    let lowered = to_ascii_lower(text)
+    let hits: u64 = 0u64
+    if str_contains(lowered.clone(), "you are an interactive agent that helps users with software engineering tasks") { hits += 1u64 }
+    if str_contains(lowered.clone(), "you are claude code") { hits += 1u64 }
+    if str_contains(lowered.clone(), "anthropic's official cli") { hits += 1u64 }
+    if str_contains(lowered.clone(), "# tone and style") { hits += 1u64 }
+    if str_contains(lowered.clone(), "# doing tasks") { hits += 1u64 }
+    if str_contains(lowered.clone(), "# using your tools") { hits += 1u64 }
+    if str_contains(lowered.clone(), "# delivering work") { hits += 1u64 }
+    if str_contains(lowered, "# harness") { hits += 1u64 }
+    hits >= 2u64
+}
+
+priv fn clip_sentence(text: str, limit: u64) -> str {
+    if pf_char_count(text.clone()) <= limit {
+        return text.clone()
+    }
+    let cut = pf_take_chars(text, limit)
+    match pf_rfind_substr(cut.clone(), ". ") {
+        .Some(i) if i > limit / 3u64 => cut[0u64..(i + 1u64)].clone(),
+        _ => cut,
+    }
+}
+
+priv fn pf_first_paragraph(description: str) -> str {
+    let pos: u64 = 0u64
+    let n = description.len()
+    while pos <= n {
+        match find_substr(description.clone(), "\n\n", pos) {
+            .Some(idx) => {
+                let p = str_trim(description[pos..idx].clone())
+                if !p.is_empty() { return p }
+                pos = idx + 2u64
+            },
+            .None => {
+                let p = str_trim(description[pos..n].clone())
+                if !p.is_empty() { return p }
+                break
+            },
+        }
+    }
+    ""
+}
+
+/// Keeps the lead paragraph and every short line that names a required parameter
+/// or hard rule (`- IMPORTANT`, `IMPORTANT:`, `NEVER`), cut at the last sentence
+/// boundary under `limit`, followed by `\n\n(…)`. Exact port of `src/prompt_filter.rs`.
+pub fn shorten_description(description: str, required: [str], limit: u64) -> Option<str> {
+    let orig_chars = pf_char_count(description.clone())
+    if orig_chars <= limit {
+        return .None
+    }
+    let lead = pf_first_paragraph(description.clone())
+    let kept = clip_sentence(lead, limit)
+    let lines = str_split_byte(description.clone(), '\n')
+    for line in lines {
+        let trimmed = str_trim(line)
+        if trimmed.is_empty() || str_contains(kept.clone(), trimmed.clone()) || pf_char_count(trimmed.clone()) > 240u64 {
+            continue
+        }
+        let mentions_required = false
+        for i in 0u64..required.len() {
+            let r = required[i]
+            if str_contains(trimmed.clone(), "`$r`") || strip_prefix(trimmed.clone(), "- $r") is .Some(_) {
+                mentions_required = true
+                break
+            }
+        }
+        let is_hard_rule = strip_prefix(trimmed.clone(), "- IMPORTANT") is .Some(_)
+            || strip_prefix(trimmed.clone(), "IMPORTANT:") is .Some(_)
+            || strip_prefix(trimmed.clone(), "NEVER") is .Some(_)
+        if (mentions_required || is_hard_rule)
+            && pf_char_count(kept.clone()) + pf_char_count(trimmed.clone()) + 1u64 < limit
+        {
+            kept = "$kept\n$trimmed"
+        }
+    }
+    kept = "$kept$SHORTENED_MARKER"
+    if pf_char_count(kept.clone()) < orig_chars {
+        .Some(kept)
+    } else {
+        .None
+    }
+}
+
+/// Backwards-compatible wrapper over `shorten_description` for callers passing
+/// `(name, desc, threshold, enabled)`.
+pub fn shorten_tool_description(
+    _name: str,
+    desc: str,
+    threshold: u64,
+    enabled: bool,
+    required: [str] = [],
+) -> str {
+    if !enabled || threshold == 0u64 {
+        return desc.clone()
+    }
+    shorten_description(desc.clone(), required, threshold) ?? desc
+}
+
+/// Legacy compatibility no-op: Write/Edit guidance is attached to tool descriptions
+/// via `with_write_hint`, never by mutating the system prompt.
+pub fn maybe_append_write_hint(system_prompt: str, _has_write_or_edit: bool, _enabled: bool) -> str {
+    system_prompt.clone()
+}
+
+// ----- Core unit tests ------------------------------------------------------------------
+
+test "model normalization, public ids, and cache parity" {
+    assert normalize_model_name("claude-haiku-4-5-20251001") == "claude-haiku-4.5"
+    assert normalize_model_name("claude-sonnet-4-5") == "claude-sonnet-4.5"
+    assert normalize_model_name("claude-sonnet-4-5-latest") == "claude-sonnet-4.5"
+    assert normalize_model_name("claude-sonnet-4") == "claude-sonnet-4"
+    assert normalize_model_name("claude-sonnet-4-20250514") == "claude-sonnet-4"
+    assert normalize_model_name("claude-opus-5-5[1m]") == "claude-opus-5.5"
+    assert normalize_model_name("Claude-Opus-5.5[1M]") == "Claude-Opus-5.5"
+    assert normalize_model_name("claude-opus-4-10[200k]") == "claude-opus-4.10"
+    assert normalize_model_name("claude-10-1-sonnet") == "claude-10.1-sonnet"
+    assert normalize_model_name("CLAUDE-3-7-SONNET-20250219") == "claude-3.7-sonnet"
+    assert normalize_model_name("claude-4.5-opus-high") == "claude-opus-4.5"
+    assert normalize_model_name("claude-4.10-sonnet-thinking") == "claude-sonnet-4.10"
+    assert get_model_id_for_kiro("auto-kiro") == "auto"
+    assert public_model_id("claude-opus-4.6") == "claude-opus-4-6"
+    assert public_model_id("claude-opus-4.10") == "claude-opus-4-10"
+    assert public_model_id("claude-3.7-sonnet") == "claude-3-7-sonnet"
+    assert public_model_id("claude-10.1-opus") == "claude-10-1-opus"
+
+    let cache = ModelInfoCache.new()
+    cache.seed_fallback(100u64)
+    assert cache.is_valid_model("claude-sonnet-4.5")
+    assert cache.support("claude-sonnet-4.5") == ModelSupport.Unknown
+    assert cache.available_models().is_empty()
+
+    cache.record_supported("old-obs")
+    let rev = cache.refresh_revision()
+    cache.record_supported("omitted-model")
+    let entries = Vec.new<std.json.Value>()
+    let e1 = json_empty_obj()
+    json_obj_set(mut e1, "modelId", json_str("z-model"))
+    entries.push(move e1)
+    let e2 = json_empty_obj()
+    json_obj_set(mut e2, "modelId", json_str("a-model"))
+    entries.push(move e2)
+    cache.update_after_refresh(entries.clone(), rev, 200u64)
+    assert cache.support("old-obs") == ModelSupport.Unsupported
+    assert cache.support("omitted-model") == ModelSupport.Supported
+    let avail = cache.available_models()
+    assert avail.len() == 3u64
+    assert avail[0u64] == "a-model"
+    assert avail[1u64] == "omitted-model"
+    assert avail[2u64] == "z-model"
+    cache.update(entries, 300u64)
+    assert cache.support("omitted-model") == ModelSupport.Unsupported
+    cache.release()
+}
+
+test "error classification, suspension, and dashboard_link parity" {
+    assert is_context_overflow_reason(.Some("CONTENT_LENGTH_EXCEEDS_THRESHOLD"))
+    assert is_context_overflow_reason(.Some("PROMPT_TOO_LONG"))
+    assert !is_context_overflow_reason(.Some("INPUT_TOO_LONG"))
+
+    assert classify_error(400u16, .Some("CONTENT_LENGTH_EXCEEDS_THRESHOLD")) == ErrorType.Fatal
+    assert classify_error(400u16, .Some("INVALID_MODEL_ID")) == ErrorType.Recoverable
+    assert classify_error(400u16, .Some("MONTHLY_REQUEST_COUNT")) == ErrorType.Recoverable
+    assert classify_error(402u16, .Some("MONTHLY_REQUEST_COUNT")) == ErrorType.Recoverable
+    assert classify_error(429u16, .Some("USER_REQUEST_RATE_EXCEEDED")) == ErrorType.Recoverable
+    assert classify_error(403u16, .Some("CONSENT_REQUIRED")) == ErrorType.Recoverable
+    assert classify_error(500u16, .None) == ErrorType.Fatal
+
+    assert is_suspension_error(403u16, .Some("We have locked your account."), .None)
+    assert is_suspension_error(403u16, .Some("We locked it as a precaution."), .None)
+    assert is_suspension_error(403u16, .None, .Some("TEMPORARILY_SUSPENDED"))
+    assert looks_leaky("error sending request for url")
+    assert looks_leaky("already tried 2 accounts")
+
+    assert dashboard_link("https://hub.example/dashboard/#accounts") == .Some("https://hub.example/dashboard/#accounts")
+    assert dashboard_link("https://hub.example/@user/#@frag") == .Some("https://hub.example/@user/#@frag")
+    assert dashboard_link(" https://hub.example ") == .Some("https://hub.example/")
+    assert dashboard_link("https://user:pass@hub.example/") is .None
+    assert dashboard_link("https://hub.example:99999/") is .None
+    assert dashboard_link("https://hub example/") is .None
+    assert dashboard_link("https://hub.example/?token=secret") is .None
+
+    assert validate_region("us-east-1")
+    assert validate_region("us-gov-west-1")
+    assert !validate_region("us-east-0")
+    assert !validate_region("bad")
+}
+
+test "prompt filter, utils headers, and payload guard parity" {
+    let wh = with_write_hint("Write", .Some("Writes a file."))
+    assert wh == .Some("Writes a file.\n\n$WRITE_HINT")
+    assert with_write_hint("Read", .Some("Reads a file.")) == .Some("Reads a file.")
+    assert maybe_append_write_hint("sys", true, true) == "sys"
+    assert shorten_description("Reads a file.", [], 1200u64) is .None
+
+    let ua = cli_user_agent(RUNTIME_API)
+    assert str_contains(ua, "api/codewhispererstreaming/0.1.19636")
+    assert str_contains(ua, "lang/rust/1.94.1")
+    assert str_contains(ua, "app/AmazonQ-For-CLI")
+    assert str_contains(cli_short_user_agent(RUNTIME_API), "m/F ")
+    assert str_contains(cli_short_user_agent(CONTROL_PLANE_API), "m/F,C ")
+
+    let v = std.json.Value.parse("{\"a\":1,\"b\":[1.5,\"한\"]}")?
+    assert pyjson_dumps(v) == "{\"a\": 1, \"b\": [1.5, \"\\ud55c\"]}"
+    assert estimate_image_tokens("not-an-image") == IMAGE_TOKEN_FALLBACK
+    assert estimate_image_tokens("") == IMAGE_TOKEN_FALLBACK
+    provide { kiro_tiktoken.Native } {
+        assert count_tokens_raw("hello world", TokenEncoding.Cl100k) == 2u64
+    }
+}

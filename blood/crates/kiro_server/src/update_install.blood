@@ -1,0 +1,901 @@
+/// Verified in-place binary updater (`src/update_install.rs`, `src/updates.rs`, `src/main.rs`).
+///
+/// Downloads GitHub release `SHA256SUMS` and platform asset over the audited OpenSSL
+/// `kiro_pool.HttpPool` (streaming large assets directly to disk via `send_request_streaming`,
+/// following HTTPS redirects safely), verifies SHA-256 in constant time via `kiro_crypto`,
+/// extracts `.tar.gz` archives using `std.compress.gzip.decompress` + a strict POSIX/USTAR tar
+/// reader, smoke-tests the candidate with `--version` under a 5-second timeout requiring exact
+/// stdout `"kirolb <version>\n"`, backs up the current executable, atomically replaces it with
+/// rollback on failure, and supports post-drain `exec_replace` restart.
+namespace kiro_server
+
+pub const RELEASE_DOWNLOAD_BASE: str = "https://github.com/minpeter/kiro-lb/releases/download"
+pub const UPDATE_MAX_CHECKSUMS: u64 = 1_048_576u64
+pub const UPDATE_MAX_ASSET: u64 = 268_435_456u64
+pub const UPDATE_MAX_EXECUTABLE: u64 = 268_435_456u64
+pub const UPDATE_NETWORK_TIMEOUT_MS: i32 = 60_000i32
+pub const UPDATE_SMOKE_TIMEOUT_NS: u64 = 5_000_000_000u64
+pub const UPDATE_MAX_REDIRECTS: u64 = 5u64
+
+// ----- Platform Asset Selection & Tag Validation --------------------------------------------
+
+/// Maps `(os, arch, target)` to the published GitHub release asset filename.
+pub fn release_asset_name_for(os: str, arch: str, target: str = "") -> Option<str> {
+    if os == "windows" && arch == "x86_64" { return .Some("kirolb-windows-x64.exe") }
+    if os == "windows" && arch == "aarch64" { return .Some("kirolb-windows-arm64.exe") }
+    if os == "linux" && arch == "x86_64" { return .Some("kirolb-linux-x64.tar.gz") }
+    if os == "linux" && arch == "aarch64" { return .Some("kirolb-linux-arm64.tar.gz") }
+    if os == "linux" && (arch == "arm" || arch == "armv7" || arch == "armv7l") {
+        if arch == "armv7" || arch == "armv7l"
+            || target == "armv7-unknown-linux-musleabihf"
+            || target == "armv7-unknown-linux-gnueabihf"
+        {
+            return .Some("kirolb-linux-armv7.tar.gz")
+        }
+        if target == "arm-unknown-linux-musleabihf" || target == "arm-unknown-linux-gnueabihf" {
+            return .Some("kirolb-linux-armv6.tar.gz")
+        }
+    }
+    if os == "linux" && (arch == "armv6" || arch == "armv6l") {
+        return .Some("kirolb-linux-armv6.tar.gz")
+    }
+    .None
+}
+
+/// Returns the release asset filename for the current host OS and CPU architecture.
+pub fn current_release_asset_name() -> Option<str> {
+    let os = if std.os.linux() {
+        "linux"
+    } else if std.os.windows() {
+        "windows"
+    } else if std.os.macos() {
+        "macos"
+    } else {
+        "unknown"
+    }
+    let arch = match std.os.host_cpu() {
+        std.os.CpuArch.X86_64 => "x86_64",
+        std.os.CpuArch.Aarch64 => "aarch64",
+    }
+    release_asset_name_for(os, arch, "")
+}
+
+/// Detects whether in-place self-updates must be disabled in this deployment environment.
+/// Returns ONLY the exact frontend i18n enum strings (`info.installDisabled.<reason>`):
+/// `"container" | "managed" | "unsupported" | "development"` (or `.None`).
+pub fn detect_install_disabled_reason() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let container_env = (std.sys.Env.var("KIRO_LB_CONTAINER") ?? "") == "1"
+    let in_docker: bool = if std.os.linux() {
+        try { std.sys.Fs.exists("/.dockerenv")? } catch { _ => false }
+    } else {
+        false
+    }
+    let in_podman: bool = if std.os.linux() {
+        try { std.sys.Fs.exists("/run/.containerenv")? } catch { _ => false }
+    } else {
+        false
+    }
+    if container_env || in_docker || in_podman {
+        return .Some("container")
+    }
+    if std.sys.Env.var("KIRO_SLOT") is .Some(slot) && !kiro_core.str_trim(slot).is_empty() {
+        return .Some("managed")
+    }
+    if std.sys.Env.var("KIROLB_DISABLE_SELF_UPDATE") is .Some(v) {
+        let low = kiro_core.to_ascii_lower(kiro_core.str_trim(v))
+        if low == "1" || low == "true" || low == "yes" {
+            return .Some("managed")
+        }
+    }
+    if current_release_asset_name().is_none() {
+        return .Some("unsupported")
+    }
+    if (std.sys.Env.var("KIRO_LB_DEVELOPMENT") ?? "") == "1" {
+        return .Some("development")
+    }
+    let exe_ok: bool = try {
+        let p = std.sys.Process.self_path()?
+        !p.is_empty()
+    } catch {
+        _ => false
+    }
+    if !exe_ok {
+        return .Some("unsupported")
+    }
+    .None
+}
+
+/// Validates a strict release tag of the form `vMAJOR.MINOR.PATCH` (no prerelease or build suffix)
+/// and returns the bare `MAJOR.MINOR.PATCH` version string.
+pub fn valid_release_tag(tag: str) -> Result<str, str> {
+    let bare = match kiro_core.strip_prefix(tag.clone(), "v") {
+        .Some(rest) => rest,
+        .None => return .Err("release tag must have the form vX.Y.Z"),
+    }
+    let sv = match parse_semver(bare.clone(), false) {
+        .Some(v) => v,
+        .None => return .Err("release tag must have the form vX.Y.Z"),
+    }
+    let canonical = "${sv.major}.${sv.minor}.${sv.patch}"
+    if !sv.pre.is_empty() || sv.build.is_some() || tag != "v$canonical" {
+        return .Err("release tag must be a stable vX.Y.Z tag")
+    }
+    .Ok(canonical)
+}
+
+// ----- Checksum Parsing & Constant-Time Verification ----------------------------------------
+
+/// Parses a `SHA256SUMS` file and returns the lowercase 64-char hex digest for `asset`.
+/// Rejects invalid UTF-8, duplicate entries for `asset`, malformed hex digests, or missing entries.
+pub fn parse_sha256sums_for(contents: [u8], asset: str) -> Result<str, str> {
+    let text = match try std.bytes.to_str(contents) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("SHA256SUMS is not valid UTF-8"),
+    }
+    let found: Option<str> = .None
+    let lines = kiro_core.str_split_byte(text, '\n')
+    for raw_line in lines {
+        let line = kiro_core.str_trim(raw_line)
+        if line.is_empty() { continue }
+        let sp: Option<u64> = .None
+        for i in 0u64..line.len() {
+            let b = line.byte(i)
+            if b == ' ' || b == '\t' {
+                sp = .Some(i)
+                break
+            }
+        }
+        let split_at = match sp {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let digest = kiro_core.to_ascii_lower(line[0u64..split_at].clone())
+        let rest = kiro_core.str_trim(line[(split_at + 1u64)..line.len()].clone())
+        if kiro_core.strip_prefix(rest.clone(), "*") is .Some(r) {
+            rest = r
+        }
+        if kiro_core.strip_prefix(rest.clone(), "./") is .Some(r) {
+            rest = r
+        }
+        if rest != asset { continue }
+        if digest.len() != 64u64 {
+            return .Err("invalid SHA-256 digest length for $asset in SHA256SUMS")
+        }
+        for i in 0u64..64u64 {
+            if !kiro_core.is_ascii_hexdigit(digest.byte(i)) {
+                return .Err("invalid SHA-256 hex digit for $asset in SHA256SUMS")
+            }
+        }
+        if found.is_some() {
+            return .Err("duplicate SHA256SUMS entry for $asset")
+        }
+        found = .Some(digest)
+    }
+    match found {
+        .Some(d) => .Ok(d),
+        .None => .Err("SHA256SUMS does not contain an entry for $asset"),
+    }
+}
+
+/// Verifies `actual_hex` against `expected_hex` in constant time using `kiro_crypto.ct_eq_str`.
+pub fn verify_sha256_hex(actual_hex: str, expected_hex: str, asset: str) -> Result<(), str> needs { kiro_crypto.Native } {
+    let a = kiro_core.to_ascii_lower(kiro_core.str_trim(actual_hex))
+    let e = kiro_core.to_ascii_lower(kiro_core.str_trim(expected_hex))
+    if a.len() == 64u64 && e.len() == 64u64 && kiro_crypto.ct_eq_str(a, e) {
+        .Ok(())
+    } else {
+        .Err("checksum mismatch for $asset")
+    }
+}
+
+// ----- Strict POSIX/USTAR Tar + Gzip Extraction ---------------------------------------------
+
+priv fn tar_cstr_slice(block: [u8], off: u64, len: u64) -> str {
+    let end = off
+    let limit = off + len
+    while end < limit && block[end] != 0u8 {
+        end += 1u64
+    }
+    let out = Vec.with_capacity<u8>(end - off)
+    let i = off
+    while i < end {
+        out.push(block[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move out))
+}
+
+priv fn tar_parse_octal(block: [u8], off: u64, len: u64) -> Result<u64, str> {
+    let raw = kiro_core.str_trim(tar_cstr_slice(block, off, len))
+    if raw.is_empty() { return .Ok(0u64) }
+    let val: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '7' {
+            return .Err("invalid octal digit in tar header")
+        }
+        val = (val << 3u64) | (b - '0').to_u64()
+    }
+    .Ok(val)
+}
+
+priv fn tar_is_zero_block(data: [u8], off: u64) -> bool {
+    for i in 0u64..512u64 {
+        if data[off + i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn tar_verify_header_checksum(data: [u8], off: u64) -> Result<(), str> {
+    let stored = match tar_parse_octal(data, off + 148u64, 8u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let sum: u64 = 0u64
+    for i in 0u64..512u64 {
+        if i >= 148u64 && i < 156u64 {
+            sum += 32u64
+        } else {
+            sum += data[off + i].to_u64()
+        }
+    }
+    if sum != stored {
+        return .Err("corrupt tar header checksum")
+    }
+    .Ok(())
+}
+
+priv fn tar_normalize_entry_name(raw_name: str) -> Result<str, str> {
+    let s = raw_name.clone()
+    while kiro_core.strip_prefix(s.clone(), "./") is .Some(rest) {
+        s = rest
+    }
+    if s.is_empty() || s.byte(0u64) == '/' || kiro_core.str_contains(s.clone(), "\\") {
+        return .Err("unsafe tar entry path '$raw_name'")
+    }
+    let parts = kiro_core.str_split_byte(s.clone(), '/')
+    for p in parts {
+        if p == ".." {
+            return .Err("path traversal in tar entry '$raw_name'")
+        }
+    }
+    .Ok(s.clone())
+}
+
+/// Extracts `expected_name` from an uncompressed POSIX/USTAR tar buffer, rejecting symlinks,
+/// duplicate matches, or payloads exceeding `UPDATE_MAX_EXECUTABLE` (while ignoring unrelated
+/// entries without unpacking them).
+pub fn extract_tar_executable(tar_bytes: [u8], expected_name: str) -> Result<Vec<u8>, str> {
+    let total = tar_bytes.len()
+    let pos: u64 = 0u64
+    let matched: Option<Vec<u8>> = .None
+
+    while pos + 512u64 <= total {
+        if tar_is_zero_block(tar_bytes, pos) {
+            break
+        }
+        if tar_verify_header_checksum(tar_bytes, pos) is .Err(e) {
+            return .Err(e)
+        }
+        let name_field = tar_cstr_slice(tar_bytes, pos, 100u64)
+        let prefix_field = tar_cstr_slice(tar_bytes, pos + 345u64, 155u64)
+        let full_raw = if prefix_field.is_empty() { name_field } else { "$prefix_field/$name_field" }
+        let size = match tar_parse_octal(tar_bytes, pos + 124u64, 12u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let typeflag = tar_bytes[pos + 156u64]
+        let data_start = pos + 512u64
+        let padded_size = ((size + 511u64) / 512u64) * 512u64
+        if size > UPDATE_MAX_EXECUTABLE || data_start + size > total || data_start + padded_size > total {
+            return .Err("truncated or oversized tar entry")
+        }
+        // Only match exact expected_name; ignore unrelated traversal/PAX/directory entries without unpacking them.
+        if tar_normalize_entry_name(full_raw) is .Ok(norm_name) && norm_name == expected_name {
+            let is_regular = typeflag == 0u8 || typeflag == '0'
+            if !is_regular {
+                return .Err("update archive executable is not a regular file")
+            }
+            if matched.is_some() {
+                return .Err("update archive contains duplicate executable entries")
+            }
+            let out = Vec.with_capacity<u8>(size)
+            for i in 0u64..size {
+                out.push(tar_bytes[data_start + i])
+            }
+            matched = .Some(move out)
+        }
+        pos = data_start + padded_size
+    }
+
+    match move matched {
+        .Some(bytes) => .Ok(move bytes),
+        .None => .Err("update archive is missing its executable"),
+    }
+}
+
+/// Decompresses a `.tar.gz` release archive via `std.compress.gzip.decompress` and extracts `expected_name`.
+pub fn extract_tar_gz_executable(archive_bytes: [u8], expected_name: str) -> Result<Vec<u8>, str> {
+    let tar_bytes: Vec<u8> = try {
+        std.compress.gzip.decompress(archive_bytes, UPDATE_MAX_EXECUTABLE)?
+    } catch {
+        _ => return .Err("failed to decompress gzip release archive")
+    }
+    extract_tar_executable(tar_bytes.view_of(), expected_name)
+}
+
+// ----- HTTPS Redirect-Following Downloads over Audited HttpPool -----------------------------
+
+/// Downloads small metadata (e.g. `SHA256SUMS`) from an HTTPS release URL, following up to
+/// `UPDATE_MAX_REDIRECTS` HTTPS redirects.
+pub fn download_github_bytes(
+    http_pool: kiro_pool.HttpPool,
+    initial_url: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let url = initial_url.clone()
+    let hops: u64 = 0u64
+    while hops <= UPDATE_MAX_REDIRECTS {
+        let parsed = match kiro_pool.parse_url(url.clone()) {
+            .Ok(u) => u,
+            .Err(e) => return .Err("invalid download URL: $e"),
+        }
+        if !parsed.is_https() {
+            return .Err("refusing non-HTTPS update download URL")
+        }
+        let headers: Vec<kiro_core.HeaderPair> = [
+            kiro_core.HeaderPair { name: "User-Agent", value: "kiro-lb/$GATEWAY_VERSION" },
+            kiro_core.HeaderPair { name: "Accept", value: "*/*" },
+        ]
+        let req = kiro_pool.HttpRequest {
+            method: "GET",
+            url: url.clone(),
+            headers,
+            body: [],
+            connect_timeout_ms: UPDATE_NETWORK_TIMEOUT_MS,
+            read_timeout_ms: UPDATE_NETWORK_TIMEOUT_MS,
+            proxy_url: .None,
+        }
+        let (head, body) = match kiro_pool.send_request_buffered(http_pool, req, max_bytes) {
+            .Ok(r) => r,
+            .Err(e) => return .Err("download failed: $e"),
+        }
+        if head.status == 301u16 || head.status == 302u16 || head.status == 303u16
+            || head.status == 307u16 || head.status == 308u16
+        {
+            if hops == UPDATE_MAX_REDIRECTS {
+                return .Err("too many redirects while downloading update")
+            }
+            let loc = match head.header("location") {
+                .Some(l) if !kiro_core.str_trim(l).is_empty() => kiro_core.str_trim(l),
+                _ => return .Err("redirect response missing Location header"),
+            }
+            if kiro_core.strip_prefix(loc.clone(), "https://").is_none() {
+                return .Err("refusing non-HTTPS redirect target")
+            }
+            url = loc
+            hops += 1u64
+            continue
+        }
+        if head.status < 200u16 || head.status >= 300u16 {
+            return .Err("update download returned HTTP ${head.status}")
+        }
+        return .Ok(move body)
+    }
+    .Err("too many redirects while downloading update")
+}
+
+/// Streams a release asset over HTTPS directly to `dest_path` chunk-by-chunk using
+/// `kiro_pool.send_request_streaming`, enforcing `max_bytes` on both `Content-Length`
+/// and cumulative received bytes without buffering the entire download in RAM.
+pub fn download_github_to_file(
+    http_pool: kiro_pool.HttpPool,
+    initial_url: str,
+    dest_path: str,
+    max_bytes: u64,
+) -> Result<u64, str> needs { kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let url = initial_url.clone()
+    let hops: u64 = 0u64
+    while hops <= UPDATE_MAX_REDIRECTS {
+        let parsed = match kiro_pool.parse_url(url.clone()) {
+            .Ok(u) => u,
+            .Err(e) => return .Err("invalid download URL: $e"),
+        }
+        if !parsed.is_https() {
+            return .Err("refusing non-HTTPS update download URL")
+        }
+        let headers: Vec<kiro_core.HeaderPair> = [
+            kiro_core.HeaderPair { name: "User-Agent", value: "kiro-lb/$GATEWAY_VERSION" },
+            kiro_core.HeaderPair { name: "Accept", value: "*/*" },
+        ]
+        let req = kiro_pool.HttpRequest {
+            method: "GET",
+            url: url.clone(),
+            headers,
+            body: [],
+            connect_timeout_ms: UPDATE_NETWORK_TIMEOUT_MS,
+            read_timeout_ms: UPDATE_NETWORK_TIMEOUT_MS,
+            proxy_url: .None,
+        }
+        let pair = match kiro_pool.send_request_streaming(http_pool, req) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err("failed to download release asset: $e"),
+        }
+        let (head, stream) = move pair
+        if head.status == 301u16 || head.status == 302u16 || head.status == 303u16
+            || head.status == 307u16 || head.status == 308u16
+        {
+            kiro_pool.UpstreamStream.close(move stream)
+            if hops == UPDATE_MAX_REDIRECTS {
+                return .Err("too many redirects while downloading update")
+            }
+            let loc = match head.header("location") {
+                .Some(l) if !kiro_core.str_trim(l).is_empty() => kiro_core.str_trim(l),
+                _ => return .Err("redirect response missing Location header"),
+            }
+            if kiro_core.strip_prefix(loc.clone(), "https://").is_none() {
+                return .Err("refusing non-HTTPS redirect target")
+            }
+            url = loc
+            hops += 1u64
+            continue
+        }
+        if head.status < 200u16 || head.status >= 300u16 {
+            kiro_pool.UpstreamStream.close(move stream)
+            return .Err("update download returned HTTP ${head.status}")
+        }
+        if head.content_length is .Some(cl) && cl > max_bytes {
+            kiro_pool.UpstreamStream.close(move stream)
+            return .Err("release asset exceeds size limit")
+        }
+        let dest_os = std.path.OsPath.from_str(dest_path.clone())
+        let fd_res: Result<std.os.Fd, str> = try {
+            .Ok(std.sys.Fs.open_mode_os(dest_os, std.sys.OpenHow.ReadWriteCreateTrunc, 384u32)?)
+        } catch {
+            e => .Err("failed to create staged asset (${e.kind})")
+        }
+        let fd = match move fd_res {
+            .Ok(f) => move f,
+            .Err(e) => {
+                kiro_pool.UpstreamStream.close(move stream)
+                return .Err(e)
+            },
+        }
+        let total: u64 = 0u64
+        let stream_err: Option<str> = .None
+        loop {
+            match stream.read_chunk() {
+                .Ok(.Some(chunk)) => {
+                    let n = chunk.len()
+                    if total > max_bytes || n > max_bytes - total {
+                        stream_err = .Some("release asset exceeds size limit")
+                        break
+                    }
+                    total += n
+                    let wr: Result<(), str> = try {
+                        std.sys.Fs.write_all(fd, chunk.view_of())?
+                        .Ok(())
+                    } catch {
+                        e => .Err("failed to write staged asset (${e.kind})")
+                    }
+                    if wr is .Err(we) {
+                        stream_err = .Some(we)
+                        break
+                    }
+                },
+                .Ok(.None) => break,
+                .Err(re) => {
+                    stream_err = .Some("failed while downloading release asset: $re")
+                    break
+                },
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if stream_err is .Some(err_msg) {
+            kiro_pool.UpstreamStream.close(move stream)
+            let _ = try { std.sys.Fs.remove(dest_path)? } catch { _ => () }
+            return .Err(err_msg)
+        }
+        kiro_pool.UpstreamStream.finish(move stream, http_pool)
+        return .Ok(total)
+    }
+    .Err("too many redirects while downloading update")
+}
+
+// ----- Filesystem Staging, Smoke Test, Atomic Replace & Rollback ----------------------------
+
+/// Writes `bytes` to `target_path` atomically using a sibling temporary file with POSIX `mode`.
+pub fn atomic_write_mode(
+    target_path: str,
+    bytes: [u8],
+    mode: u32,
+) -> Result<(), str> needs { std.sys.Fs, kiro_crypto.Native } {
+    let suffix = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "stage" }
+    let tmp_path = "$target_path.tmp-$suffix"
+    let tmp_os = std.path.OsPath.from_str(tmp_path.clone())
+    let fd_res: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.ReadWriteCreateTrunc, mode)?)
+    } catch {
+        e => .Err("failed to create staged file $tmp_path (${e.kind})")
+    }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(e) => return .Err(e),
+    }
+    let write_res: Result<(), str> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        .Ok(())
+    } catch {
+        e => .Err("failed to write staged file $tmp_path (${e.kind})")
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        return .Err(e)
+    }
+    let rename_res: Result<(), str> = try {
+        std.sys.Fs.rename(tmp_path.clone(), target_path.clone())?
+        .Ok(())
+    } catch {
+        e => .Err("failed to move staged file into place (${e.kind})")
+    }
+    if rename_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        return .Err(e)
+    }
+    .Ok(())
+}
+
+/// Runs `<candidate_path> --version` with a strict 5-second timeout and verifies exit 0
+/// and exact stdout `"kirolb <expected_version>\n"` (matching `src/update_install.rs`).
+pub fn smoke_test_candidate(
+    candidate_path: str,
+    expected_version: str,
+) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(candidate_path.clone())
+    std.sys.arg(mut cmd, "--version")
+    cmd.timeout_ns = UPDATE_SMOKE_TIMEOUT_NS
+    let out_res: Result<std.sys.Output, str> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => .Err("failed to start staged executable (${e.kind})")
+    }
+    let out = match out_res {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    if out.timed_out {
+        return .Err("staged executable version check timed out")
+    }
+    let ok_code = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    let exact_lf = "kirolb $expected_version\n"
+    let exact_crlf = "kirolb $expected_version\r\n"
+    let stdout_ok = out.stdout == exact_lf || (std.os.windows() && out.stdout == exact_crlf)
+    if !ok_code || !stdout_ok {
+        return .Err("staged executable reported an unexpected version")
+    }
+    .Ok(())
+}
+
+/// Computes the backup path `<executable>.previous` alongside the executable.
+pub fn update_backup_path(executable: str) -> Result<str, str> {
+    if executable.is_empty() {
+        return .Err("executable path is empty")
+    }
+    .Ok("$executable.previous")
+}
+
+/// Restores the backed-up executable over the replaced executable if restart fails.
+pub fn restore_installed_update(installed: InstalledUpdateInfo) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(installed.backup.clone(), installed.executable.clone())?
+        .Ok(())
+    } catch {
+        e => .Err("failed to restore previous executable (${e.kind})")
+    }
+}
+
+/// Downloads (streamed to disk), checksum-verifies, extracts, smoke-tests, backs up,
+/// and atomically installs `tag` over `executable`.
+pub fn prepare_and_install_update(
+    http_pool: kiro_pool.HttpPool,
+    executable: str,
+    tag: str,
+) -> Result<InstalledUpdateInfo, str> needs { kiro_crypto.Native, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let version = match valid_release_tag(tag.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let asset = match current_release_asset_name() {
+        .Some(a) => a,
+        .None => return .Err("updates are not supported on this platform"),
+    }
+    let parent: str = try {
+        std.path.parent(executable.clone())?
+    } catch {
+        _ => return .Err("executable path has no parent directory")
+    }
+    let stage_id = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "stage" }
+    let staging_dir = std.path.join(parent, ".kirolb-update-$stage_id")
+    let mk_res: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(staging_dir.clone())?
+        .Ok(())
+    } catch {
+        e => .Err("cannot stage update beside executable (${e.kind})")
+    }
+    if mk_res is .Err(e) { return .Err(e) }
+
+    // Download and parse SHA256SUMS.
+    let sums = match download_github_bytes(
+        http_pool,
+        "$RELEASE_DOWNLOAD_BASE/$tag/SHA256SUMS",
+        UPDATE_MAX_CHECKSUMS,
+    ) {
+        .Ok(b) => move b,
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+            return .Err(e)
+        },
+    }
+    let expected_hex = match parse_sha256sums_for(sums.view_of(), asset.clone()) {
+        .Ok(h) => h,
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+            return .Err(e)
+        },
+    }
+
+    // Stream asset directly to disk and verify SHA-256 in constant time.
+    let downloaded_path = std.path.join(staging_dir.clone(), asset.clone())
+    if download_github_to_file(
+        http_pool,
+        "$RELEASE_DOWNLOAD_BASE/$tag/$asset",
+        downloaded_path.clone(),
+        UPDATE_MAX_ASSET,
+    ) is .Err(e) {
+        let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+        return .Err(e)
+    }
+    let asset_bytes: Vec<u8> = try {
+        std.sys.Fs.read(downloaded_path.clone())?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+            return .Err("failed to read staged asset (${e.kind})")
+        }
+    }
+    let actual_hex = try {
+        kiro_crypto.sha256_hex(asset_bytes.view_of())?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+            return .Err(e.message)
+        }
+    }
+    if verify_sha256_hex(actual_hex, expected_hex, asset.clone()) is .Err(e) {
+        let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+        return .Err(e)
+    }
+
+    // Extract .tar.gz or use raw executable directly, then drop archive bytes.
+    let exe_bytes: Vec<u8> = match kiro_core.strip_suffix(asset.clone(), ".tar.gz") {
+        .Some(bare_name) => match extract_tar_gz_executable(asset_bytes.view_of(), bare_name) {
+            .Ok(b) => move b,
+            .Err(e) => {
+                let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+                return .Err(e)
+            },
+        },
+        .None => move asset_bytes,
+    }
+    let _ = try { std.sys.Fs.remove(downloaded_path)? } catch { _ => () }
+
+    // Write candidate with 0755 (493u32) permissions and run --version smoke test.
+    let candidate_path = std.path.join(staging_dir.clone(), "candidate")
+    if atomic_write_mode(candidate_path.clone(), exe_bytes.view_of(), 493u32) is .Err(e) {
+        let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+        return .Err(e)
+    }
+    if smoke_test_candidate(candidate_path.clone(), version) is .Err(e) {
+        let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+        return .Err(e)
+    }
+
+    // Back up current executable atomically before replacement.
+    let backup = match update_backup_path(executable.clone()) {
+        .Ok(b) => b,
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+            return .Err(e)
+        },
+    }
+    let orig_bytes_res: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Fs.read(executable.clone())?)
+    } catch {
+        e => .Err("failed to read current executable for backup (${e.kind})")
+    }
+    let orig_bytes = match move orig_bytes_res {
+        .Ok(b) => move b,
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+            return .Err(e)
+        },
+    }
+    if atomic_write_mode(backup.clone(), orig_bytes.view_of(), 493u32) is .Err(e) {
+        let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+        return .Err("failed to create update backup: $e")
+    }
+
+    // Atomically replace executable with the verified candidate.
+    let replace_res: Result<(), str> = try {
+        std.sys.Fs.rename(candidate_path.clone(), executable.clone())?
+        .Ok(())
+    } catch {
+        e => .Err("failed to replace executable (${e.kind})")
+    }
+    let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+    if replace_res is .Err(err_msg) {
+        let still_exists: bool = try { std.sys.Fs.exists(executable.clone())? } catch { _ => false }
+        if !still_exists {
+            let _ = try { std.sys.Fs.rename(backup.clone(), executable.clone())? } catch { _ => () }
+        }
+        return .Err(err_msg)
+    }
+
+    .Ok(InstalledUpdateInfo {
+        executable: executable.clone(),
+        backup,
+    })
+}
+
+/// Runs the full verified update install for `version` (bare `"0.3.0"` or `"v0.3.0"`)
+/// and transitions `updates` to `Restarting` or `Failed`.
+pub fn run_update_install(
+    app: AppState,
+    updates: UpdateState,
+    version: str,
+) -> Result<InstalledUpdateInfo, str> needs { kiro_crypto.Native, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let bare = kiro_core.strip_prefix(kiro_core.str_trim(version), "v") ?? kiro_core.str_trim(version)
+    let tag = "v$bare"
+    let exe_res: Result<str, str> = try {
+        .Ok(std.sys.Process.self_path()?)
+    } catch {
+        e => .Err("cannot resolve current executable path (${e.kind})")
+    }
+    let exe = match exe_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            updates.mark_install_failed(bare, e.clone())
+            return .Err(e)
+        },
+    }
+    match prepare_and_install_update(app.http_pool, exe, tag) {
+        .Ok(installed) => {
+            updates.mark_install_restarting(bare, installed.clone())
+            .Ok(installed)
+        },
+        .Err(e) => {
+            if std.os.windows() {
+                updates.set_disabled_reason(.Some("restart_required"))
+            }
+            updates.mark_install_failed(bare, e.clone())
+            .Err(e)
+        },
+    }
+}
+
+/// Returns true when an update was installed and `main` should re-exec the new binary after drain.
+pub fn has_restart_pending(updates: UpdateState) -> bool {
+    updates.has_restart_pending()
+}
+
+/// Replaces the current process image with the newly installed executable via `execve(2)`,
+/// preserving CLI arguments and environment. If launching the new executable fails, restores
+/// the `.previous` backup and retries launching the restored executable (matching `src/main.rs`).
+pub fn exec_restarted_binary(updates: UpdateState) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.ProcSys } {
+    let installed = match updates.pending_install() {
+        .Some(info) => info,
+        .None => return .Ok(()),
+    }
+    let orig_args = std.os.args()
+    let argv = Vec.with_capacity<str>(orig_args.len() + 1u64)
+    argv.push(installed.executable.clone())
+    for a in orig_args {
+        argv.push(a.clone())
+    }
+    let env1 = std.sys.Env.snapshot()
+    let env2 = std.sys.Env.snapshot()
+    let first_err: Option<str> = try {
+        std.sys.exec_replace(installed.executable.clone(), argv.clone(), env1)?
+        .None
+    } catch {
+        e => .Some("exec_replace failed (errno ${e.code})")
+    }
+    if first_err is .Some(err_msg) {
+        if restore_installed_update(installed) is .Err(restore_err) {
+            return .Err("$err_msg; restore failed: $restore_err")
+        }
+        let retry_err: Option<str> = try {
+            std.sys.exec_replace(installed.executable.clone(), argv, env2)?
+            .None
+        } catch {
+            e => .Some("restored exec_replace failed (errno ${e.code})")
+        }
+        if retry_err is .Some(re) {
+            return .Err("$err_msg; $re")
+        }
+    }
+    .Ok(())
+}
+
+// ----- Dashboard Route Handler --------------------------------------------------------------
+
+/// `POST /api/dashboard/updates/install`
+/// Atomically admits a confirmed bare release version, queues the install onto `updates_loop`,
+/// and immediately returns HTTP 202 Accepted with `{"status": "downloading", ...}`.
+pub fn handle_dash_updates_install(
+    _app: AppState,
+    updates: UpdateState,
+    req: http.Request,
+) -> http.Response {
+    if !is_json_content_type(req) {
+        return detail_response(415u16, "Expected application/json")
+    }
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let version = match kiro_core.json_get_str(body, "version") {
+        .Some(v) if !kiro_core.str_trim(v).is_empty() => kiro_core.str_trim(v),
+        _ => return detail_response(400u16, "Expected a confirmed release version"),
+    }
+    let admitted = match updates.try_begin_install(version.clone()) {
+        .Ok(inst) => inst,
+        .Err((code, msg)) => return detail_response(code, msg),
+    }
+    if !updates.enqueue_install(version.clone()) {
+        updates.mark_install_failed(version, "Update worker queue is unavailable")
+        return detail_response(503u16, "Update worker queue is unavailable")
+    }
+    json_response(202u16, admitted.as_json())
+}
+
+// ----- Unit Tests ---------------------------------------------------------------------------
+
+test "update_install_assets_tags_and_checksums" {
+    provide { kiro_crypto.Native, std.sys.Host } {
+        assert(release_asset_name_for("linux", "x86_64", "") == .Some("kirolb-linux-x64.tar.gz"))
+        assert(release_asset_name_for("linux", "aarch64", "") == .Some("kirolb-linux-arm64.tar.gz"))
+        assert(release_asset_name_for("linux", "arm", "armv7-unknown-linux-musleabihf") == .Some("kirolb-linux-armv7.tar.gz"))
+        assert(release_asset_name_for("linux", "arm", "arm-unknown-linux-musleabihf") == .Some("kirolb-linux-armv6.tar.gz"))
+        assert(release_asset_name_for("linux", "armv7l", "") == .Some("kirolb-linux-armv7.tar.gz"))
+        assert(release_asset_name_for("linux", "armv6l", "") == .Some("kirolb-linux-armv6.tar.gz"))
+        assert(release_asset_name_for("windows", "x86_64", "") == .Some("kirolb-windows-x64.exe"))
+        assert(release_asset_name_for("macos", "aarch64", "").is_none())
+
+        assert(valid_release_tag("v0.2.20") == .Ok("0.2.20"))
+        assert(valid_release_tag("0.2.20").is_err())
+        assert(valid_release_tag("v0.2.20-rc.1").is_err())
+        assert(valid_release_tag("v0.2.20+meta").is_err())
+
+        let sample_payload = b"hello-kirolb-binary"
+        let digest = try { kiro_crypto.sha256_hex(sample_payload)? } catch { _ => "" }
+        assert(digest.len() == 64u64)
+        let sums_str = "$digest  ./kirolb-linux-x64.tar.gz\n0000000000000000000000000000000000000000000000000000000000000000  other.bin\n"
+        let sums_vec = Vec.with_capacity<u8>(sums_str.len())
+        for i in 0u64..sums_str.len() { sums_vec.push(sums_str.byte(i)) }
+
+        let parsed = parse_sha256sums_for(sums_vec.view_of(), "kirolb-linux-x64.tar.gz")
+        assert(parsed == .Ok(digest.clone()))
+        assert(verify_sha256_hex(digest.clone(), digest, "kirolb-linux-x64.tar.gz").is_ok())
+        assert(verify_sha256_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0000000000000000000000000000000000000000000000000000000000000000", "kirolb-linux-x64.tar.gz").is_err())
+
+        let dup_str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  kirolb-linux-x64.tar.gz\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  kirolb-linux-x64.tar.gz\n"
+        let dup_vec = Vec.with_capacity<u8>(dup_str.len())
+        for i in 0u64..dup_str.len() { dup_vec.push(dup_str.byte(i)) }
+        assert(parse_sha256sums_for(dup_vec.view_of(), "kirolb-linux-x64.tar.gz").is_err())
+    }
+}

@@ -1,0 +1,201 @@
+/// Static SPA asset serving matching `src/main.rs` (`static_file` + `include_dir!("$CARGO_MANIFEST_DIR/static")`).
+/// Serves the React dashboard directly from `.rodata` embedded via `kiro_assets` (C23 `#embed`),
+/// with optional disk override via `KIRO_STATIC_DIR` / `STATIC_DIR`. Never modifies `static/**`.
+namespace kiro_server
+
+/// Returns an explicit filesystem override directory if `KIRO_STATIC_DIR` or `STATIC_DIR` is set.
+/// Returns `.None` by default so the standalone binary serves its embedded static assets directly.
+pub fn resolve_static_dir_override() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("KIRO_STATIC_DIR") is .Some(dir) {
+        let t = kiro_core.str_trim(dir)
+        if !t.is_empty() { return .Some(t) }
+    }
+    if std.sys.Env.var("STATIC_DIR") is .Some(dir) {
+        let t = kiro_core.str_trim(dir)
+        if !t.is_empty() { return .Some(t) }
+    }
+    .None
+}
+
+priv fn ends_with(s: str, suffix: str) -> bool {
+    kiro_core.strip_suffix(s, suffix) is .Some(_)
+}
+
+priv fn trim_leading_slashes(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && s.byte(i) == '/' {
+        i += 1u64
+    }
+    if i == 0u64 { s.clone() } else { s[i..n].clone() }
+}
+
+pub fn mime_for_path(path: str) -> str {
+    let low = kiro_core.to_ascii_lower(path)
+    if ends_with(low, ".html") { return "text/html; charset=utf-8" }
+    if ends_with(low, ".js") || ends_with(low, ".mjs") {
+        return "application/javascript; charset=utf-8"
+    }
+    if ends_with(low, ".css") { return "text/css; charset=utf-8" }
+    if ends_with(low, ".svg") { return "image/svg+xml" }
+    if ends_with(low, ".woff2") { return "font/woff2" }
+    if ends_with(low, ".woff") { return "font/woff" }
+    if ends_with(low, ".ttf") { return "font/ttf" }
+    if ends_with(low, ".otf") { return "font/otf" }
+    if ends_with(low, ".png") { return "image/png" }
+    if ends_with(low, ".webp") { return "image/webp" }
+    if ends_with(low, ".jpg") || ends_with(low, ".jpeg") { return "image/jpeg" }
+    if ends_with(low, ".gif") { return "image/gif" }
+    if ends_with(low, ".ico") { return "image/x-icon" }
+    if ends_with(low, ".json") || ends_with(low, ".map") { return "application/json" }
+    if ends_with(low, ".wasm") { return "application/wasm" }
+    if ends_with(low, ".xml") { return "application/xml" }
+    if ends_with(low, ".txt") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn has_path_traversal(rel: str) -> bool {
+    if kiro_core.str_contains(rel, "..") || kiro_core.str_contains(rel, "\\") {
+        return true
+    }
+    for i in 0u64..rel.len() {
+        if rel.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+/// Converts a GET response into a HEAD response preserving status, Content-Type, headers,
+/// and exact Content-Length via `http.Body.SizedEmpty(n)` with zero transmitted body bytes.
+priv fn into_head_response(move res: http.Response) -> http.Response {
+    let http.Response { status, content_type, headers, body } = move res
+    let n: u64 = body.len()
+    let head_body: http.Body = if n > 0u64 { http.Body.SizedEmpty(n) } else { http.Body.Empty }
+    http.Response { status, content_type, headers, body: head_body }
+}
+
+priv fn maybe_head(move res: http.Response, is_head: bool) -> http.Response {
+    if is_head { into_head_response(move res) } else { move res }
+}
+
+/// Serves a static dashboard asset from the binary-embedded `.rodata` bundle (or disk override)
+/// with `<meta name="kirolb-version">` injection on `index.html`, `/favicon.svg` -> `kiro-icon.svg`,
+/// immutable caching on `assets/` and `fonts/`, and empty-body `HEAD` responses preserving
+/// `Content-Type`, `Content-Length`, and `Cache-Control`.
+pub fn serve_static_file(
+    static_dir_override: Option<str>,
+    req_path: str,
+    is_head: bool = false,
+) -> http.Response needs { kiro_assets.Native, std.sys.Fs } {
+    let trimmed = trim_leading_slashes(req_path)
+    let rel = if trimmed.is_empty() {
+        "index.html"
+    } else if trimmed == "favicon.svg" {
+        "kiro-icon.svg"
+    } else {
+        trimmed
+    }
+    if has_path_traversal(rel) {
+        return maybe_head(
+            http.Response.text(404u16, "{\"detail\":\"Not Found\"}")
+                .with_content_type("application/json"),
+            is_head,
+        )
+    }
+    let cache = if kiro_core.strip_prefix(rel, "assets/") is .Some(_)
+        || kiro_core.strip_prefix(rel, "fonts/") is .Some(_)
+    {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+    let mime = mime_for_path(rel)
+    if rel == "index.html" {
+        let html_opt: Option<str> = match static_dir_override {
+            .Some(dir) => try {
+                .Some(std.sys.Fs.read_text("$dir/$rel")?)
+            } catch {
+                _ => .None,
+            },
+            .None => kiro_assets.get_text(rel),
+        }
+        match html_opt {
+            .Some(html) => {
+                let injected = replace_first(
+                    html,
+                    "<head>",
+                    "<head><meta name=\"kirolb-version\" content=\"$GATEWAY_VERSION\">",
+                )
+                return maybe_head(
+                    http.Response.text(200u16, move injected)
+                        .with_content_type(mime)
+                        .with_header("Cache-Control", cache),
+                    is_head,
+                )
+            },
+            .None => {
+                return maybe_head(
+                    http.Response.text(404u16, "{\"detail\":\"Not Found\"}")
+                        .with_content_type("application/json"),
+                    is_head,
+                )
+            },
+        }
+    }
+    let bytes_opt: Option<Vec<u8>> = match static_dir_override {
+        .Some(dir) => try {
+            .Some(std.sys.Fs.read("$dir/$rel")?)
+        } catch {
+            _ => .None,
+        },
+        .None => kiro_assets.get_bytes(rel),
+    }
+    match bytes_opt {
+        .Some(data) => {
+            maybe_head(
+                http.Response.bytes(200u16, move data)
+                    .with_content_type(mime)
+                    .with_header("Cache-Control", cache),
+                is_head,
+            )
+        },
+        .None => {
+            maybe_head(
+                http.Response.text(404u16, "{\"detail\":\"Not Found\"}")
+                    .with_content_type("application/json"),
+                is_head,
+            )
+        },
+    }
+}
+
+priv fn replace_first(haystack: str, needle: str, replacement: str) -> str {
+    match kiro_core.find_substr(haystack, needle, 0u64) {
+        .Some(pos) => {
+            let prefix = haystack[0u64..pos].clone()
+            let suffix = haystack[(pos + needle.len())..haystack.len()].clone()
+            "$prefix$replacement$suffix"
+        },
+        .None => haystack.clone(),
+    }
+}
+
+test "static_assets_mime_and_head" {
+    assert(mime_for_path("img/hero.webp") == "image/webp")
+    assert(mime_for_path("img/photo.JPG") == "image/jpeg")
+    assert(mime_for_path("img/photo.jpeg") == "image/jpeg")
+    assert(mime_for_path("img/anim.gif") == "image/gif")
+    assert(mime_for_path("fonts/inter.ttf") == "font/ttf")
+    assert(mime_for_path("fonts/inter.otf") == "font/otf")
+    assert(mime_for_path("assets/app.js.map") == "application/json")
+    assert(mime_for_path("assets/core.wasm") == "application/wasm")
+    assert(mime_for_path("sitemap.xml") == "application/xml")
+
+    let full = http.Response.text(200u16, "hello world")
+        .with_content_type("text/plain; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+    let head = into_head_response(move full)
+    assert(head.status == 200u16)
+    assert(head.content_type == "text/plain; charset=utf-8")
+    assert(head.body == http.Body.SizedEmpty(11u64))
+    assert(head.header("Cache-Control") == .Some("no-cache"))
+}

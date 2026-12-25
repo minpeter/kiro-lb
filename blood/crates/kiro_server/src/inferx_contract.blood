@@ -1,0 +1,1107 @@
+/// Private InferX execution contract (`src/inferx_contract.rs`).
+/// Rejects unsupported modalities rather than letting general-purpose converters
+/// silently discard them, and provides shared InferX DTOs, status enums, canonical
+/// request hashing, UUID/URL validation, and `ToolChoice` / `ToolGuard` enforcement.
+namespace kiro_server
+
+pub const INFERX_MAX_BODY: u64 = 8_392_704u64
+/// Per-string limit for message text, tool descriptions and tool arguments,
+/// counted in UTF-16 code units to match the InferX public normalizer.
+pub const INFERX_MAX_TEXT: u64 = 1_048_576u64
+pub const INFERX_MAX_TOOLS: u64 = 256u64
+pub const INFERX_MAX_MESSAGES: u64 = 128u64
+pub const INFERX_MAX_PARTS: u64 = 64u64
+pub const INFERX_MAX_CALLS_PER_MESSAGE: u64 = 32u64
+pub const INFERX_MAX_IMAGES: u64 = 4u64
+pub const INFERX_MAX_IMAGE_BYTES: u64 = 5_242_880u64
+pub const INFERX_MAX_IMAGE_B64_LEN: u64 = 7_000_000u64
+pub const INFERX_MAX_TOKENS_MIN: i64 = 1i64
+pub const INFERX_MAX_TOKENS_CAP: i64 = 4096i64
+pub const INFERX_MAX_ID_LEN: u64 = 256u64
+pub const INFERX_MAX_NAME_LEN: u64 = 64u64
+
+pub const INFERX_POLL_COOLDOWN_MS: i64 = 3_000i64
+pub const INFERX_RECHECK_COOLDOWN_MS: i64 = 60_000i64
+pub const INFERX_RECHECK_INTERVAL_MS: i64 = 300_000i64
+pub const INFERX_MAX_INFERENCE_RESPONSE_BYTES: u64 = 1_048_576u64
+pub const INFERX_DEFAULT_REQUEST_TTL_MS: i64 = 3_600_000i64
+
+// ----- Status Enums & Error Envelopes -------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InferxConnectionStatus {
+    Pending,
+    Active,
+    Degraded,
+    Expired,
+    Revoked,
+    Deleted,
+    Error,
+}
+
+pub fn InferxConnectionStatus.as_str(s: InferxConnectionStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Active => "active",
+        .Degraded => "degraded",
+        .Expired => "expired",
+        .Revoked => "revoked",
+        .Deleted => "deleted",
+        .Error => "error",
+    }
+}
+
+pub fn InferxConnectionStatus.from_str(s: str) -> Option<InferxConnectionStatus> {
+    if s == "pending" { .Some(InferxConnectionStatus.Pending) }
+    else if s == "active" { .Some(InferxConnectionStatus.Active) }
+    else if s == "degraded" { .Some(InferxConnectionStatus.Degraded) }
+    else if s == "expired" { .Some(InferxConnectionStatus.Expired) }
+    else if s == "revoked" { .Some(InferxConnectionStatus.Revoked) }
+    else if s == "deleted" { .Some(InferxConnectionStatus.Deleted) }
+    else if s == "error" { .Some(InferxConnectionStatus.Error) }
+    else { .None }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InferxRequestStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Indeterminate,
+}
+
+pub fn InferxRequestStatus.as_str(s: InferxRequestStatus) -> str {
+    match s {
+        .Queued => "queued",
+        .Running => "running",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+        .Indeterminate => "indeterminate",
+    }
+}
+
+pub fn InferxRequestStatus.from_str(s: str) -> Option<InferxRequestStatus> {
+    if s == "queued" { .Some(InferxRequestStatus.Queued) }
+    else if s == "running" { .Some(InferxRequestStatus.Running) }
+    else if s == "completed" { .Some(InferxRequestStatus.Completed) }
+    else if s == "failed" { .Some(InferxRequestStatus.Failed) }
+    else if s == "cancelled" { .Some(InferxRequestStatus.Cancelled) }
+    else if s == "indeterminate" { .Some(InferxRequestStatus.Indeterminate) }
+    else { .None }
+}
+
+pub struct InferxErrorEnvelope {
+    pub code: str,
+    pub message: str,
+    pub retryable: bool,
+    pub supplier_status: Option<u16>,
+}
+
+pub fn InferxErrorEnvelope.new(
+    code: str,
+    message: str,
+    retryable: bool,
+    supplier_status: Option<u16> = .None,
+) -> InferxErrorEnvelope {
+    InferxErrorEnvelope {
+        code: code.clone(),
+        message: message.clone(),
+        retryable,
+        supplier_status,
+    }
+}
+
+pub fn InferxErrorEnvelope.to_json(e: InferxErrorEnvelope) -> std.json.Value {
+    let err = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut err, "code", kiro_core.json_str(e.code.clone()))
+    kiro_core.json_obj_set(mut err, "message", kiro_core.json_str(e.message.clone()))
+    kiro_core.json_obj_set(mut err, "retryable", kiro_core.json_bool(e.retryable))
+    if e.supplier_status is .Some(st) {
+        kiro_core.json_obj_set(mut err, "supplierStatus", kiro_core.json_u64(st.to_u64()))
+    }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "error", move err)
+    root
+}
+
+pub fn inferx_error_body(code: str, message: str) -> std.json.Value {
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "code", kiro_core.json_str(code))
+    kiro_core.json_obj_set(mut root, "message", kiro_core.json_str(message))
+    root
+}
+
+pub fn inferx_error_response(status: u16, code: str, message: str) -> http.Response {
+    json_response(status, inferx_error_body(code, message))
+}
+
+/// Returns the fixed InferX metering contract descriptor matching `src/inferx_contract.rs`.
+pub fn inferx_metering() -> std.json.Value {
+    let inp = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut inp, "source", kiro_core.json_str("estimated"))
+    kiro_core.json_obj_set(mut inp, "method", kiro_core.json_str("kiro-lb:payload-cl100k-image-area-v1"))
+
+    let out = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut out, "source", kiro_core.json_str("estimated"))
+    kiro_core.json_obj_set(mut out, "method", kiro_core.json_str("kiro-lb:model-tokenizer-cjk-text-reasoning-tools-v1"))
+
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "version", kiro_core.json_i64(1i64))
+    kiro_core.json_obj_set(mut root, "provider", kiro_core.json_str("kiro"))
+    kiro_core.json_obj_set(mut root, "unit", kiro_core.json_str("token"))
+    kiro_core.json_obj_set(mut root, "input", move inp)
+    kiro_core.json_obj_set(mut root, "output", move out)
+    root
+}
+
+// ----- UTF-16 & Strict Base64 / Image Validators --------------------------------------------
+
+/// Counts UTF-16 code units in a UTF-8 string (BMP codepoints = 1, astral codepoints = 2).
+pub fn inferx_utf16_len(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0u64
+    let units: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            units += 1u64
+            i += 1u64
+        } else if (b & 0xE0u8) == 0xC0u8 {
+            units += 1u64
+            i += 2u64
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            units += 1u64
+            i += 3u64
+        } else if (b & 0xF8u8) == 0xF0u8 {
+            units += 2u64
+            i += 4u64
+        } else {
+            units += 1u64
+            i += 1u64
+        }
+    }
+    units
+}
+
+/// Counts Unicode scalar values (UTF-8 codepoints, matching Rust `str::chars().count()`).
+pub fn inferx_unicode_char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    let n = s.len()
+    for i in 0u64..n {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn ic_b64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { (b - 'A').to_i32() }
+    else if b >= 'a' && b <= 'z' { (b - 'a').to_i32() + 26i32 }
+    else if b >= '0' && b <= '9' { (b - '0').to_i32() + 52i32 }
+    else if b == '+' { 62i32 }
+    else if b == '/' { 63i32 }
+    else { -1i32 }
+}
+
+/// Strict RFC 4648 standard Base64 decoder (requires exact 4-char groups, canonical padding,
+/// zero unused trailing bits, and no whitespace).
+pub fn inferx_base64_decode_strict(encoded: str) -> Option<Vec<u8>> {
+    let n = encoded.len()
+    if n == 0u64 {
+        return .Some(Vec.new<u8>())
+    }
+    if (n % 4u64) != 0u64 {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c0 = encoded.byte(i)
+        let c1 = encoded.byte(i + 1u64)
+        let c2 = encoded.byte(i + 2u64)
+        let c3 = encoded.byte(i + 3u64)
+        let last_group = (i + 4u64) == n
+
+        let v0 = ic_b64_val(c0)
+        let v1 = ic_b64_val(c1)
+        if v0 < 0i32 || v1 < 0i32 { return .None }
+
+        if c2 == '=' {
+            if !last_group || c3 != '=' { return .None }
+            if (v1 & 0x0Fi32) != 0i32 { return .None }
+            out.push(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+        } else if c3 == '=' {
+            if !last_group { return .None }
+            let v2 = ic_b64_val(c2)
+            if v2 < 0i32 { return .None }
+            if (v2 & 0x03i32) != 0i32 { return .None }
+            out.push(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+            out.push((((v1 & 0x0Fi32) << 4i32) | (v2 >> 2i32)).to_u8())
+        } else {
+            let v2 = ic_b64_val(c2)
+            let v3 = ic_b64_val(c3)
+            if v2 < 0i32 || v3 < 0i32 { return .None }
+            out.push(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+            out.push((((v1 & 0x0Fi32) << 4i32) | (v2 >> 2i32)).to_u8())
+            out.push((((v2 & 0x03i32) << 6i32) | v3).to_u8())
+        }
+        i += 4u64
+    }
+    .Some(move out)
+}
+
+priv fn ic_bytes_prefix(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if bytes[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn ic_fields_allowed(value: std.json.Value, allowed: [str]) -> bool {
+    match value {
+        .Object { keys, values: _ } => {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                let ok = false
+                for j in 0u64..allowed.len() {
+                    if k == allowed[j] { ok = true; break }
+                }
+                if !ok { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn ic_valid_text(value: std.json.Value, max: u64) -> bool {
+    match value.as_str() {
+        .Some(s) => s.len() <= max || inferx_utf16_len(s) <= max,
+        .None => false,
+    }
+}
+
+priv fn ic_valid_identifier(value: std.json.Value, max: u64) -> bool {
+    match value.as_str() {
+        .Some(s) => !s.is_empty() && (s.len() <= max || inferx_utf16_len(s) <= max),
+        .None => false,
+    }
+}
+
+priv fn ic_valid_name(value: std.json.Value) -> bool {
+    if !ic_valid_identifier(value.clone(), INFERX_MAX_NAME_LEN) {
+        return false
+    }
+    let s = value.as_str() ?? ""
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !(kiro_core.is_ascii_alnum(b) || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ic_valid_image(value: std.json.Value) -> bool {
+    let allowed: [str; 2] = ["url", "detail"]
+    if !ic_fields_allowed(value.clone(), allowed) {
+        return false
+    }
+    if kiro_core.json_get(value.clone(), "detail") is .Some(d) {
+        if d.as_str() != .Some("auto") {
+            return false
+        }
+    }
+    let url = match kiro_core.json_get_str(value, "url") {
+        .Some(u) => u,
+        .None => return false,
+    }
+    let (header, encoded) = match kiro_core.str_split_once_byte(url, ',') {
+        .Some(pair) => pair,
+        .None => return false,
+    }
+    if encoded.len() > INFERX_MAX_IMAGE_B64_LEN {
+        return false
+    }
+    let bytes = match inferx_base64_decode_strict(encoded) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    if bytes.len() > INFERX_MAX_IMAGE_BYTES {
+        return false
+    }
+    if header == "data:image/png;base64" {
+        let sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+        return ic_bytes_prefix(bytes.view_of(), sig)
+    }
+    if header == "data:image/jpeg;base64" {
+        let sig: [u8; 3] = [0xFFu8, 0xD8u8, 0xFFu8]
+        return ic_bytes_prefix(bytes.view_of(), sig)
+    }
+    if header == "data:image/gif;base64" {
+        let g87: [u8; 6] = ['G', 'I', 'F', '8', '7', 'a']
+        let g89: [u8; 6] = ['G', 'I', 'F', '8', '9', 'a']
+        return ic_bytes_prefix(bytes.view_of(), g87) || ic_bytes_prefix(bytes.view_of(), g89)
+    }
+    if header == "data:image/webp;base64" {
+        let riff: [u8; 4] = ['R', 'I', 'F', 'F']
+        if bytes.len() < 12u64 || !ic_bytes_prefix(bytes.view_of(), riff) {
+            return false
+        }
+        return bytes[8u64] == 'W' && bytes[9u64] == 'E' && bytes[10u64] == 'B' && bytes[11u64] == 'P'
+    }
+    false
+}
+
+priv fn ic_valid_content(value: std.json.Value, mut images: u64) -> bool {
+    if value.as_str().is_some() {
+        return ic_valid_text(value, INFERX_MAX_TEXT)
+    }
+    let items = match value {
+        .List { items } => items,
+        _ => return false,
+    }
+    if items.len() == 0u64 || items.len() > INFERX_MAX_PARTS {
+        return false
+    }
+    let text_allowed: [str; 2] = ["type", "text"]
+    let img_allowed: [str; 2] = ["type", "image_url"]
+    for i in 0u64..items.len() {
+        let part = items.get(i).clone()
+        match kiro_core.json_get_str(part.clone(), "type") {
+            .Some("text") => {
+                if !ic_fields_allowed(part.clone(), text_allowed) { return false }
+                let tv = kiro_core.json_get(part, "text") ?? kiro_core.json_null()
+                if !ic_valid_text(tv, INFERX_MAX_TEXT) { return false }
+            },
+            .Some("image_url") => {
+                images += 1u64
+                if !ic_fields_allowed(part.clone(), img_allowed) { return false }
+                let iv = kiro_core.json_get(part, "image_url") ?? kiro_core.json_null()
+                if !ic_valid_image(iv) { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn ic_valid_calls(
+    value: std.json.Value,
+    mut pending: std.Map<str, bool>,
+    mut seen: std.Map<str, bool>,
+) -> bool {
+    let items = match value {
+        .List { items } => items,
+        _ => return false,
+    }
+    if items.len() == 0u64 || items.len() > INFERX_MAX_CALLS_PER_MESSAGE {
+        return false
+    }
+    let call_allowed: [str; 3] = ["id", "type", "function"]
+    let fn_allowed: [str; 2] = ["name", "arguments"]
+    for i in 0u64..items.len() {
+        let call = items.get(i).clone()
+        if !ic_fields_allowed(call.clone(), call_allowed) { return false }
+        if kiro_core.json_get_str(call.clone(), "type") != .Some("function") { return false }
+        let id_val = kiro_core.json_get(call.clone(), "id") ?? kiro_core.json_null()
+        if !ic_valid_identifier(id_val.clone(), INFERX_MAX_ID_LEN) { return false }
+        let func = kiro_core.json_get(call, "function") ?? kiro_core.json_null()
+        if !ic_fields_allowed(func.clone(), fn_allowed) { return false }
+        let name_val = kiro_core.json_get(func.clone(), "name") ?? kiro_core.json_null()
+        if !ic_valid_name(name_val) { return false }
+        let args_val = kiro_core.json_get(func, "arguments") ?? kiro_core.json_null()
+        if !ic_valid_text(args_val.clone(), INFERX_MAX_TEXT) { return false }
+        let args_str = args_val.as_str() ?? ""
+        let parsed_args: Option<std.json.Value> = try { .Some(std.json.Value.parse(args_str)?) } catch { _ => .None }
+        match parsed_args {
+            .Some(v) if v.is_object() => {},
+            _ => return false,
+        }
+        let id_str = id_val.as_str() ?? ""
+        if seen.index_of_opt(id_str) is .Some(_) {
+            return false
+        }
+        pending.insert(id_str.clone(), true)
+        seen.insert(id_str, true)
+    }
+    true
+}
+
+priv fn ic_valid_messages(value: std.json.Value) -> bool {
+    let items = match value {
+        .List { items } => items,
+        _ => return false,
+    }
+    if items.len() == 0u64 || items.len() > INFERX_MAX_MESSAGES {
+        return false
+    }
+    let images: u64 = 0u64
+    let pending = std.Map.new<str, bool>()
+    let seen = std.Map.new<str, bool>()
+    let tool_msg_allowed: [str; 3] = ["role", "content", "tool_call_id"]
+    let sys_msg_allowed: [str; 2] = ["role", "content"]
+    let asst_msg_allowed: [str; 3] = ["role", "content", "tool_calls"]
+
+    for i in 0u64..items.len() {
+        let msg = items.get(i).clone()
+        let role = kiro_core.json_get_str(msg.clone(), "role")
+        let valid = match role {
+            .Some("tool") => {
+                if !ic_fields_allowed(msg.clone(), tool_msg_allowed) {
+                    false
+                } else {
+                    let c = kiro_core.json_get(msg.clone(), "content") ?? kiro_core.json_null()
+                    if !ic_valid_content(c, mut images) {
+                        false
+                    } else {
+                        match kiro_core.json_get_str(msg, "tool_call_id") {
+                            .Some(tcid) => pending.remove(tcid).is_some(),
+                            .None => false,
+                        }
+                    }
+                }
+            },
+            _ if !pending.is_empty() => false,
+            .Some("system") | .Some("developer") => {
+                if !ic_fields_allowed(msg.clone(), sys_msg_allowed) {
+                    false
+                } else {
+                    let c = kiro_core.json_get(msg, "content") ?? kiro_core.json_null()
+                    ic_valid_text(c, INFERX_MAX_TEXT)
+                }
+            },
+            .Some("user") => {
+                if !ic_fields_allowed(msg.clone(), sys_msg_allowed) {
+                    false
+                } else {
+                    let c = kiro_core.json_get(msg, "content") ?? kiro_core.json_null()
+                    ic_valid_content(c, mut images)
+                }
+            },
+            .Some("assistant") => {
+                if !ic_fields_allowed(msg.clone(), asst_msg_allowed) {
+                    false
+                } else {
+                    let content_opt = kiro_core.json_get(msg.clone(), "content")
+                    let calls_opt = kiro_core.json_get(msg, "tool_calls")
+                    let content_ok = match content_opt {
+                        .Some(cv) if cv.is_null() => calls_opt.is_some(),
+                        .Some(cv) => ic_valid_text(cv, INFERX_MAX_TEXT),
+                        .None => calls_opt.is_some(),
+                    }
+                    if !content_ok {
+                        false
+                    } else {
+                        match calls_opt {
+                            .Some(tc) => ic_valid_calls(tc, mut pending, mut seen),
+                            .None => true,
+                        }
+                    }
+                }
+            },
+            _ => false,
+        }
+        if !valid { return false }
+    }
+    pending.is_empty() && images <= INFERX_MAX_IMAGES
+}
+
+priv fn ic_valid_tools(value: std.json.Value) -> bool {
+    let items = match value {
+        .List { items } => items,
+        _ => return false,
+    }
+    if items.len() > INFERX_MAX_TOOLS {
+        return false
+    }
+    let names = std.Map.new<str, bool>()
+    let tool_allowed: [str; 2] = ["type", "function"]
+    let fn_allowed: [str; 4] = ["name", "description", "parameters", "strict"]
+    for i in 0u64..items.len() {
+        let tool = items.get(i).clone()
+        if !ic_fields_allowed(tool.clone(), tool_allowed) { return false }
+        if kiro_core.json_get_str(tool.clone(), "type") != .Some("function") { return false }
+        let f = kiro_core.json_get(tool, "function") ?? kiro_core.json_null()
+        if !ic_fields_allowed(f.clone(), fn_allowed) { return false }
+        let name_val = kiro_core.json_get(f.clone(), "name") ?? kiro_core.json_null()
+        if !ic_valid_name(name_val.clone()) { return false }
+        let name_str = name_val.as_str() ?? ""
+        if names.index_of_opt(name_str) is .Some(_) { return false }
+        names.insert(name_str, true)
+        if kiro_core.json_get(f.clone(), "description") is .Some(desc) {
+            if !ic_valid_text(desc, INFERX_MAX_TEXT) { return false }
+        }
+        let params = kiro_core.json_get(f.clone(), "parameters") ?? kiro_core.json_null()
+        if !params.is_object() { return false }
+        if kiro_core.json_get_str(params, "type") != .Some("object") { return false }
+        if kiro_core.json_get(f, "strict") is .Some(st) {
+            if st.as_bool() != .Some(false) { return false }
+        }
+    }
+    true
+}
+
+// ----- ToolChoice & ToolGuard ---------------------------------------------------------------
+
+/// OpenAI `tool_choice`. Kiro has no native equivalent: constrained choices
+/// are prompted and the output is checked by `InferxToolGuard` before forwarding.
+@derive(std.Eq, std.Show)
+pub enum InferxToolChoice {
+    Auto,
+    Forbid,
+    Require,
+    Named { name: str },
+}
+
+priv fn ic_declared_tool_names(request: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if kiro_core.json_get(request, "tools") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let tool = items.get(i).clone()
+            if kiro_core.json_pointer(tool, "/function/name") is .Some(v) {
+                if v.as_str() is .Some(n) {
+                    out.push(n)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns the requested `InferxToolChoice`, or `.None` when malformed, `required`
+/// without declared tools, or naming an undeclared function.
+pub fn inferx_tool_choice(request: std.json.Value) -> Option<InferxToolChoice> {
+    let choice = match kiro_core.json_get(request.clone(), "tool_choice") {
+        .Some(c) => c,
+        .None => return .Some(InferxToolChoice.Auto),
+    }
+    let declared = ic_declared_tool_names(request)
+    if choice.as_str() is .Some(s) {
+        if s == "auto" { return .Some(InferxToolChoice.Auto) }
+        if s == "none" { return .Some(InferxToolChoice.Forbid) }
+        if s == "required" {
+            return if !declared.is_empty() { .Some(InferxToolChoice.Require) } else { .None }
+        }
+        return .None
+    }
+    let choice_allowed: [str; 2] = ["type", "function"]
+    let fn_allowed: [str; 1] = ["name"]
+    if !ic_fields_allowed(choice.clone(), choice_allowed) { return .None }
+    if kiro_core.json_get_str(choice.clone(), "type") != .Some("function") { return .None }
+    let func = kiro_core.json_get(choice, "function") ?? kiro_core.json_null()
+    if !ic_fields_allowed(func.clone(), fn_allowed) { return .None }
+    let name_val = kiro_core.json_get(func, "name") ?? kiro_core.json_null()
+    if !ic_valid_name(name_val.clone()) { return .None }
+    let selected = name_val.as_str() ?? ""
+    for i in 0u64..declared.len() {
+        if declared[i] == selected {
+            return .Some(InferxToolChoice.Named { name: selected })
+        }
+    }
+    .None
+}
+
+/// Output-side enforcement of a prompted tool choice.
+pub struct InferxToolGuard {
+    pub choice: InferxToolChoice,
+    priv declared: std.Map<str, bool>,
+    priv called: bool,
+}
+
+/// Checks fully assembled tool calls before any of them is forwarded.
+pub fn InferxToolGuard.allow(mut g: InferxToolGuard, calls: std.json.Value) -> bool {
+    if calls.is_null() {
+        return true
+    }
+    let items = match calls {
+        .List { items } => items,
+        _ => return false,
+    }
+    let allowed = true
+    for i in 0u64..items.len() {
+        let call = items.get(i).clone()
+        let called_name = match kiro_core.json_pointer(call, "/function/name") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let item_ok = match g.choice.clone() {
+            .Auto => true,
+            .Forbid => false,
+            .Require => g.declared.index_of_opt(called_name).is_some(),
+            .Named { name } => name == called_name,
+        }
+        if !item_ok {
+            allowed = false
+            break
+        }
+    }
+    if allowed && items.len() > 0u64 {
+        g.called = true
+    }
+    allowed
+}
+
+/// Whether a terminal success is allowed: `required` and named choices
+/// require at least one compliant call.
+pub fn InferxToolGuard.satisfied(g: InferxToolGuard) -> bool {
+    g.called || g.choice == InferxToolChoice.Auto || g.choice == InferxToolChoice.Forbid
+}
+
+/// Clones a valid request for execution. `none` drops tool definitions (history is kept),
+/// a named choice keeps only the selected tool, and constrained choices append one
+/// trailing developer message reminder.
+pub fn inferx_prepare_tool_choice(
+    request: std.json.Value,
+) -> Option<(std.json.Value, InferxToolGuard)> {
+    let choice = match inferx_tool_choice(request.clone()) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let prepared = request.clone()
+    let instruction: Option<str> = match choice.clone() {
+        .Auto => .None,
+        .Forbid => {
+            if !prepared.is_object() { return .None }
+            kiro_core.json_obj_remove(mut prepared, "tools")
+            .Some("do not call any tools in this response; answer with text only.")
+        },
+        .Require => .Some("call at least one of the declared tools in this response."),
+        .Named { name } => {
+            let kept = Vec.new<std.json.Value>()
+            match kiro_core.json_get(prepared.clone(), "tools") {
+                .Some(.List { items }) => {
+                    for i in 0u64..items.len() {
+                        let tool = items.get(i).clone()
+                        let tname = match kiro_core.json_pointer(tool.clone(), "/function/name") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        }
+                        if tname == name {
+                            kept.push(move tool)
+                        }
+                    }
+                },
+                _ => return .None,
+            }
+            kiro_core.json_obj_set(mut prepared, "tools", kiro_core.json_list(move kept))
+            .Some("call the `$name` function in this response; do not call any other tool.")
+        },
+    }
+    if instruction is .Some(instr) {
+        let msgs = Vec.new<std.json.Value>()
+        match kiro_core.json_get(prepared.clone(), "messages") {
+            .Some(.List { items }) => {
+                for i in 0u64..items.len() {
+                    msgs.push(items.get(i).clone())
+                }
+            },
+            _ => return .None,
+        }
+        let dev_msg = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut dev_msg, "role", kiro_core.json_str("developer"))
+        kiro_core.json_obj_set(mut dev_msg, "content", kiro_core.json_str("Tool choice for this turn: $instr"))
+        msgs.push(move dev_msg)
+        kiro_core.json_obj_set(mut prepared, "messages", kiro_core.json_list(move msgs))
+    }
+    let decl_map = std.Map.new<str, bool>()
+    let decl_list = ic_declared_tool_names(prepared.clone())
+    for i in 0u64..decl_list.len() {
+        decl_map.insert(decl_list[i].clone(), true)
+    }
+    .Some((
+        move prepared,
+        InferxToolGuard {
+            choice,
+            declared: move decl_map,
+            called: false,
+        },
+    ))
+}
+
+priv fn ic_valid_max_tokens(val: std.json.Value) -> bool {
+    if !val.is_number() { return false }
+    let i_opt = val.as_i64()
+    let f_opt = val.as_f64()
+    match (i_opt, f_opt) {
+        (.Some(n), .Some(f)) =>
+            std.f64.is_finite(f)
+                && f == n.to_f64()
+                && n >= INFERX_MAX_TOKENS_MIN
+                && n <= INFERX_MAX_TOKENS_CAP,
+        _ => false,
+    }
+}
+
+/// Validates an InferX inference request body against the strict execution contract.
+pub fn inferx_valid_request(request: std.json.Value) -> bool {
+    let top_allowed: [str; 8] = [
+        "model",
+        "messages",
+        "max_tokens",
+        "stream",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "stream_options",
+    ]
+    if !ic_fields_allowed(request.clone(), top_allowed) { return false }
+    let model_val = kiro_core.json_get(request.clone(), "model") ?? kiro_core.json_null()
+    if !ic_valid_identifier(model_val, INFERX_MAX_ID_LEN) { return false }
+    let max_tok = kiro_core.json_get(request.clone(), "max_tokens") ?? kiro_core.json_null()
+    if !ic_valid_max_tokens(max_tok) { return false }
+    let stream_val = kiro_core.json_get(request.clone(), "stream") ?? kiro_core.json_null()
+    if stream_val.as_bool().is_none() { return false }
+    let msgs_val = kiro_core.json_get(request.clone(), "messages") ?? kiro_core.json_null()
+    if !ic_valid_messages(msgs_val) { return false }
+    if kiro_core.json_get(request.clone(), "tools") is .Some(t) {
+        if !ic_valid_tools(t) { return false }
+    }
+    if inferx_tool_choice(request.clone()).is_none() { return false }
+    if kiro_core.json_get(request.clone(), "parallel_tool_calls") is .Some(ptc) {
+        if ptc.as_bool().is_none() { return false }
+    }
+    if kiro_core.json_get(request, "stream_options") is .Some(so) {
+        let so_allowed: [str; 1] = ["include_usage"]
+        if !ic_fields_allowed(so.clone(), so_allowed) { return false }
+        let iu = kiro_core.json_get(so, "include_usage") ?? kiro_core.json_null()
+        if iu.as_bool().is_none() { return false }
+    }
+    true
+}
+
+// ----- Shared Contract Helpers (UUID, URL, Canonical JSON & Hashing) ------------------------
+
+/// Validates a canonical lowercase 36-char UUID (`8-4-4-4-12` lowercase hex, matching `src/routes_inferx.rs`).
+pub fn inferx_valid_uuid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0u64..36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' { return false }
+        } else {
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Validates an absolute `https://` URL without userinfo, query, or fragment (or with safe query for OAuth URLs).
+pub fn inferx_safe_authorization_url(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 2048u64 { return false }
+    match kiro_pool.parse_url(raw) {
+        .Ok(parsed) => parsed.scheme == "https" && !parsed.host.is_empty() && parsed.userinfo.is_none(),
+        .Err(_) => false,
+    }
+}
+
+priv fn ic_sort_str_indices(keys: [str]) -> Vec<u64> {
+    let idx = Vec.with_capacity<u64>(keys.len())
+    for i in 0u64..keys.len() { idx.push(i) }
+    // Insertion sort (small key counts per JSON object)
+    let i: u64 = 1u64
+    while i < idx.len() {
+        let cur = idx[i]
+        let cur_key = keys[cur]
+        let j = i
+        while j > 0u64 && keys[idx[j - 1u64]] > cur_key {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = cur
+        i += 1u64
+    }
+    idx
+}
+
+/// Produces a deterministic JSON representation with lexicographically sorted object keys
+/// so semantically identical requests hash to the same `request_hash`.
+pub fn inferx_canonical_json(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .Number { value: _ } => value.encode(),
+        .Str { value: _ } => value.encode(),
+        .List { items } => {
+            let out = std.text.with_capacity(32u64)
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(inferx_canonical_json(items.get(i).clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            // Deduplicate keys (last wins, matching JSON object lookup)
+            let dedup_keys = Vec.with_capacity<str>(n)
+            let dedup_vals = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                let v = values.get(i).clone()
+                let found: Option<u64> = .None
+                for j in 0u64..dedup_keys.len() {
+                    if dedup_keys[j] == k { found = .Some(j); break }
+                }
+                match found {
+                    .Some(pos) => { dedup_vals[pos] = move v },
+                    .None => {
+                        dedup_keys.push(move k)
+                        dedup_vals.push(move v)
+                    },
+                }
+            }
+            let order = ic_sort_str_indices(dedup_keys.view_of())
+            let out = std.text.with_capacity(64u64)
+            out.push("{")
+            for i in 0u64..order.len() {
+                if i > 0u64 { out.push(",") }
+                let pos = order[i]
+                out.push(kiro_core.json_str(dedup_keys[pos].clone()).encode())
+                out.push(":")
+                out.push(inferx_canonical_json(dedup_vals[pos].clone()))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// Produces a compact JSON representation preserving each object's exact key insertion order
+/// (matching Rust `serde_json` with `features = ["preserve_order"]` / `IndexMap::insert`).
+pub fn inferx_preserve_order_json(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .Number { value: _ } => value.encode(),
+        .Str { value: _ } => value.encode(),
+        .List { items } => {
+            let out = std.text.with_capacity(32u64)
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(inferx_preserve_order_json(items.get(i).clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            // Deduplicate keys while preserving first-seen insertion order (last value wins).
+            let dedup_keys = Vec.with_capacity<str>(n)
+            let dedup_vals = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                let v = values.get(i).clone()
+                let found: Option<u64> = .None
+                for j in 0u64..dedup_keys.len() {
+                    if dedup_keys[j] == k { found = .Some(j); break }
+                }
+                match found {
+                    .Some(pos) => { dedup_vals[pos] = move v },
+                    .None => {
+                        dedup_keys.push(move k)
+                        dedup_vals.push(move v)
+                    },
+                }
+            }
+            let out = std.text.with_capacity(64u64)
+            out.push("{")
+            for i in 0u64..dedup_keys.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(kiro_core.json_str(dedup_keys[i].clone()).encode())
+                out.push(":")
+                out.push(inferx_preserve_order_json(dedup_vals[i].clone()))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// Computes the Rust-compatible OpenSSL SHA-256 hex fingerprint of an imported credential
+/// document using insertion-ordered JSON (`serde_json/preserve_order`, `src/routes_inferx.rs:510`).
+pub fn inferx_import_fingerprint(document: std.json.Value) -> str needs { kiro_crypto.Native } {
+    let serialized = inferx_preserve_order_json(document)
+    try { kiro_crypto.sha256_hex(serialized)? } catch { _ => "" }
+}
+
+/// Computes the OpenSSL SHA-256 hex digest of an InferX request's canonical JSON payload.
+pub fn inferx_request_hash(
+    owner_id: str,
+    connection_id: str,
+    request: std.json.Value,
+) -> str needs { kiro_crypto.Native } {
+    let envelope = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut envelope, "ownerId", kiro_core.json_str(owner_id))
+    kiro_core.json_obj_set(mut envelope, "connectionId", kiro_core.json_str(connection_id))
+    kiro_core.json_obj_set(mut envelope, "request", request.clone())
+    let canonical = inferx_canonical_json(envelope)
+    try { kiro_crypto.sha256_hex(canonical)? } catch { _ => "" }
+}
+
+// ----- Unit Tests (ported from `src/inferx_contract.rs`) ------------------------------------
+
+priv fn ic_test_parse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { _ => kiro_core.json_null() }
+}
+
+test "inferx_contract: metering descriptor matches Rust contract" {
+    let m = inferx_metering()
+    assert kiro_core.json_get_i64(m.clone(), "version") == .Some(1i64)
+    assert kiro_core.json_get_str(m.clone(), "provider") == .Some("kiro")
+    assert kiro_core.json_get_str(m.clone(), "unit") == .Some("token")
+    assert kiro_core.json_pointer(m.clone(), "/input/method") == .Some(kiro_core.json_str("kiro-lb:payload-cl100k-image-area-v1"))
+    assert kiro_core.json_pointer(m, "/output/method") == .Some(kiro_core.json_str("kiro-lb:model-tokenizer-cjk-text-reasoning-tools-v1"))
+}
+
+test "inferx_contract: rejects silent converter fallbacks and incomplete tool history" {
+    let base = ic_test_parse("{\"model\":\"claude-sonnet-4\",\"stream\":true,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}]}")
+    assert inferx_valid_request(base.clone())
+
+    // required without declared tools
+    let r1 = base.clone()
+    kiro_core.json_obj_set(mut r1, "tool_choice", kiro_core.json_str("required"))
+    assert !inferx_valid_request(r1)
+
+    // string parallel_tool_calls
+    let r2 = base.clone()
+    kiro_core.json_obj_set(mut r2, "parallel_tool_calls", kiro_core.json_str("false"))
+    assert !inferx_valid_request(r2)
+
+    // unsupported tool type
+    let r3 = base.clone()
+    kiro_core.json_obj_set(mut r3, "tools", ic_test_parse("[{\"type\":\"web_search\"}]"))
+    assert !inferx_valid_request(r3)
+
+    // unsupported extra top-level field
+    let r4 = base.clone()
+    kiro_core.json_obj_set(mut r4, "store", kiro_core.json_bool(false))
+    assert !inferx_valid_request(r4)
+
+    // orphan tool result
+    let r5 = base.clone()
+    kiro_core.json_obj_set(mut r5, "messages", ic_test_parse("[{\"role\":\"tool\",\"tool_call_id\":\"missing\",\"content\":\"orphan\"}]"))
+    assert !inferx_valid_request(r5)
+
+    // unresolved pending assistant tool call
+    let r6 = base.clone()
+    kiro_core.json_obj_set(mut r6, "messages", ic_test_parse("[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"type\":\"function\",\"id\":\"call-1\",\"function\":{\"name\":\"test\",\"arguments\":\"{}\"}}]}]"))
+    assert !inferx_valid_request(r6)
+
+    // invalid image URLs (remote, svg, bad base64, wrong magic bytes)
+    let bad_urls: [str; 4] = [
+        "https://127.0.0.1/private",
+        "data:image/svg+xml;base64,PHN2Zz4=",
+        "data:image/png;base64,%%%",
+        "data:image/png;base64,aGVsbG8=",
+    ]
+    for i in 0u64..4u64 {
+        let ri = ic_test_parse("{\"model\":\"claude-sonnet-4\",\"stream\":true,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"${bad_urls[i]}\"}}]}]}")
+        assert !inferx_valid_request(ri)
+    }
+
+    // valid PNG magic header (`\x89PNG\r\n\x1a\n` -> `iVBORw0KGgo=`)
+    let valid_png = ic_test_parse("{\"model\":\"claude-sonnet-4\",\"stream\":true,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\",\"detail\":\"auto\"}}]}]}")
+    assert inferx_valid_request(valid_png)
+}
+
+test "inferx_contract: accepts parallel tool results in either order and rejects duplicates" {
+    let ok = ic_test_parse("{\"model\":\"claude-sonnet-4\",\"stream\":false,\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"check both\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"type\":\"function\",\"id\":\"c1\",\"function\":{\"name\":\"get_a\",\"arguments\":\"{}\"}},{\"type\":\"function\",\"id\":\"c2\",\"function\":{\"name\":\"get_b\",\"arguments\":\"{\\\"x\\\":1}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"b\"},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"a\"}]}")
+    assert inferx_valid_request(ok)
+
+    // Duplicate call ID rejected
+    let dup = ic_test_parse("{\"model\":\"claude-sonnet-4\",\"stream\":false,\"max_tokens\":64,\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"type\":\"function\",\"id\":\"c1\",\"function\":{\"name\":\"get_a\",\"arguments\":\"{}\"}},{\"type\":\"function\",\"id\":\"c1\",\"function\":{\"name\":\"get_b\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"a\"}]}")
+    assert !inferx_valid_request(dup)
+}
+
+test "inferx_contract: utf16_len counts BMP as 1 and astral emoji as 2" {
+    assert inferx_utf16_len("hello") == 5u64
+    assert inferx_utf16_len("한글") == 2u64
+    assert inferx_utf16_len("😀") == 2u64
+    assert inferx_utf16_len("a한😀") == 4u64
+}
+
+test "inferx_contract: ToolChoice and ToolGuard enforcement" {
+    let req = ic_test_parse("{\"model\":\"claude-sonnet-4\",\"stream\":true,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"alpha\",\"parameters\":{\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"beta\",\"parameters\":{\"type\":\"object\"}}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"alpha\"}}}")
+    assert inferx_valid_request(req.clone())
+    assert inferx_tool_choice(req.clone()) == .Some(InferxToolChoice.Named { name: "alpha" })
+
+    let prep_opt = inferx_prepare_tool_choice(req)
+    match prep_opt {
+        .Some((prepared, guard_init)) => {
+            let guard = guard_init
+            // Only selected tool kept
+            if kiro_core.json_get(prepared.clone(), "tools") is .Some(.List { items }) {
+                assert items.len() == 1u64
+            } else {
+                assert false
+            }
+            // Trailing developer reminder appended
+            if kiro_core.json_get(prepared, "messages") is .Some(.List { items }) {
+                assert items.len() == 2u64
+                assert kiro_core.json_get_str(items.get(1u64).clone(), "role") == .Some("developer")
+            } else {
+                assert false
+            }
+            assert !guard.satisfied()
+            assert !guard.allow(ic_test_parse("[{\"function\":{\"name\":\"beta\"}}]"))
+            assert guard.allow(ic_test_parse("[{\"function\":{\"name\":\"alpha\"}}]"))
+            assert guard.satisfied()
+        },
+        .None => assert false,
+    }
+
+    // Forbid removes tools and rejects any call
+    let req_none = ic_test_parse("{\"model\":\"claude-sonnet-4\",\"stream\":true,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"alpha\",\"parameters\":{\"type\":\"object\"}}}],\"tool_choice\":\"none\"}")
+    match inferx_prepare_tool_choice(req_none) {
+        .Some((prepared_none, guard_none_init)) => {
+            let guard_none = guard_none_init
+            assert kiro_core.json_get(prepared_none, "tools").is_none()
+            assert guard_none.satisfied()
+            assert !guard_none.allow(ic_test_parse("[{\"function\":{\"name\":\"alpha\"}}]"))
+        },
+        .None => assert false,
+    }
+}
+
+test "inferx_contract: canonical JSON and UUID validation" {
+    assert inferx_valid_uuid("01234567-89ab-4def-8123-456789abcdef")
+    assert !inferx_valid_uuid("01234567-89AB-4DEF-8123-456789ABCDEF")
+    assert !inferx_valid_uuid("not-a-uuid")
+
+    let a = ic_test_parse("{\"b\":2,\"a\":{\"z\":1,\"y\":2}}")
+    let b = ic_test_parse("{\"a\":{\"y\":2,\"z\":1},\"b\":2}")
+    assert inferx_canonical_json(a) == inferx_canonical_json(b)
+}
+
+test "inferx_contract: unicode_char_count and preserve_order import_fingerprint match Rust" {
+    assert inferx_unicode_char_count("hello") == 5u64
+    assert inferx_unicode_char_count("한글") == 2u64
+    assert inferx_unicode_char_count("😀") == 1u64
+    assert inferx_unicode_char_count("a한😀") == 3u64
+
+    provide { kiro_crypto.Native } {
+        let doc = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut doc, "accessToken", kiro_core.json_str("acc-1"))
+        kiro_core.json_obj_set(mut doc, "refreshToken", kiro_core.json_str("ref-1"))
+        kiro_core.json_obj_set(mut doc, "expiresAt", kiro_core.json_str("2026-01-01T00:00:00+00:00"))
+        kiro_core.json_obj_set(mut doc, "clientId", kiro_core.json_str("cid-1"))
+        kiro_core.json_obj_set(mut doc, "clientSecret", kiro_core.json_str("csec-1"))
+        kiro_core.json_obj_set(mut doc, "region", kiro_core.json_str("us-east-1"))
+        kiro_core.json_obj_set(mut doc, "startUrl", kiro_core.json_str("https://view.awsapps.com/start"))
+
+        let expected_json = "{\"accessToken\":\"acc-1\",\"refreshToken\":\"ref-1\",\"expiresAt\":\"2026-01-01T00:00:00+00:00\",\"clientId\":\"cid-1\",\"clientSecret\":\"csec-1\",\"region\":\"us-east-1\",\"startUrl\":\"https://view.awsapps.com/start\"}"
+        assert inferx_preserve_order_json(doc.clone()) == expected_json
+        // Must match Rust serde_json/preserve_order SHA-256, NOT alphabetically sorted JSON.
+        assert inferx_import_fingerprint(doc.clone()) == "c903e78a5b4e0a0509a691d4e365163d011202160f79294021bfae1850850957"
+        assert inferx_import_fingerprint(doc) != "31f88e52b2ef70cc56b2e2b43ba61b99206603661c5d43fbf40b89292b515357"
+    }
+}

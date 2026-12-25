@@ -1,0 +1,23 @@
+/// Embedded React dashboard static assets compiled into `.rodata` via C23 `#embed`.
+Package {
+    name: "kiro_assets"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "kiro_assets_count",
+            "kiro_assets_lookup_len",
+            "kiro_assets_copy",
+        ]
+        linux: Link {
+            c_sources: ["src/kiro_assets_shim.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-O2"]
+            libs: []
+        }
+        macos: Link {
+            c_sources: ["src/kiro_assets_shim.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-O2"]
+            libs: []
+        }
+    }
+}

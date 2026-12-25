@@ -1,0 +1,1469 @@
+/// `kirolb` Blood gateway entry point, CLI subcommands (`client`, `replay`, `--version`),
+/// complete HTTP router (100% parity with `src/main.rs`), pre-body auth/CSRF gate,
+/// concurrent `WorkerPool` + live SSE `StreamPump` + background maintenance loops.
+namespace kiro_server
+
+// ----- Route IDs ----------------------------------------------------------------------------
+
+priv const RT_HEALTH: u32 = 1u32
+priv const RT_HEALTHZ: u32 = 2u32
+priv const RT_METRICS: u32 = 3u32
+priv const RT_LLMS_TXT: u32 = 4u32
+priv const RT_AGENT_JSON: u32 = 5u32
+priv const RT_OPENAPI_JSON: u32 = 6u32
+priv const RT_DOCS: u32 = 7u32
+
+// Data plane (/v1/*)
+priv const RT_V1_MODELS: u32 = 10u32
+priv const RT_V1_MODEL_ID: u32 = 11u32
+priv const RT_V1_CHAT: u32 = 12u32
+priv const RT_V1_MESSAGES: u32 = 13u32
+priv const RT_V1_COUNT_TOKENS: u32 = 14u32
+priv const RT_V1_RESPONSES: u32 = 15u32
+priv const RT_V1_OPT_CHAT: u32 = 16u32
+priv const RT_V1_OPT_MESSAGES: u32 = 17u32
+priv const RT_V1_OPT_RESPONSES: u32 = 18u32
+priv const RT_V1_OPT_MODELS: u32 = 19u32
+priv const RT_V1_OPT_MODEL_ID: u32 = 20u32
+priv const RT_V1_OPT_COUNT: u32 = 21u32
+
+// Control plane (/api/dashboard/*)
+priv const RT_DASH_LOGIN: u32 = 31u32
+priv const RT_DASH_LOGOUT: u32 = 32u32
+priv const RT_DASH_KEYS_GET: u32 = 33u32
+priv const RT_DASH_KEYS_POST: u32 = 34u32
+priv const RT_DASH_KEYS_USAGE: u32 = 35u32
+priv const RT_DASH_KEY_PATCH: u32 = 36u32
+priv const RT_DASH_KEY_DELETE: u32 = 37u32
+priv const RT_DASH_OVERVIEW: u32 = 38u32
+priv const RT_DASH_UPDATES_CHECK: u32 = 39u32
+priv const RT_DASH_UPDATES_INSTALL: u32 = 40u32
+priv const RT_DASH_ACCOUNTS_GET: u32 = 41u32
+priv const RT_DASH_ACCOUNTS_POST: u32 = 42u32
+priv const RT_DASH_ACCOUNTS_USAGE: u32 = 43u32
+priv const RT_DASH_ACCOUNTS_REFRESH_USAGE: u32 = 44u32
+priv const RT_DASH_ACCOUNT_DELETE: u32 = 45u32
+priv const RT_DASH_ACCOUNT_ENABLED: u32 = 46u32
+priv const RT_DASH_DEVLOGIN_START: u32 = 47u32
+priv const RT_DASH_DEVLOGIN_STATUS: u32 = 48u32
+priv const RT_DASH_DEVLOGIN_CANCEL: u32 = 49u32
+priv const RT_DASH_DEVLOGIN_REGISTER: u32 = 50u32
+priv const RT_DASH_BRLOGIN_START: u32 = 51u32
+priv const RT_DASH_BRLOGIN_STATUS: u32 = 52u32
+priv const RT_DASH_BRLOGIN_CANCEL: u32 = 53u32
+priv const RT_DASH_BRLOGIN_CALLBACK: u32 = 54u32
+priv const RT_DASH_BRLOGIN_REGISTER: u32 = 55u32
+priv const RT_DASH_REQUEST_RATE: u32 = 56u32
+priv const RT_DASH_ENDPOINTS_GET: u32 = 57u32
+priv const RT_DASH_ENDPOINTS_PUT: u32 = 58u32
+priv const RT_DASH_ENDPOINTS_TEST: u32 = 59u32
+priv const RT_DASH_ENDPOINTS_PING: u32 = 60u32
+priv const RT_DASH_REQUEST_LOGS: u32 = 61u32
+priv const RT_DASH_REQUEST_LOG_DETAIL: u32 = 62u32
+priv const RT_DASH_DATA_GET: u32 = 63u32
+priv const RT_DASH_DATA_CLEAR: u32 = 64u32
+priv const RT_DASH_PROXIES_GET: u32 = 65u32
+priv const RT_DASH_PROXIES_PUT: u32 = 66u32
+priv const RT_DASH_CONCURRENCY_GET: u32 = 67u32
+priv const RT_DASH_TUNABLES_GET: u32 = 68u32
+priv const RT_DASH_TUNABLES_PUT: u32 = 69u32
+priv const RT_DASH_MODEL_COSTS: u32 = 70u32
+priv const RT_DASH_PROMPT_FILTER_GET: u32 = 71u32
+priv const RT_DASH_PROMPT_FILTER_PUT: u32 = 72u32
+priv const RT_DASH_MODELS_GET: u32 = 73u32
+priv const RT_DASH_MODELS_PUT: u32 = 74u32
+priv const RT_DASH_MODELS_REFRESH: u32 = 75u32
+
+// Internal handoff & account factory (/_internal/*)
+priv const RT_INT_HANDOFF_QUIESCE: u32 = 80u32
+priv const RT_INT_HANDOFF_ACTIVATE: u32 = 81u32
+priv const RT_INT_HANDOFF_READY: u32 = 82u32
+priv const RT_INT_ACCOUNTS_REGISTER: u32 = 83u32
+priv const RT_INT_ACCOUNTS_QUOTA: u32 = 84u32
+priv const RT_INT_ACCOUNTS_LOGIN_DIAG_GET: u32 = 85u32
+priv const RT_INT_ACCOUNTS_LOGIN_DIAG_POST: u32 = 86u32
+
+// Internal InferX control plane (/internal/inferx/v1/*)
+priv const RT_INFERX_CONN_GET: u32 = 90u32
+priv const RT_INFERX_CONN_PUT: u32 = 91u32
+priv const RT_INFERX_CONN_DELETE: u32 = 92u32
+priv const RT_INFERX_CONN_IMPORT: u32 = 93u32
+priv const RT_INFERX_CONN_POLL: u32 = 94u32
+priv const RT_INFERX_CONN_RECHECK: u32 = 95u32
+priv const RT_INFERX_REQ_GET: u32 = 96u32
+priv const RT_INFERX_REQ_POST: u32 = 97u32
+priv const RT_INFERX_REQ_DELETE: u32 = 98u32
+
+// Static SPA
+priv const RT_STATIC_ROOT: u32 = 110u32
+priv const RT_STATIC_CATCHALL: u32 = 111u32
+priv const RT_STATIC_ROOT_HEAD: u32 = 112u32
+priv const RT_STATIC_CATCHALL_HEAD: u32 = 113u32
+
+// ----- Route Table Registration -------------------------------------------------------------
+
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let worker_any = http.BodyPlan.Worker {}
+    let worker_login = http.BodyPlan.Worker { max_bytes: .Some(65_536u64) }
+    let worker_dash = http.BodyPlan.Worker { max_bytes: .Some(8_388_608u64) }
+    let worker_inferx_ctrl = http.BodyPlan.Worker { max_bytes: .Some(4_096u64) }
+    let worker_inferx_req = http.BodyPlan.Worker { max_bytes: .Some(INFERX_MAX_BODY) }
+
+    // Health, metrics, docs
+    b.add(http.Method.Get, "/health", RT_HEALTH)?
+    b.add(http.Method.Get, "/healthz", RT_HEALTHZ)?
+    b.add_with_plan(http.Method.Get, "/metrics", RT_METRICS, worker_any)?
+    b.add(http.Method.Get, "/llms.txt", RT_LLMS_TXT)?
+    b.add(http.Method.Get, "/.well-known/agent.json", RT_AGENT_JSON)?
+    b.add(http.Method.Get, "/openapi.json", RT_OPENAPI_JSON)?
+    b.add(http.Method.Get, "/docs", RT_DOCS)?
+
+    // Data plane (/v1/*)
+    b.add_with_plan(http.Method.Get, "/v1/models", RT_V1_MODELS, worker_any)?
+    b.add_with_plan(http.Method.Get, "/v1/models/{id}", RT_V1_MODEL_ID, worker_any)?
+    b.add_with_plan(http.Method.Post, "/v1/chat/completions", RT_V1_CHAT, worker_any)?
+    b.add_with_plan(http.Method.Post, "/v1/messages", RT_V1_MESSAGES, worker_any)?
+    b.add_with_plan(http.Method.Post, "/v1/messages/count_tokens", RT_V1_COUNT_TOKENS, worker_any)?
+    b.add_with_plan(http.Method.Post, "/v1/responses", RT_V1_RESPONSES, worker_any)?
+    b.add(http.Method.Options, "/v1/chat/completions", RT_V1_OPT_CHAT)?
+    b.add(http.Method.Options, "/v1/messages", RT_V1_OPT_MESSAGES)?
+    b.add(http.Method.Options, "/v1/responses", RT_V1_OPT_RESPONSES)?
+    b.add(http.Method.Options, "/v1/models", RT_V1_OPT_MODELS)?
+    b.add(http.Method.Options, "/v1/models/{id}", RT_V1_OPT_MODEL_ID)?
+    b.add(http.Method.Options, "/v1/messages/count_tokens", RT_V1_OPT_COUNT)?
+
+    // Control plane (/api/dashboard/*)
+    b.add_with_plan(http.Method.Post, "/api/dashboard/login", RT_DASH_LOGIN, worker_login)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/logout", RT_DASH_LOGOUT, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/keys", RT_DASH_KEYS_GET, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/keys", RT_DASH_KEYS_POST, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/keys/usage", RT_DASH_KEYS_USAGE, worker_dash)?
+    b.add_with_plan(http.Method.Patch, "/api/dashboard/keys/{id}", RT_DASH_KEY_PATCH, worker_dash)?
+    b.add_with_plan(http.Method.Delete, "/api/dashboard/keys/{id}", RT_DASH_KEY_DELETE, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/overview", RT_DASH_OVERVIEW, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/updates/check", RT_DASH_UPDATES_CHECK, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/updates/install", RT_DASH_UPDATES_INSTALL, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/accounts", RT_DASH_ACCOUNTS_GET, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/accounts", RT_DASH_ACCOUNTS_POST, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/accounts/usage", RT_DASH_ACCOUNTS_USAGE, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/accounts/refresh-usage", RT_DASH_ACCOUNTS_REFRESH_USAGE, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/accounts/device-login", RT_DASH_DEVLOGIN_START, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/accounts/device-login/{id}", RT_DASH_DEVLOGIN_STATUS, worker_dash)?
+    b.add_with_plan(http.Method.Delete, "/api/dashboard/accounts/device-login/{id}", RT_DASH_DEVLOGIN_CANCEL, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/accounts/device-login/{id}/register", RT_DASH_DEVLOGIN_REGISTER, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/accounts/browser-login", RT_DASH_BRLOGIN_START, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/accounts/browser-login/{id}", RT_DASH_BRLOGIN_STATUS, worker_dash)?
+    b.add_with_plan(http.Method.Delete, "/api/dashboard/accounts/browser-login/{id}", RT_DASH_BRLOGIN_CANCEL, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/accounts/browser-login/{id}/callback", RT_DASH_BRLOGIN_CALLBACK, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/accounts/browser-login/{id}/register", RT_DASH_BRLOGIN_REGISTER, worker_dash)?
+    b.add_with_plan(http.Method.Delete, "/api/dashboard/accounts/{label}", RT_DASH_ACCOUNT_DELETE, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/accounts/{label}/enabled", RT_DASH_ACCOUNT_ENABLED, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/request-rate", RT_DASH_REQUEST_RATE, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/endpoints", RT_DASH_ENDPOINTS_GET, worker_dash)?
+    b.add_with_plan(http.Method.Put, "/api/dashboard/endpoints", RT_DASH_ENDPOINTS_PUT, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/endpoints/test", RT_DASH_ENDPOINTS_TEST, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/endpoints/ping", RT_DASH_ENDPOINTS_PING, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/request-logs", RT_DASH_REQUEST_LOGS, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/request-logs/{id}", RT_DASH_REQUEST_LOG_DETAIL, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/data", RT_DASH_DATA_GET, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/data/clear", RT_DASH_DATA_CLEAR, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/proxies", RT_DASH_PROXIES_GET, worker_dash)?
+    b.add_with_plan(http.Method.Put, "/api/dashboard/proxies", RT_DASH_PROXIES_PUT, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/concurrency", RT_DASH_CONCURRENCY_GET, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/tunables", RT_DASH_TUNABLES_GET, worker_dash)?
+    b.add_with_plan(http.Method.Put, "/api/dashboard/tunables", RT_DASH_TUNABLES_PUT, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/model-costs", RT_DASH_MODEL_COSTS, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/prompt-filter", RT_DASH_PROMPT_FILTER_GET, worker_dash)?
+    b.add_with_plan(http.Method.Put, "/api/dashboard/prompt-filter", RT_DASH_PROMPT_FILTER_PUT, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/api/dashboard/models", RT_DASH_MODELS_GET, worker_dash)?
+    b.add_with_plan(http.Method.Put, "/api/dashboard/models", RT_DASH_MODELS_PUT, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/api/dashboard/models/refresh", RT_DASH_MODELS_REFRESH, worker_dash)?
+
+    // Internal handoff & account factory (/_internal/*)
+    b.add_with_plan(http.Method.Post, "/_internal/handoff/quiesce", RT_INT_HANDOFF_QUIESCE, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/_internal/handoff/activate", RT_INT_HANDOFF_ACTIVATE, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/_internal/handoff/ready", RT_INT_HANDOFF_READY, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/_internal/accounts/register", RT_INT_ACCOUNTS_REGISTER, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/_internal/accounts/quota", RT_INT_ACCOUNTS_QUOTA, worker_dash)?
+    b.add_with_plan(http.Method.Get, "/_internal/accounts/login-diagnostics", RT_INT_ACCOUNTS_LOGIN_DIAG_GET, worker_dash)?
+    b.add_with_plan(http.Method.Post, "/_internal/accounts/login-diagnostics", RT_INT_ACCOUNTS_LOGIN_DIAG_POST, worker_dash)?
+
+    // Internal InferX control plane
+    b.add_with_plan(http.Method.Get, "/internal/inferx/v1/connections/{id}", RT_INFERX_CONN_GET, worker_inferx_ctrl)?
+    b.add_with_plan(http.Method.Put, "/internal/inferx/v1/connections/{id}", RT_INFERX_CONN_PUT, worker_inferx_ctrl)?
+    b.add_with_plan(http.Method.Delete, "/internal/inferx/v1/connections/{id}", RT_INFERX_CONN_DELETE, worker_inferx_ctrl)?
+    b.add_with_plan(http.Method.Put, "/internal/inferx/v1/connections/{id}/import", RT_INFERX_CONN_IMPORT, worker_inferx_ctrl)?
+    b.add_with_plan(http.Method.Post, "/internal/inferx/v1/connections/{id}/poll", RT_INFERX_CONN_POLL, worker_inferx_ctrl)?
+    b.add_with_plan(http.Method.Post, "/internal/inferx/v1/connections/{id}/recheck", RT_INFERX_CONN_RECHECK, worker_inferx_ctrl)?
+    b.add_with_plan(http.Method.Get, "/internal/inferx/v1/requests/{id}", RT_INFERX_REQ_GET, worker_inferx_req)?
+    b.add_with_plan(http.Method.Post, "/internal/inferx/v1/requests/{id}", RT_INFERX_REQ_POST, worker_inferx_req)?
+    b.add_with_plan(http.Method.Delete, "/internal/inferx/v1/requests/{id}", RT_INFERX_REQ_DELETE, worker_inferx_req)?
+
+    // Static SPA (GET + HEAD)
+    b.add(http.Method.Get, "/", RT_STATIC_ROOT)?
+    b.add(http.Method.Head, "/", RT_STATIC_ROOT_HEAD)?
+    b.add(http.Method.Get, "/*path", RT_STATIC_CATCHALL)?
+    b.add(http.Method.Head, "/*path", RT_STATIC_CATCHALL_HEAD)?
+}
+
+// ----- Route Param Extraction Helpers -------------------------------------------------------
+
+priv fn path_after_prefix(req: http.Request, prefix: str) -> str {
+    let p = request_path_str(req)
+    kiro_core.strip_prefix(p, prefix) ?? ""
+}
+
+priv fn path_between(req: http.Request, prefix: str, suffix: str) -> str {
+    let p = request_path_str(req)
+    let a = kiro_core.strip_prefix(p, prefix) ?? ""
+    kiro_core.strip_suffix(a, suffix) ?? a
+}
+
+// ----- Reactor Exchange & Worker Handler Layers ---------------------------------------------
+
+priv fn is_dashboard_route(rid: u32) -> bool {
+    rid >= RT_DASH_LOGIN && rid <= RT_DASH_MODELS_REFRESH
+}
+
+priv fn is_v1_data_route(rid: u32) -> bool {
+    rid >= RT_V1_MODELS && rid <= RT_V1_RESPONSES
+}
+
+priv fn dispatch_worker_route(
+    app: AppState,
+    rid: u32,
+    req: http.Request,
+) -> http.Outcome needs {
+    std.tasks.Tasks,
+    kiro_sqlite.Native,
+    kiro_crypto.Native,
+    kiro_tiktoken.Native,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    if rid == RT_METRICS {
+        return http.Outcome.Reply(handle_metrics(app, req))
+    }
+    if rid == RT_V1_MODELS {
+        return http.Outcome.Reply(handle_models_list(app, req))
+    }
+    if rid == RT_V1_MODEL_ID {
+        let id = path_after_prefix(req, "/v1/models/")
+        return http.Outcome.Reply(handle_model_by_id(app, req, id))
+    }
+    if rid == RT_V1_CHAT {
+        return handle_v1_generation(app, req, PROTO_OPENAI)
+    }
+    if rid == RT_V1_MESSAGES {
+        return handle_v1_generation(app, req, PROTO_ANTHROPIC)
+    }
+    if rid == RT_V1_RESPONSES {
+        return handle_v1_generation(app, req, PROTO_RESPONSES)
+    }
+    if rid == RT_V1_COUNT_TOKENS {
+        return http.Outcome.Reply(handle_count_tokens(app, req))
+    }
+
+    // Dashboard routes
+    if rid == RT_DASH_LOGIN { return http.Outcome.Reply(handle_dash_login(app, req)) }
+    if rid == RT_DASH_LOGOUT { return http.Outcome.Reply(handle_dash_logout(app, req)) }
+    if rid == RT_DASH_KEYS_GET { return http.Outcome.Reply(handle_dash_list_keys(app)) }
+    if rid == RT_DASH_KEYS_POST { return http.Outcome.Reply(handle_dash_create_key(app, req)) }
+    if rid == RT_DASH_KEYS_USAGE { return http.Outcome.Reply(handle_dash_keys_usage(app)) }
+    if rid == RT_DASH_KEY_PATCH {
+        let id = path_after_prefix(req, "/api/dashboard/keys/")
+        return http.Outcome.Reply(handle_dash_patch_key(app, req, id))
+    }
+    if rid == RT_DASH_KEY_DELETE {
+        let id = path_after_prefix(req, "/api/dashboard/keys/")
+        return http.Outcome.Reply(handle_dash_delete_key(app, id))
+    }
+    if rid == RT_DASH_OVERVIEW { return http.Outcome.Reply(handle_dash_overview(app)) }
+    if rid == RT_DASH_UPDATES_CHECK { return http.Outcome.Reply(handle_dash_updates_check(app, app.updates, req)) }
+    if rid == RT_DASH_UPDATES_INSTALL { return http.Outcome.Reply(handle_dash_updates_install(app, app.updates, req)) }
+    if rid == RT_DASH_ACCOUNTS_GET { return http.Outcome.Reply(handle_dash_accounts(app)) }
+    if rid == RT_DASH_ACCOUNTS_POST { return http.Outcome.Reply(handle_dash_add_account(app, req)) }
+    if rid == RT_DASH_ACCOUNTS_USAGE { return http.Outcome.Reply(handle_dash_accounts_usage(app)) }
+    if rid == RT_DASH_ACCOUNTS_REFRESH_USAGE { return http.Outcome.Reply(handle_dash_refresh_usage(app)) }
+    if rid == RT_DASH_DEVLOGIN_START { return http.Outcome.Reply(handle_device_login_start(app, app.device_logins, req)) }
+    if rid == RT_DASH_DEVLOGIN_STATUS {
+        let id = path_after_prefix(req, "/api/dashboard/accounts/device-login/")
+        return http.Outcome.Reply(handle_device_login_status(app, app.device_logins, id))
+    }
+    if rid == RT_DASH_DEVLOGIN_CANCEL {
+        let id = path_after_prefix(req, "/api/dashboard/accounts/device-login/")
+        return http.Outcome.Reply(handle_device_login_cancel(app.device_logins, id))
+    }
+    if rid == RT_DASH_DEVLOGIN_REGISTER {
+        let id = path_between(req, "/api/dashboard/accounts/device-login/", "/register")
+        return http.Outcome.Reply(handle_device_login_register(app, app.device_logins, req, id))
+    }
+    if rid == RT_DASH_BRLOGIN_START { return http.Outcome.Reply(handle_browser_login_start(app, app.browser_logins, req)) }
+    if rid == RT_DASH_BRLOGIN_STATUS {
+        let id = path_after_prefix(req, "/api/dashboard/accounts/browser-login/")
+        return http.Outcome.Reply(handle_browser_login_status(app.browser_logins, id))
+    }
+    if rid == RT_DASH_BRLOGIN_CANCEL {
+        let id = path_after_prefix(req, "/api/dashboard/accounts/browser-login/")
+        return http.Outcome.Reply(handle_browser_login_cancel(app.browser_logins, id))
+    }
+    if rid == RT_DASH_BRLOGIN_CALLBACK {
+        let id = path_between(req, "/api/dashboard/accounts/browser-login/", "/callback")
+        return http.Outcome.Reply(handle_browser_login_callback(app, app.browser_logins, req, id))
+    }
+    if rid == RT_DASH_BRLOGIN_REGISTER {
+        let id = path_between(req, "/api/dashboard/accounts/browser-login/", "/register")
+        return http.Outcome.Reply(handle_browser_login_register(app, app.browser_logins, id))
+    }
+    if rid == RT_DASH_ACCOUNT_DELETE {
+        let label = path_after_prefix(req, "/api/dashboard/accounts/")
+        return http.Outcome.Reply(handle_dash_delete_account(app, label))
+    }
+    if rid == RT_DASH_ACCOUNT_ENABLED {
+        let label = path_between(req, "/api/dashboard/accounts/", "/enabled")
+        return http.Outcome.Reply(handle_dash_set_enabled(app, req, label))
+    }
+    if rid == RT_DASH_REQUEST_RATE { return http.Outcome.Reply(handle_dash_request_rate(app, req)) }
+    if rid == RT_DASH_ENDPOINTS_GET { return http.Outcome.Reply(handle_dash_endpoints_get(app)) }
+    if rid == RT_DASH_ENDPOINTS_PUT { return http.Outcome.Reply(handle_dash_endpoints_put(app, req)) }
+    if rid == RT_DASH_ENDPOINTS_TEST { return http.Outcome.Reply(handle_dash_endpoints_test(app, req)) }
+    if rid == RT_DASH_ENDPOINTS_PING { return http.Outcome.Reply(handle_dash_endpoints_ping(app, req)) }
+    if rid == RT_DASH_REQUEST_LOGS { return http.Outcome.Reply(handle_dash_request_logs(app, req)) }
+    if rid == RT_DASH_REQUEST_LOG_DETAIL {
+        let id = path_after_prefix(req, "/api/dashboard/request-logs/")
+        return http.Outcome.Reply(handle_dash_request_log_detail(app, id))
+    }
+    if rid == RT_DASH_DATA_GET { return http.Outcome.Reply(handle_dash_data_overview(app)) }
+    if rid == RT_DASH_DATA_CLEAR { return http.Outcome.Reply(handle_dash_data_clear(app, req)) }
+    if rid == RT_DASH_PROXIES_GET { return http.Outcome.Reply(handle_dash_proxies_get(app)) }
+    if rid == RT_DASH_PROXIES_PUT { return http.Outcome.Reply(handle_dash_proxies_put(app, req)) }
+    if rid == RT_DASH_CONCURRENCY_GET { return http.Outcome.Reply(handle_dash_concurrency_get(app)) }
+    if rid == RT_DASH_TUNABLES_GET { return http.Outcome.Reply(handle_dash_tunables_get(app)) }
+    if rid == RT_DASH_TUNABLES_PUT { return http.Outcome.Reply(handle_dash_tunables_put(app, req)) }
+    if rid == RT_DASH_MODEL_COSTS { return http.Outcome.Reply(handle_dash_model_costs()) }
+    if rid == RT_DASH_PROMPT_FILTER_GET { return http.Outcome.Reply(handle_dash_prompt_filter_get(app)) }
+    if rid == RT_DASH_PROMPT_FILTER_PUT { return http.Outcome.Reply(handle_dash_prompt_filter_put(app, req)) }
+    if rid == RT_DASH_MODELS_GET { return http.Outcome.Reply(handle_dash_models_get(app)) }
+    if rid == RT_DASH_MODELS_PUT { return http.Outcome.Reply(handle_dash_models_put(app, req)) }
+    if rid == RT_DASH_MODELS_REFRESH { return http.Outcome.Reply(handle_dash_models_refresh(app)) }
+
+    // Internal handoff & account factory routes
+    if rid == RT_INT_HANDOFF_QUIESCE { return http.Outcome.Reply(handle_handoff_quiesce(app, req)) }
+    if rid == RT_INT_HANDOFF_ACTIVATE { return http.Outcome.Reply(handle_handoff_activate(app, req)) }
+    if rid == RT_INT_HANDOFF_READY { return http.Outcome.Reply(handle_handoff_ready(app, req)) }
+    if rid == RT_INT_ACCOUNTS_REGISTER { return http.Outcome.Reply(handle_internal_register_account(app, req)) }
+    if rid == RT_INT_ACCOUNTS_QUOTA { return http.Outcome.Reply(handle_internal_account_quota(app, req)) }
+    if rid == RT_INT_ACCOUNTS_LOGIN_DIAG_GET { return http.Outcome.Reply(handle_internal_login_diagnostics_get(app, req)) }
+    if rid == RT_INT_ACCOUNTS_LOGIN_DIAG_POST { return http.Outcome.Reply(handle_internal_login_diagnostics_post(app, req)) }
+
+    // Internal InferX routes
+    if rid == RT_INFERX_CONN_GET {
+        let id = path_after_prefix(req, "/internal/inferx/v1/connections/")
+        return http.Outcome.Reply(handle_inferx_get_connection(app, app.inferx, req, id))
+    }
+    if rid == RT_INFERX_CONN_PUT {
+        let id = path_after_prefix(req, "/internal/inferx/v1/connections/")
+        return http.Outcome.Reply(handle_inferx_put_connection(app, app.inferx, req, id))
+    }
+    if rid == RT_INFERX_CONN_DELETE {
+        let id = path_after_prefix(req, "/internal/inferx/v1/connections/")
+        return http.Outcome.Reply(handle_inferx_delete_connection(app, app.inferx, req, id))
+    }
+    if rid == RT_INFERX_CONN_IMPORT {
+        let id = path_between(req, "/internal/inferx/v1/connections/", "/import")
+        return http.Outcome.Reply(handle_inferx_import_accounts(app, app.inferx, req, id))
+    }
+    if rid == RT_INFERX_CONN_POLL {
+        let id = path_between(req, "/internal/inferx/v1/connections/", "/poll")
+        return http.Outcome.Reply(handle_inferx_poll(app, app.inferx, req, id))
+    }
+    if rid == RT_INFERX_CONN_RECHECK {
+        let id = path_between(req, "/internal/inferx/v1/connections/", "/recheck")
+        return http.Outcome.Reply(handle_inferx_recheck(app, app.inferx, req, id))
+    }
+    if rid == RT_INFERX_REQ_GET {
+        let id = path_after_prefix(req, "/internal/inferx/v1/requests/")
+        return http.Outcome.Reply(handle_inferx_get_request(app, app.inferx, req, id))
+    }
+    if rid == RT_INFERX_REQ_POST {
+        let id = path_after_prefix(req, "/internal/inferx/v1/requests/")
+        return handle_inferx_post_request_outcome(app, app.inferx, req, id)
+    }
+    if rid == RT_INFERX_REQ_DELETE {
+        let id = path_after_prefix(req, "/internal/inferx/v1/requests/")
+        return http.Outcome.Reply(handle_inferx_cancel_request(app, app.inferx, req, id))
+    }
+    http.Outcome.Reply(detail_response(404u16, "Not Found"))
+}
+
+priv layer KiroWorkerHandler(app: AppState): http.WorkerHandler needs {
+    std.tasks.Tasks,
+    kiro_sqlite.Native,
+    kiro_crypto.Native,
+    kiro_tiktoken.Native,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid = meta.route_id
+        if is_v1_data_route(rid) {
+            app.enter_inflight()
+            app.enter_data_inflight()
+            app.streams.begin_request(meta.request_id, true)
+            let out = dispatch_worker_route(app, rid, req)
+            return match move out {
+                http.Outcome.Pull { head, flight } => {
+                    if !app.streams.bind_flight(meta.request_id, flight.raw()) {
+                        app.leave_data_inflight()
+                        app.leave_inflight()
+                    }
+                    http.Outcome.Pull { head: move head, flight }
+                },
+                other => {
+                    app.streams.end_request(meta.request_id)
+                    app.leave_data_inflight()
+                    app.leave_inflight()
+                    move other
+                },
+            }
+        }
+        if is_account_mutation_path(req.method(), request_path_str(req)) {
+            if app.is_quiesced() {
+                return http.Outcome.Reply(detail_response(503u16, "Gateway is quiesced for handoff"))
+            }
+            app.enter_inflight()
+            if app.is_quiesced() {
+                app.leave_inflight()
+                return http.Outcome.Reply(detail_response(503u16, "Gateway is quiesced for handoff"))
+            }
+            let out = dispatch_worker_route(app, rid, req)
+            app.leave_inflight()
+            return move out
+        }
+        dispatch_worker_route(app, rid, req)
+    }
+}
+
+priv layer KiroExchange(app: AppState, static_dir_override: Option<str>): http.Exchange needs {
+    std.tasks.Tasks,
+    kiro_sqlite.Native,
+    kiro_crypto.Native,
+    kiro_tiktoken.Native,
+    kiro_assets.Native,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let rid = meta.route_id
+        if rid == RT_V1_CHAT || rid == RT_V1_RESPONSES {
+            return preauthorize_v1(app, req, false)
+        }
+        if rid == RT_V1_MESSAGES || rid == RT_V1_COUNT_TOKENS {
+            return preauthorize_v1(app, req, true)
+        }
+        if is_dashboard_route(rid) {
+            let unauth_ok = rid == RT_DASH_LOGIN || rid == RT_DASH_LOGOUT
+            match dashboard_guard(app, req, unauth_ok) {
+                http.ExchangeHeadVerdict.Reply(resp) => return http.ExchangeHeadVerdict.Reply(move resp),
+                _ => {},
+            }
+        }
+        if is_account_mutation_path(req.method(), request_path_str(req)) && app.is_quiesced() {
+            return http.ExchangeHeadVerdict.Reply(detail_response(503u16, "Gateway is quiesced for handoff"))
+        }
+        http.ExchangeHeadVerdict.Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid = meta.route_id
+        if rid == RT_HEALTH { return http.Outcome.Reply(handle_health(app)) }
+        if rid == RT_HEALTHZ { return http.Outcome.Reply(handle_healthz(app)) }
+        if rid == RT_LLMS_TXT { return http.Outcome.Reply(response_llms_txt(req)) }
+        if rid == RT_AGENT_JSON { return http.Outcome.Reply(response_agent_json(req)) }
+        if rid == RT_OPENAPI_JSON { return http.Outcome.Reply(response_openapi_json()) }
+        if rid == RT_DOCS { return http.Outcome.Reply(response_swagger_html()) }
+        if rid == RT_V1_OPT_CHAT || rid == RT_V1_OPT_MESSAGES || rid == RT_V1_OPT_RESPONSES
+            || rid == RT_V1_OPT_MODELS || rid == RT_V1_OPT_MODEL_ID || rid == RT_V1_OPT_COUNT
+        {
+            return http.Outcome.Reply(v1_cors_preflight())
+        }
+        if rid == RT_STATIC_ROOT || rid == RT_STATIC_CATCHALL
+            || rid == RT_STATIC_ROOT_HEAD || rid == RT_STATIC_CATCHALL_HEAD
+        {
+            let is_head = rid == RT_STATIC_ROOT_HEAD || rid == RT_STATIC_CATCHALL_HEAD
+            return http.Outcome.Reply(serve_static_file(static_dir_override.clone(), request_path_str(req), is_head))
+        }
+        dispatch_worker_route(app, rid, req)
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        app.streams.pull(flight.raw(), mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if app.streams.on_request_close(meta.request_id) {
+            app.leave_data_inflight()
+            app.leave_inflight()
+        }
+    }
+}
+
+// ----- Background Pump & Maintenance Tasks --------------------------------------------------
+
+priv fn stream_pump_loop(move app: AppState) needs {
+    kiro_sqlite.Native,
+    kiro_crypto.Native,
+    kiro_tiktoken.Native,
+    std.sys.Clock,
+    std.sys.Fs,
+} {
+    loop {
+        let next_job = app.stream_jobs.pop_wait()
+        match move next_job {
+            .Some(job) => {
+                run_stream_job(app, move job)
+                app.stream_jobs.finish_job()
+            },
+            .None => break,
+        }
+    }
+    app.release()
+}
+
+/// Lazily spawns SSE stream pump workers on demand up to `max_pumps` (up to 64 concurrent
+/// streams, bounded safely below `PoolTasks` carrier cap), avoiding a fixed 4-stream bottleneck.
+priv fn stream_pump_supervisor(move app: AppState, max_pumps: u64) needs {
+    std.tasks.Tasks,
+    kiro_sqlite.Native,
+    kiro_crypto.Native,
+    kiro_tiktoken.Native,
+    std.sys.Clock,
+    std.sys.Fs,
+} {
+    let cap = std.num.max<u64>(1u64, max_pumps)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !std.tasks.scope_cancelled() {
+            let (should_spawn, closed) = app.stream_jobs.try_claim_spawn(cap)
+            if closed { break }
+            if should_spawn {
+                let t = fork { stream_pump_loop(app.share()) }
+                workers.push_linear(move t)
+                continue
+            }
+            app.stream_jobs.wait_signal(50_000_000u64)
+        }
+        workers.drain_with(|move t| {
+            t.join_ok()
+        })
+    }
+    app.release()
+}
+
+priv fn maintenance_loop(move app: AppState) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let flag = std.sync.WaitFlag.new()
+    let ticks: u64 = 0u64
+    let state_interval_ticks: u64 = std.num.max<u64>(5u64, (app.cfg.state_save_interval_seconds.to_u64()) * 5u64)
+    while !app.is_shutting_down() && !std.tasks.scope_cancelled() {
+        let _ = flag.wait_timeout(200_000_000u64)
+        if app.is_shutting_down() || std.tasks.scope_cancelled() { break }
+        ticks += 1u64
+        // Every 5s: flush token usage batch.
+        if ticks % 25u64 == 0u64 {
+            let _ = app.usage.flush(app.store)
+        }
+        // Every 30s: flush rate observations + prune expired InferX entries.
+        if ticks % 150u64 == 0u64 {
+            let obs = app.pool.drain_unsaved_observations()
+            if !obs.is_empty() {
+                if !kiro_pool.record_rate_observations(app.store, obs.view_of()) {
+                    app.pool.restore_unsaved_observations(obs)
+                }
+            }
+            let _ = kiro_pool.prune_rate_observations(app.store, app.cfg.rate_observation_retention_days)
+            let now_ms = (kiro_pool.now_f64() * 1000.0).to_i64()
+            let _ = app.inferx.prune(now_ms, 900_000i64)
+        }
+        // Every state_save_interval_seconds: save runtime state if dirty and not quiesced.
+        if ticks % state_interval_ticks == 0u64 && !app.is_quiesced() && app.pool.is_dirty() {
+            let _ = app.pool.save_state(app.store)
+        }
+        // Every hour (18000 * 200ms): prune request logs.
+        if ticks % 18_000u64 == 0u64 {
+            let _ = kiro_pool.prune_request_logs(app.store, app.cfg.request_log_retention_days)
+        }
+    }
+    flag.close()
+    let _ = app.usage.flush(app.store)
+    let obs_final = app.pool.drain_unsaved_observations()
+    if !obs_final.is_empty() {
+        let _ = kiro_pool.record_rate_observations(app.store, obs_final.view_of())
+    }
+    if !app.is_quiesced() {
+        let _ = app.pool.save_state(app.store)
+    }
+    app.release()
+}
+
+priv fn usage_refresh_loop(move app: AppState) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    if app.cfg.usage_refresh_interval_seconds <= 0i64 {
+        app.release()
+        return
+    }
+    let interval_secs: u64 = std.num.max<u64>(60u64, app.cfg.usage_refresh_interval_seconds.to_u64())
+    let flag = std.sync.WaitFlag.new()
+    let elapsed_ticks: u64 = 0u64
+    let target_ticks: u64 = interval_secs * 5u64
+    while !app.is_shutting_down() && !std.tasks.scope_cancelled() {
+        let _ = flag.wait_timeout(200_000_000u64)
+        if app.is_shutting_down() || std.tasks.scope_cancelled() { break }
+        elapsed_ticks += 1u64
+        if elapsed_ticks >= target_ticks {
+            elapsed_ticks = 0u64
+            if !app.is_quiesced() && app.pool.count() > 0u64 {
+                let _ = refresh_all_usage(app)
+            }
+        }
+    }
+    flag.close()
+    app.release()
+}
+
+priv fn probe_loop(move app: AppState) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let flag = std.sync.WaitFlag.new()
+    let startup_done = false
+    let startup_deadline = kiro_pool.now_f64() + 300.0
+    let last_generations: u64 = 0u64
+    let last_run: f64 = 0.0
+    let ticks: u64 = 0u64
+    while !app.is_shutting_down() && !std.tasks.scope_cancelled() {
+        let _ = flag.wait_timeout(500_000_000u64)
+        if app.is_shutting_down() || std.tasks.scope_cancelled() { break }
+        ticks += 1u64
+        // Check startup latency ping every 2s until done (5-minute deadline, 3 reps -> updates latency store).
+        if !startup_done && ticks % 4u64 == 0u64 {
+            let now = kiro_pool.now_f64()
+            if now >= startup_deadline {
+                startup_done = true
+            } else if kiro_pool.startup_probe_ready(app.pool, app.settings, app.is_quiesced()) {
+                let proxy_url: Option<str> = {
+                    let po = app.proxies.attempt_order(kiro_core.mono_ns())
+                    if !po.is_empty() { .Some(po[0u64].clone()) } else { .None }
+                }
+                let _ = kiro_pool.ping_endpoints(
+                    app.probe_lock,
+                    app.pool,
+                    app.http_pool,
+                    app.endpoints,
+                    app.settings,
+                    app.store,
+                    3i64,
+                    .None,
+                    .None,
+                    proxy_url,
+                    app.cfg.upstream_base_override.clone(),
+                )
+                startup_done = true
+                last_run = kiro_pool.now_f64()
+                last_generations = app.endpoints.generations()
+            }
+        } else if startup_done && ticks % 120u64 == 0u64 {
+            let now = kiro_pool.now_f64()
+            if !app.is_quiesced() && kiro_pool.scheduled_probe_due(app.settings, app.endpoints, last_generations, last_run, now) {
+                let proxy_url: Option<str> = {
+                    let po = app.proxies.attempt_order(kiro_core.mono_ns())
+                    if !po.is_empty() { .Some(po[0u64].clone()) } else { .None }
+                }
+                let _ = kiro_pool.ping_endpoints(
+                    app.probe_lock,
+                    app.pool,
+                    app.http_pool,
+                    app.endpoints,
+                    app.settings,
+                    app.store,
+                    1i64,
+                    .None,
+                    .None,
+                    proxy_url,
+                    app.cfg.upstream_base_override.clone(),
+                )
+                last_run = kiro_pool.now_f64()
+                last_generations = app.endpoints.generations()
+            }
+        }
+    }
+    flag.close()
+    app.release()
+}
+
+/// Runs startup account warm-up + initial usage refresh asynchronously when active,
+/// and handles asynchronous warm-up triggered by `/_internal/handoff/activate`.
+priv fn warmup_loop(move app: AppState) needs {
+    kiro_sqlite.Native,
+    kiro_crypto.Native,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if !app.is_quiesced() && !app.is_shutting_down() && !std.tasks.scope_cancelled() {
+        let px1 = Option.Some<kiro_pool.ProxyChain>(app.proxies.share())
+        let ready = app.pool.warm_up(
+            app.store,
+            app.http_pool,
+            app.cfg.token_refresh_threshold,
+            app.cfg.management_base_override.clone(),
+            px1,
+        )
+        if move px1 is .Some(px) { px.release() }
+        if !ready && app.pool.count() > 0u64 {
+            std.sys.Stdio.eprintln("WARN: No account initialized at startup; they will be retried on first use")
+        }
+        if !app.is_quiesced() && !app.is_shutting_down() && !std.tasks.scope_cancelled() && app.pool.count() > 0u64 {
+            let _ = refresh_all_usage(app)
+        }
+    }
+    while !app.is_shutting_down() && !std.tasks.scope_cancelled() {
+        app.wait_activation_warmup(500_000_000u64)
+        if app.is_shutting_down() || std.tasks.scope_cancelled() { break }
+        if app.take_activation_warmup() && !app.is_quiesced() {
+            let px2 = Option.Some<kiro_pool.ProxyChain>(app.proxies.share())
+            let _ = app.pool.warm_up(
+                app.store,
+                app.http_pool,
+                app.cfg.token_refresh_threshold,
+                app.cfg.management_base_override.clone(),
+                px2,
+            )
+            if move px2 is .Some(px) { px.release() }
+            if !app.is_quiesced() && !app.is_shutting_down() && !std.tasks.scope_cancelled() && app.pool.count() > 0u64 {
+                let _ = refresh_all_usage(app)
+            }
+        }
+    }
+    app.release()
+}
+
+/// Supervises `updates_loop` so standby (quiesced) slots wait for activation instead of exiting
+/// permanently, while exiting cleanly on process shutdown or pending self-update restart.
+priv fn updates_supervisor(
+    move app: AppState,
+    move updates: UpdateState,
+) needs {
+    kiro_sqlite.Native,
+    kiro_crypto.Native,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let flag = std.sync.WaitFlag.new()
+    while !app.is_shutting_down() && !std.tasks.scope_cancelled() {
+        if app.is_quiesced() {
+            let _ = flag.wait_timeout(500_000_000u64)
+            continue
+        }
+        updates_loop(app.share(), updates.share())
+        if updates.has_restart_pending() { break }
+    }
+    flag.close()
+    updates.release()
+    app.release()
+}
+
+/// Supervises `run_browser_callback_listener` so standby slots resume listening after activation.
+priv fn browser_callback_supervisor(
+    move app: AppState,
+    move browser_logins: BrowserLoginStore,
+) needs {
+    std.tasks.Tasks,
+    kiro_sqlite.Native,
+    kiro_crypto.Native,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+} {
+    let flag = std.sync.WaitFlag.new()
+    while !app.is_shutting_down() && !std.tasks.scope_cancelled() {
+        if app.is_quiesced() {
+            let _ = flag.wait_timeout(500_000_000u64)
+            continue
+        }
+        run_browser_callback_listener(app.share(), browser_logins.share())
+    }
+    flag.close()
+    browser_logins.release()
+    app.release()
+}
+
+// ----- Initialization, Binding & Banner -----------------------------------------------------
+
+priv fn bind_http_server(
+    host: str,
+    port: u16,
+    http_cfg: http.Config,
+    drain_ms: u64,
+) -> Result<(http.BoundServer, http.ServerHandle, str), str> needs { std.sys.Net } {
+    let trimmed = kiro_core.str_trim(host)
+    if kiro_core.strip_prefix(trimmed.clone(), "[") is .Some(rest) {
+        if kiro_core.strip_suffix(rest.clone(), "]") is .Some(inner) {
+            trimmed = inner
+        }
+    }
+    let ip_opt: Option<std.sys.IpAddr> = if trimmed.is_empty() {
+        .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED))
+    } else if trimmed == "localhost" {
+        .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
+    } else {
+        try {
+            .Some(std.sys.IpAddr.parse(trimmed.clone())?)
+        } catch {
+            _ => .None
+        }
+    }
+    let ip = match ip_opt {
+        .Some(v) => v,
+        .None => return .Err("invalid bind host '$host'"),
+    }
+    match ip {
+        std.sys.IpAddr.V4(v4) => {
+            let server_cfg = http.ServerConfig {
+                addr: v4.bits(),
+                port,
+                config: http_cfg,
+                drain_ms,
+            }
+            let bound: Result<(http.BoundServer, http.ServerHandle), str> = try {
+                .Ok(http.BoundServer.bind(server_cfg)?)
+            } catch {
+                e => .Err("failed to bind ${v4.text()}:$port (${e.kind})")
+            }
+            match move bound {
+                .Ok((s, h)) => .Ok((move s, move h, v4.text())),
+                .Err(e) => .Err(e),
+            }
+        },
+        std.sys.IpAddr.V6(v6) => {
+            let sock_addr = std.sys.SocketAddr.v6(v6, port)
+            let fd_res: Result<std.os.Fd, str> = try {
+                .Ok(std.sys.Net.listen(
+                    sock_addr,
+                    std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 },
+                )?)
+            } catch {
+                e => .Err("failed to bind [${v6.text()}]:$port (${e.kind})")
+            }
+            let fd = match move fd_res {
+                .Ok(f) => move f,
+                .Err(e) => return .Err(e),
+            }
+            let nb_res: Result<(), str> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                .Ok(())
+            } catch {
+                e => .Err("failed to set nonblocking on [${v6.text()}]:$port (${e.kind})")
+            }
+            if nb_res is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+            let actual_port: u16 = try {
+                std.sys.Net.local_port(fd)?
+            } catch {
+                _ => port
+            }
+            let server_cfg = http.ServerConfig {
+                addr: 0u32,
+                port: actual_port,
+                config: http_cfg,
+                drain_ms,
+            }
+            let (s, h) = http.BoundServer.from_listener(
+                move fd,
+                http.BoundAddr.Tcp { addr: 0u32, port: actual_port },
+                move server_cfg,
+            )
+            .Ok((move s, move h, "[${v6.text()}]"))
+        },
+    }
+}
+
+priv fn format_banner_base(host: str, port: u16) -> str {
+    let trimmed = kiro_core.str_trim(host)
+    if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "[::]" {
+        return "http://localhost:$port"
+    }
+    if kiro_core.str_contains(trimmed.clone(), ":") && kiro_core.strip_prefix(trimmed.clone(), "[").is_none() {
+        return "http://[$trimmed]:$port"
+    }
+    "http://$trimmed:$port"
+}
+
+priv fn print_banner(host: str, port: u16) needs { std.sys.Stdio } {
+    let base = format_banner_base(host, port)
+    stdout_line("")
+    stdout_line("  kiro-lb v$GATEWAY_VERSION [Blood Version]")
+    stdout_line("  Server running at: $base")
+    stdout_line("  API Docs:          $base/docs")
+    stdout_line("  Health Check:      $base/health")
+    stdout_line("")
+    stdout_line("  ──────────────────────────────────────────────────────────")
+    stdout_line("  Found a bug? Need help? Have questions?")
+    stdout_line("  -> https://github.com/minpeter/kiro-lb/issues")
+    stdout_line("  ──────────────────────────────────────────────────────────")
+    stdout_line("")
+}
+
+priv fn init_account_auths_and_catalogs(
+    app: AppState,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let ids = app.pool.account_ids()
+    let env_models = Vec.new<std.json.Value>()
+    if std.sys.Env.var("KIRO_SEED_MODELS") is .Some(raw) {
+        let parts = kiro_core.str_split_byte(raw, ',')
+        for p in parts {
+            let m = kiro_core.str_trim(p)
+            if !m.is_empty() {
+                let mo = kiro_core.json_empty_obj()
+                kiro_core.json_obj_set(mut mo, "modelId", kiro_core.json_str(m))
+                env_models.push(move mo)
+            }
+        }
+    }
+    for aid in ids {
+        let h_opt = app.pool.get(aid.clone())
+        if move h_opt is .Some(h) {
+            if h.auth is .None {
+                let kind = kiro_core.json_get_str(h.config.clone(), "type") ?? "internal"
+                let src = if kind == "sqlite" {
+                    kiro_pool.AuthSource.Sqlite { path: h.id.clone() }
+                } else if kind == "json" {
+                    kiro_pool.AuthSource.File { path: h.id.clone() }
+                } else {
+                    kiro_pool.AuthSource.Internal { id: h.id.clone() }
+                }
+                if kiro_pool.KiroAuth.from_source(app.store, src, kiro_core.REGION) is .Ok(a) {
+                    let _ = app.pool.set_account_auth(h.id.clone(), move a)
+                }
+            }
+            let m_list = Vec.new<std.json.Value>()
+            if kiro_core.json_get(h.config.clone(), "models") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let it = items.get(i).clone()
+                    if it.as_str() is .Some(ms) {
+                        let mo = kiro_core.json_empty_obj()
+                        kiro_core.json_obj_set(mut mo, "modelId", kiro_core.json_str(ms))
+                        m_list.push(move mo)
+                    } else {
+                        m_list.push(move it)
+                    }
+                }
+            }
+            if m_list.is_empty() && !env_models.is_empty() {
+                for i in 0u64..env_models.len() {
+                    m_list.push(env_models[i].clone())
+                }
+            }
+            if !m_list.is_empty() {
+                let _ = app.pool.update_account_models(aid.clone(), m_list)
+            }
+            h.release()
+        }
+    }
+    if kiro_pool.load_runtime_state(app.store) is .Some(doc) {
+        if kiro_core.json_get(doc, "model_to_accounts") is .Some(.Object { keys, values }) {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let per_acct = std.Map.new<str, Vec<std.json.Value>>()
+            for i in 0u64..n {
+                let mid = keys.get(i).clone()
+                if values.get(i).clone() is .List { items } {
+                    for j in 0u64..items.len() {
+                        if items.get(j).as_str() is .Some(aid) {
+                            let list = match per_acct.remove(aid) {
+                                .Some(existing) => move existing,
+                                .None => Vec.new<std.json.Value>(),
+                            }
+                            let mo = kiro_core.json_empty_obj()
+                            kiro_core.json_obj_set(mut mo, "modelId", kiro_core.json_str(mid.clone()))
+                            list.push(move mo)
+                            per_acct.insert(aid, move list)
+                        }
+                    }
+                }
+            }
+            let aks = per_acct.keys()
+            for aid in aks {
+                if per_acct.remove(aid) is .Some(ms) {
+                    let _ = app.pool.update_account_models(aid, ms)
+                }
+            }
+        }
+    }
+}
+
+pub fn build_app_state(cfg: kiro_core.Config) -> Result<AppState, str> needs {
+    kiro_sqlite.Native,
+    kiro_crypto.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let db_path = if cfg.data_dir.is_empty() {
+        "data/dashboard.sqlite3"
+    } else {
+        "${cfg.data_dir}/dashboard.sqlite3"
+    }
+    let home_dir = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    let store = match kiro_pool.Store.open(db_path.clone(), cfg.kiro_slot.clone(), home_dir) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err("Failed to open SQLite store '$db_path': $e"),
+    }
+    let http_pool = match kiro_pool.HttpPool.new(cfg.vpn_proxy_url.clone(), cfg.upstream_http2) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            store.release()
+            return .Err("Failed to initialize OpenSSL TLS pool: $e")
+        },
+    }
+    let settings = kiro_pool.RuntimeSettings.from_config(cfg.clone())
+    settings.load_all(store)
+    let concurrency = kiro_pool.ConcurrencyGate.new()
+    let loaded_tunables = settings.tunables()
+    concurrency.reconfigure(
+        loaded_tunables.max_concurrency.to_u64(),
+        loaded_tunables.max_account_concurrency.to_u64(),
+        loaded_tunables.queue_timeout_seconds,
+    )
+    let proxies = kiro_pool.ProxyChain.new()
+    proxies.load_from_store(store)
+    let endpoints = kiro_pool.EndpointRouter.new()
+    endpoints.load_latency(store)
+    let pool = kiro_pool.AccountManager.new(cfg.clone())
+    pool.load_credentials(store)
+    pool.load_state(store)
+    let obs_since = kiro_pool.now_f64() - (cfg.rate_window_seconds.to_f64() + 60.0)
+    pool.load_observations(kiro_pool.load_rate_observations(store, obs_since))
+    let initial_quiesced: u8 = if kiro_pool.can_write_runtime_state(store) { 0u8 } else { 1u8 }
+    let updates = UpdateState.new(detect_install_disabled_reason())
+    let app = AppState {
+        cfg: cfg.clone(),
+        store: move store,
+        api_keys: kiro_pool.ApiKeyCache.new(),
+        usage: kiro_pool.UsageTracker.new(),
+        settings: move settings,
+        http_pool: move http_pool,
+        proxies: move proxies,
+        concurrency: move concurrency,
+        endpoints: move endpoints,
+        pool: move pool,
+        inferx: InferxRuntime.new(),
+        browser_logins: BrowserLoginStore.new(),
+        device_logins: DeviceLoginStore.new(),
+        updates: move updates,
+        probe_lock: kiro_pool.ProbeLock.new(),
+        calibration: kiro_pool.InputCalibrationTracker.new(),
+        prompt_filter: kiro_core.PromptFilterTracker.new(),
+        streams: StreamRegistry.new(),
+        stream_jobs: StreamJobQueue.new(),
+        reactor_handle: std.sync.Shared.new_mutex<Option<http.ServerHandle>>(.None),
+        started_at: kiro_pool.now_f64(),
+        quiesced: std.sync.Shared.new<std.sync.Atomic<u8>>(std.sync.Atomic.new<u8>(initial_quiesced)),
+        data_plane_paused: std.sync.Shared.new<std.sync.Atomic<u8>>(std.sync.Atomic.new<u8>(0u8)),
+        inflight: std.sync.Shared.new<std.sync.Atomic<i64>>(std.sync.Atomic.new<i64>(0i64)),
+        data_inflight: std.sync.Shared.new<std.sync.Atomic<i64>>(std.sync.Atomic.new<i64>(0i64)),
+        drained: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        data_drained: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        mutation_lock: std.sync.Shared.new_mutex<i64>(0i64),
+        activate_pending: std.sync.Shared.new<std.sync.Atomic<u8>>(std.sync.Atomic.new<u8>(0u8)),
+        activate_wake: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        shutting_down: std.sync.Shared.new<std.sync.Atomic<u8>>(std.sync.Atomic.new<u8>(0u8)),
+    }
+    init_account_auths_and_catalogs(app)
+    .Ok(move app)
+}
+
+// ----- CLI Helpers --------------------------------------------------------------------------
+
+priv fn stdout_line(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("$s\n")? } catch { _ => () }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    stdout_line("kirolb $GATEWAY_VERSION — Kiro load-balancing gateway (Blood)")
+    stdout_line("")
+    stdout_line("USAGE:")
+    stdout_line("  kirolb [--host ADDR] [--port PORT]")
+    stdout_line("  kirolb client <setup|diagnose|status|restore> ...")
+    stdout_line("  kirolb replay <capture> [options]")
+    stdout_line("  kirolb --version | -V")
+}
+
+// ----- Server Lifecycle (under .env Overlay) ------------------------------------------------
+
+priv fn emit_startup_warnings(cfg: kiro_core.Config, host: str, account_count: u64, quiesced: bool) needs { std.sys.Stdio } {
+    if !cfg.dashboard_auth {
+        let local = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        let extra = if local {
+            ""
+        } else {
+            " and this gateway listens beyond loopback; publish it only on 127.0.0.1 (Docker: -p 127.0.0.1:8000:8000)"
+        }
+        std.sys.Stdio.eprintln(
+            "WARN: DASHBOARD_AUTH=false: the dashboard at / opens without a password$extra. /v1 still requires an API key.",
+        )
+    }
+    for i in 0u64..cfg.trusted_proxies.len() {
+        let entry = cfg.trusted_proxies[i].clone()
+        if !valid_proxy_entry(entry.clone()) {
+            std.sys.Stdio.eprintln(
+                "WARN: TRUSTED_PROXIES entry '$entry' is not an IP or CIDR and is ignored; X-Forwarded-For from that proxy will not be trusted",
+            )
+        }
+    }
+    if cfg.first_token_timeout >= cfg.streaming_read_timeout {
+        std.sys.Stdio.eprintln(
+            "WARN: FIRST_TOKEN_TIMEOUT (${cfg.first_token_timeout}s) >= STREAMING_READ_TIMEOUT (${cfg.streaming_read_timeout}s); the first should be lower",
+        )
+    }
+    if account_count == 0u64 {
+        std.sys.Stdio.eprintln(
+            "WARN: No account in the store yet. Open the dashboard and add one with device login.",
+        )
+    }
+    if quiesced {
+        std.sys.Stdio.eprintln(
+            "INFO: Standby slot: deferring account initialization until activation or first use",
+        )
+    }
+}
+
+priv fn close_sig_watcher(move sw: Result<std.sys.SignalWatcher, str>) needs { std.sys.Signals } {
+    if move sw is .Ok(w) {
+        let _ = try { std.sys.Signals.close(move w)? } catch { _ => () }
+    }
+}
+
+priv fn run_server(
+    cli_host: Option<str>,
+    cli_port: Option<u16>,
+    env_created: bool,
+    move sig_watcher_res: Result<std.sys.SignalWatcher, str>,
+) needs {
+    std.tasks.Tasks,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.os.Libc,
+    kiro_crypto.Native,
+    kiro_sqlite.Native,
+    kiro_tiktoken.Native,
+    kiro_assets.Native,
+} {
+    let cfg = kiro_core.Config.from_env()
+    let host = cli_host ?? cfg.server_host.clone()
+    let port = cli_port ?? cfg.server_port
+    let static_dir_override = resolve_static_dir_override()
+
+    let _ = kiro_core.warm_up_tokenizer()
+
+    let app = match build_app_state(cfg.clone()) {
+        .Ok(a) => move a,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("kirolb startup error: $msg")
+            close_sig_watcher(move sig_watcher_res)
+            std.os.exit(1u8)
+            return
+        },
+    }
+
+    let http_cfg = http.Config {
+        max_body: 536_870_912u64,
+        idle_ms: 300_000u64,
+        write_ms: 600_000u64,
+    }
+    let bound_triple = match bind_http_server(host.clone(), port, http_cfg, 60_000u64) {
+        .Ok(triple) => move triple,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("kirolb bind error: $msg")
+            close_sig_watcher(move sig_watcher_res)
+            app.release()
+            std.os.exit(1u8)
+            return
+        },
+    }
+    let (server, handle, bind_display) = move bound_triple
+    let bound_port = handle.port()
+    app.set_server_handle(handle.share())
+
+    print_banner(host.clone(), bound_port)
+    if env_created {
+        stdout_line("  No .env found: created .env and .env.example with fresh credentials.")
+        stdout_line("  Read credentials from the private .env file.")
+        stdout_line("")
+    }
+    emit_startup_warnings(cfg.clone(), host.clone(), app.pool.count(), app.is_quiesced())
+    let quiesce_note = if app.is_quiesced() { " (quiesced: not the active writer)" } else { "" }
+    std.sys.Stdio.eprintln(
+        "kiro-lb $GATEWAY_VERSION listening on http://$bind_display:$bound_port with ${app.pool.count()} account(s)$quiesce_note",
+    )
+
+    let max_w = http.WorkerPool.max_workers()
+    let worker_count = std.num.min<u64>(max_w, 8u64)
+    let carriers = std.tasks.Tasks.carrier_limit()
+    let reserved = worker_count + 10u64
+    let max_pumps: u64 = if carriers > reserved {
+        std.num.min<u64>(64u64, carriers - reserved)
+    } else {
+        4u64
+    }
+    let pool_res: Result<http.WorkerPool, str> = try {
+        .Ok(http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 256u64 },
+            workers: worker_count,
+            max_response_bytes: 0u64,
+        })?)
+    } catch {
+        _ => .Err("failed to allocate HTTP worker pool")
+    }
+    let worker_pool = match move pool_res {
+        .Ok(wp) => move wp,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("kirolb error: $msg")
+            close_sig_watcher(move sig_watcher_res)
+            server.close()
+            handle.release()
+            app.clear_server_handle()
+            app.release()
+            std.os.exit(1u8)
+            return
+        },
+    }
+
+    let wp_lane = worker_pool.share()
+    let app_worker = app.share()
+    let app_ex = app.share()
+
+    provide {
+        http.SseHub.None,
+        http.PipeLane.None,
+        http.Ticker.None,
+        KiroWorkerHandler(app_worker),
+        http.WorkerLane.FromPool(wp_lane),
+        KiroExchange(app_ex, static_dir_override),
+    } {
+        scope {
+            let t_wp = fork {
+                let wp = worker_pool.share()
+                wp.run()
+                wp.release()
+            }
+            let t_pumps = fork { stream_pump_supervisor(app.share(), max_pumps) }
+            let t_ix_pump = fork { inferx_stream_pump_loop(app.share()) }
+            let t_m = fork { maintenance_loop(app.share()) }
+            let t_u = fork { usage_refresh_loop(app.share()) }
+            let t_probe = fork { probe_loop(app.share()) }
+            let t_warm = fork { warmup_loop(app.share()) }
+            let t_upd = fork { updates_supervisor(app.share(), app.updates.share()) }
+            let t_bl = fork { browser_callback_supervisor(app.share(), app.browser_logins.share()) }
+
+            let run_res: Result<(), str> = match move sig_watcher_res {
+                .Ok(watcher) => {
+                    let r: Result<(), str> = try {
+                        server.run_on_signals(watcher)?
+                        .Ok(())
+                    } catch {
+                        std.sys.IoError { .. } => .Err("server io error"),
+                        http.RouteConflict.Duplicate { path, .. } => .Err("route table conflict: duplicate $path"),
+                        http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => .Err("route table conflict: ambiguous param $first_path vs $second_path"),
+                        http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => .Err("route table conflict: ambiguous affix $first_path vs $second_path"),
+                        http.RouteConflict.DuplicateRouteId { id } => .Err("route table conflict: duplicate route id $id"),
+                        http.RouteConflict.InvalidPattern { path, reason, .. } => .Err("route table conflict: invalid pattern $path ($reason)"),
+                        http.RouteConflict.BacktrackLimitExceeded { .. } => .Err("route table conflict: backtrack limit exceeded"),
+                    }
+                    let _ = try { std.sys.Signals.close(move watcher)? } catch { _ => () }
+                    r
+                },
+                .Err(_) => try {
+                    server.run()?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { .. } => .Err("server io error"),
+                    http.RouteConflict.Duplicate { path, .. } => .Err("route table conflict: duplicate $path"),
+                    http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => .Err("route table conflict: ambiguous param $first_path vs $second_path"),
+                    http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => .Err("route table conflict: ambiguous affix $first_path vs $second_path"),
+                    http.RouteConflict.DuplicateRouteId { id } => .Err("route table conflict: duplicate route id $id"),
+                    http.RouteConflict.InvalidPattern { path, reason, .. } => .Err("route table conflict: invalid pattern $path ($reason)"),
+                    http.RouteConflict.BacktrackLimitExceeded { .. } => .Err("route table conflict: backtrack limit exceeded"),
+                },
+            }
+            if run_res is .Err(msg) {
+                std.sys.Stdio.eprintln("kirolb server stopped: $msg")
+            }
+
+            // Signal all background tasks and worker pools to drain and exit cleanly.
+            // Stop maintenance_loop BEFORE marking quiesced so an active slot persists its final runtime state.
+            app.set_shutting_down(true)
+            app.updates.close_install_queue()
+            app.stream_jobs.close()
+            app.inferx.close_stream_jobs()
+            worker_pool.close()
+            t_wp.join_ok()
+            t_pumps.join_ok()
+            t_ix_pump.join_ok()
+            t_m.join_ok()
+            t_u.join_ok()
+            t_probe.join_ok()
+            t_warm.join_ok()
+            app.set_quiesced(true)
+            t_upd.join_ok()
+            t_bl.join_ok()
+        }
+    }
+
+    let should_restart = has_restart_pending(app.updates)
+    let restart_updates = app.updates.share()
+
+    worker_pool.release()
+    wp_lane.release()
+    handle.release()
+    app_worker.release()
+    app_ex.release()
+    app.clear_server_handle()
+    app.release()
+
+    if should_restart {
+        if exec_restarted_binary(restart_updates) is .Err(msg) {
+            std.sys.Stdio.eprintln("kirolb restart failed: $msg")
+            restart_updates.release()
+            std.os.exit(1u8)
+            return
+        }
+    }
+    restart_updates.release()
+}
+
+// ----- Entry Point --------------------------------------------------------------------------
+
+pub fn main() {
+    provide {
+        std.sys.Host,
+        std.sys.ProcSys,
+        std.os.Libc,
+        kiro_crypto.Native,
+        kiro_sqlite.Native,
+        kiro_tiktoken.Native,
+        kiro_assets.Native,
+    } {
+        let args = std.os.args()
+        if args.len() >= 1u64 {
+            let cmd = args[0u64]
+            if cmd == "--version" || cmd == "-V" {
+                stdout_line("kirolb $GATEWAY_VERSION")
+                return
+            }
+            if cmd == "--help" || cmd == "-h" {
+                print_usage()
+                return
+            }
+            if cmd == "client" {
+                let sub = Vec.new<str>()
+                for j in 1u64..args.len() { sub.push(args[j].clone()) }
+                let code = run_client_cli(sub.view_of())
+                if code != 0i32 {
+                    std.os.exit(code.to_u8())
+                }
+                return
+            }
+            if cmd == "replay" {
+                let sub = Vec.new<str>()
+                for j in 1u64..args.len() { sub.push(args[j].clone()) }
+                let rep = kiro_core.replay_cli(sub.view_of())
+                for line in rep.stdout_lines { stdout_line(line) }
+                for line in rep.stderr_lines {
+                    std.sys.Stdio.eprintln(line)
+                }
+                if rep.exit_code != 0i32 {
+                    std.os.exit(rep.exit_code.to_u8())
+                }
+                return
+            }
+        }
+
+        let cli_host: Option<str> = .None
+        let cli_port: Option<u16> = .None
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--version" || a == "-V" {
+                stdout_line("kirolb $GATEWAY_VERSION")
+                return
+            } else if a == "--help" || a == "-h" {
+                print_usage()
+                return
+            } else if a == "--host" && i + 1u64 < args.len() {
+                cli_host = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            } else if a == "--port" && i + 1u64 < args.len() {
+                if kiro_core.parse_u64(args[i + 1u64]) is .Some(p) && p <= 65_535u64 {
+                    cli_port = .Some(p.to_u16())
+                }
+                i += 2u64
+                continue
+            }
+            i += 1u64
+        }
+
+        let (env_created, dotenv_patch) = match bootstrap_and_load_dotenv() {
+            .Ok(pair) => move pair,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("Cannot create or load .env: $msg")
+                std.os.exit(1u8)
+                return
+            },
+        }
+        // Block SIGINT/SIGTERM on the main thread BEFORE PoolTasks/WorkerPool spawn carrier threads
+        // so every worker inherits the blocked signal mask and signals route cleanly to signalfd.
+        let sig_list: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+        let sig_watcher_res: Result<std.sys.SignalWatcher, str> = try {
+            .Ok(std.sys.Signals.open(sig_list)?)
+        } catch {
+            _ => .Err("signals unavailable")
+        }
+        provide {
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            std.sys.Env.Overlay(move dotenv_patch),
+        } {
+            run_server(cli_host, cli_port, env_created, move sig_watcher_res)
+        }
+    }
+}
+
+test "register_routes compiles without RouteConflict" {
+    let b = http.RouterBuilder.new()
+    let compiled: Result<http.Router, str> = try {
+        register_routes(mut b)?
+        .Ok(b.compile()?)
+    } catch {
+        http.RouteConflict.Duplicate { path, .. } => .Err("duplicate: $path"),
+        http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => .Err("ambiguous param: $first_path vs $second_path"),
+        http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => .Err("ambiguous affix: $first_path vs $second_path"),
+        http.RouteConflict.DuplicateRouteId { id } => .Err("duplicate id: $id"),
+        http.RouteConflict.InvalidPattern { path, reason, .. } => .Err("invalid pattern $path: $reason"),
+        http.RouteConflict.BacktrackLimitExceeded { .. } => .Err("backtrack limit"),
+    }
+    assert compiled is .Ok(_)
+}

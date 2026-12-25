@@ -1,0 +1,495 @@
+/// Runtime configuration, fallback model table, region validation, and URL builders.
+namespace kiro_core
+
+pub const APP_VERSION: str = "0.2.20"
+pub const APP_TITLE: str = "kiro-lb"
+pub const REGION: str = "us-east-1"
+pub const KIRO_BUILDER_ID_PROFILE_ARN: str =
+    "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX"
+pub const MAX_RETRIES: u32 = 3u32
+pub const BASE_RETRY_DELAY: f64 = 1.0
+pub const ERROR_BODY_READ_TIMEOUT: f64 = 5.0
+pub const MODEL_CACHE_TTL: u64 = 3600u64
+pub const DEFAULT_MAX_INPUT_TOKENS: u64 = 200_000u64
+pub const MINIMUM_ROUTING_WEIGHT: f64 = 1e-9
+
+@derive(std.Eq, std.Show)
+pub struct FallbackModel {
+    pub model_id: str,
+    pub max_input_tokens: u64,
+    pub max_output_tokens: u64,
+}
+
+pub fn fallback_models() -> Vec<FallbackModel> {
+    let out = Vec.new<FallbackModel>()
+    out.push(FallbackModel { model_id: "auto", max_input_tokens: 1_000_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "claude-sonnet-4", max_input_tokens: 200_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "claude-sonnet-4.5", max_input_tokens: 200_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "claude-sonnet-4.6", max_input_tokens: 1_000_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "claude-haiku-4.5", max_input_tokens: 200_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "claude-haiku-5.5", max_input_tokens: 1_000_000u64, max_output_tokens: 128_000u64 })
+    out.push(FallbackModel { model_id: "claude-opus-4.5", max_input_tokens: 200_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "claude-opus-4.6", max_input_tokens: 1_000_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "claude-opus-4.7", max_input_tokens: 1_000_000u64, max_output_tokens: 128_000u64 })
+    out.push(FallbackModel { model_id: "claude-opus-4.8", max_input_tokens: 1_000_000u64, max_output_tokens: 128_000u64 })
+    out.push(FallbackModel { model_id: "claude-opus-5", max_input_tokens: 1_000_000u64, max_output_tokens: 128_000u64 })
+    out.push(FallbackModel { model_id: "claude-opus-5.5", max_input_tokens: 1_000_000u64, max_output_tokens: 128_000u64 })
+    out.push(FallbackModel { model_id: "claude-sonnet-5", max_input_tokens: 1_000_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "claude-sonnet-5.5", max_input_tokens: 1_000_000u64, max_output_tokens: 128_000u64 })
+    out.push(FallbackModel { model_id: "deepseek-3.2", max_input_tokens: 164_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "glm-5", max_input_tokens: 200_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "kimi-k3", max_input_tokens: 1_048_576u64, max_output_tokens: 128_000u64 })
+    out.push(FallbackModel { model_id: "minimax-m2.1", max_input_tokens: 196_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "minimax-m2.5", max_input_tokens: 196_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "qwen3-coder-next", max_input_tokens: 256_000u64, max_output_tokens: 64_000u64 })
+    out.push(FallbackModel { model_id: "gpt-5.6-sol", max_input_tokens: 1_000_000u64, max_output_tokens: 128_000u64 })
+    out.push(FallbackModel { model_id: "gpt-5.6-terra", max_input_tokens: 1_000_000u64, max_output_tokens: 128_000u64 })
+    out.push(FallbackModel { model_id: "gpt-5.6-luna", max_input_tokens: 1_000_000u64, max_output_tokens: 128_000u64 })
+    out
+}
+
+pub fn is_hidden_from_list(id: str) -> bool {
+    id == "auto"
+}
+
+pub fn resolve_model_alias(external: str) -> Option<str> {
+    if external == "auto-kiro" { .Some("auto") } else { .None }
+}
+
+pub fn model_alias_keys() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("auto-kiro")
+    out
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DebugMode {
+    Off,
+    Errors,
+    All,
+}
+
+pub struct Config {
+    pub server_host: str,
+    pub server_port: u16,
+    pub upstream_http2: bool,
+    pub proxy_api_key: str,
+    pub vpn_proxy_url: str,
+    pub token_refresh_threshold: i64,
+    pub tool_description_max_length: u64,
+    pub log_level: str,
+    pub first_token_timeout: f64,
+    pub streaming_read_timeout: f64,
+    pub first_token_max_retries: u32,
+    pub endpoint_rotation: bool,
+    pub endpoint_order: Vec<str>,
+    pub endpoint_cooldown_seconds: f64,
+    pub shorten_claude_tools: bool,
+    pub claude_write_hint: bool,
+    pub shorten_tool_threshold: u64,
+    pub debug_mode: DebugMode,
+    pub debug_dir: str,
+    pub debug_capture_content: bool,
+    pub debug_capture_success: bool,
+    pub debug_capture_max_bytes: i64,
+    pub debug_capture_retention: i64,
+    pub max_payload_tokens: i64,
+    pub max_payload_bytes: i64,
+    pub auto_trim_payload: bool,
+    pub web_search_enabled: bool,
+    pub account_recovery_timeout: i64,
+    pub account_max_backoff_multiplier: f64,
+    pub account_probabilistic_retry_chance: f64,
+    pub account_rate_limit_cooldown: i64,
+    pub account_quota_quarantine: i64,
+    pub account_quota_reset_margin: i64,
+    pub account_quota_quarantine_max: i64,
+    pub account_suspension_quarantine: i64,
+    pub account_auth_dead_quarantine: i64,
+    pub rate_window_seconds: i64,
+    pub rate_estimate_window_seconds: i64,
+    pub rate_observation_retention_days: i64,
+    pub request_log_retention_days: i64,
+    pub account_cache_ttl: i64,
+    pub state_save_interval_seconds: i64,
+    pub usage_refresh_interval_seconds: i64,
+    pub quota_weighted_routing: bool,
+    pub unknown_quota_weight: f64,
+    pub depleted_quota_weight: f64,
+    pub session_affinity_ttl_seconds: u64,
+    pub session_affinity_capacity: u64,
+    pub dashboard_password: str,
+    pub dashboard_auth: bool,
+    pub dashboard_secure_cookie: Option<bool>,
+    pub tokenhub_dashboard_url: Option<str>,
+    pub data_dir: str,
+    pub static_dir: str,
+    pub kiro_slot: str,
+    pub handoff_secret: str,
+    pub metrics_token: str,
+    pub trusted_proxies: Vec<str>,
+    pub free_tier_subscription_types: Vec<str>,
+    pub refresh_lease_wait_seconds: f64,
+    pub kiro_lb_container: bool,
+    pub upstream_base_override: Option<str>,
+    pub management_base_override: Option<str>,
+    pub inferx_control_token: str,
+}
+
+priv fn env_str(name: str, default: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? default
+}
+
+priv fn env_bool(name: str, default: bool) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let l = to_ascii_lower(v)
+            l == "true" || l == "1" || l == "yes"
+        },
+        .None => default,
+    }
+}
+
+priv fn env_i64(name: str, default: i64) -> i64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => parse_i64(v) ?? default,
+        .None => default,
+    }
+}
+
+priv fn env_u64(name: str, default: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => parse_u64(v) ?? default,
+        .None => default,
+    }
+}
+
+priv fn env_f64(name: str, default: f64) -> f64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => parse_f64(v) ?? default,
+        .None => default,
+    }
+}
+
+priv fn bounded_debug_int(name: str, default: i64, min_val: i64, max_val: i64) -> i64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => match parse_i64(v) {
+            .Some(n) if n >= min_val && n <= max_val => n,
+            _ => default,
+        },
+        .None => default,
+    }
+}
+
+priv fn env_list(name: str, default: str) -> Vec<str> needs { std.sys.Env } {
+    let raw = env_str(name, default)
+    let parts = str_split_byte(raw, ',')
+    let out = Vec.new<str>()
+    for p in parts {
+        let t = str_trim(p)
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    let dm_str = to_ascii_lower(env_str("DEBUG_MODE", ""))
+    let debug_mode = if dm_str == "errors" {
+        DebugMode.Errors
+    } else if dm_str == "all" {
+        DebugMode.All
+    } else {
+        DebugMode.Off
+    }
+    let port_u64 = env_u64("SERVER_PORT", 8000u64)
+    let server_port: u16 = if port_u64 <= 65535u64 { port_u64.to_u16() } else { 8000u16 }
+    let secure_cookie: Option<bool> = match std.sys.Env.var("DASHBOARD_SECURE_COOKIE") {
+        .Some(v) => {
+            let l = to_ascii_lower(v)
+            .Some(l == "true" || l == "1" || l == "yes")
+        },
+        .None => .None,
+    }
+    let th_url: Option<str> = dashboard_link(env_str("TOKENHUB_DASHBOARD_URL", ""))
+    let upstream_override: Option<str> = match std.sys.Env.var("KIRO_UPSTREAM_BASE_URL") {
+        .Some(v) if !str_trim(v).is_empty() => .Some(str_trim(v)),
+        _ => .None,
+    }
+    let mgmt_override: Option<str> = match std.sys.Env.var("KIRO_TEST_MANAGEMENT_URL") {
+        .Some(v) if !str_trim(v).is_empty() => .Some(str_trim(v)),
+        _ => .None,
+    }
+    Config {
+        server_host: env_str("SERVER_HOST", "0.0.0.0"),
+        server_port,
+        upstream_http2: eq_ascii_ignore_case(env_str("UPSTREAM_HTTP2", "false"), "true"),
+        proxy_api_key: env_str("PROXY_API_KEY", ""),
+        vpn_proxy_url: env_str("VPN_PROXY_URL", ""),
+        token_refresh_threshold: env_i64("TOKEN_REFRESH_THRESHOLD", 960i64),
+        tool_description_max_length: env_u64("TOOL_DESCRIPTION_MAX_LENGTH", 10_000u64),
+        log_level: to_ascii_upper(env_str("LOG_LEVEL", "INFO")),
+        first_token_timeout: env_f64("FIRST_TOKEN_TIMEOUT", 15.0),
+        streaming_read_timeout: env_f64("STREAMING_READ_TIMEOUT", 300.0),
+        first_token_max_retries: env_u64("FIRST_TOKEN_MAX_RETRIES", 3u64).to_u32(),
+        endpoint_rotation: env_bool("KIRO_ENDPOINT_ROTATION", true),
+        endpoint_order: env_list("KIRO_ENDPOINT_ORDER", "runtime,codewhisperer,amazonq"),
+        endpoint_cooldown_seconds: env_f64("KIRO_ENDPOINT_COOLDOWN_SECONDS", 30.0),
+        shorten_claude_tools: env_bool("SHORTEN_CLAUDE_TOOLS", true),
+        claude_write_hint: env_bool("CLAUDE_WRITE_HINT", true),
+        shorten_tool_threshold: env_u64("SHORTEN_TOOL_THRESHOLD", 1200u64),
+        debug_mode,
+        debug_dir: env_str("DEBUG_DIR", "debug_logs"),
+        debug_capture_content: eq_ascii_ignore_case(env_str("DEBUG_CAPTURE_CONTENT", "false"), "true"),
+        debug_capture_success: eq_ascii_ignore_case(env_str("DEBUG_CAPTURE_SUCCESS", "false"), "true"),
+        debug_capture_max_bytes: bounded_debug_int(
+            "DEBUG_CAPTURE_MAX_BYTES",
+            4i64 * 1024i64 * 1024i64,
+            64i64 * 1024i64,
+            64i64 * 1024i64 * 1024i64,
+        ),
+        debug_capture_retention: bounded_debug_int("DEBUG_CAPTURE_RETENTION", 10i64, 1i64, 100i64),
+        max_payload_tokens: env_i64("KIRO_MAX_PAYLOAD_TOKENS", 800_000i64),
+        max_payload_bytes: env_i64("KIRO_MAX_PAYLOAD_BYTES", 1_085_435i64),
+        auto_trim_payload: env_bool("AUTO_TRIM_PAYLOAD", false),
+        web_search_enabled: env_bool("WEB_SEARCH_ENABLED", false),
+        account_recovery_timeout: env_i64("ACCOUNT_RECOVERY_TIMEOUT", 60i64),
+        account_max_backoff_multiplier: env_f64("ACCOUNT_MAX_BACKOFF_MULTIPLIER", 1440.0),
+        account_probabilistic_retry_chance: env_f64("ACCOUNT_PROBABILISTIC_RETRY_CHANCE", 0.1),
+        account_rate_limit_cooldown: env_i64("ACCOUNT_RATE_LIMIT_COOLDOWN", 10i64),
+        account_quota_quarantine: env_i64("ACCOUNT_QUOTA_QUARANTINE", 21_600i64),
+        account_quota_reset_margin: env_i64("ACCOUNT_QUOTA_RESET_MARGIN", 300i64),
+        account_quota_quarantine_max: env_i64("ACCOUNT_QUOTA_QUARANTINE_MAX", 2_764_800i64),
+        account_suspension_quarantine: env_i64("ACCOUNT_SUSPENSION_QUARANTINE", 86_400i64),
+        account_auth_dead_quarantine: env_i64("ACCOUNT_AUTH_DEAD_QUARANTINE", 86_400i64),
+        rate_window_seconds: env_i64("RATE_WINDOW_SECONDS", 60i64),
+        rate_estimate_window_seconds: env_i64("RATE_ESTIMATE_WINDOW_SECONDS", 86_400i64),
+        rate_observation_retention_days: env_i64("RATE_OBSERVATION_RETENTION_DAYS", 7i64),
+        request_log_retention_days: env_i64("REQUEST_LOG_RETENTION_DAYS", 7i64),
+        account_cache_ttl: env_i64("ACCOUNT_CACHE_TTL", 43_200i64),
+        state_save_interval_seconds: env_i64("STATE_SAVE_INTERVAL_SECONDS", 10i64),
+        usage_refresh_interval_seconds: env_i64("USAGE_REFRESH_INTERVAL_SECONDS", 900i64),
+        quota_weighted_routing: env_bool("ACCOUNT_QUOTA_WEIGHTED_ROUTING", true),
+        unknown_quota_weight: env_f64("ACCOUNT_UNKNOWN_QUOTA_WEIGHT", 0.25),
+        depleted_quota_weight: env_f64("ACCOUNT_DEPLETED_QUOTA_WEIGHT", 0.01),
+        session_affinity_ttl_seconds: env_u64("SESSION_AFFINITY_TTL_SECONDS", 7200u64),
+        session_affinity_capacity: env_u64("SESSION_AFFINITY_CAPACITY", 10_000u64),
+        dashboard_password: env_str("DASHBOARD_PASSWORD", ""),
+        dashboard_auth: env_bool("DASHBOARD_AUTH", true),
+        dashboard_secure_cookie: secure_cookie,
+        tokenhub_dashboard_url: th_url,
+        data_dir: env_str("DASHBOARD_DATA_DIR", "data"),
+        static_dir: env_str("STATIC_DIR", "static"),
+        kiro_slot: env_str("KIRO_SLOT", ""),
+        handoff_secret: env_str("HANDOFF_SECRET", ""),
+        metrics_token: env_str("METRICS_TOKEN", ""),
+        trusted_proxies: env_list("TRUSTED_PROXIES", "127.0.0.1,::1"),
+        free_tier_subscription_types: env_list(
+            "FREE_TIER_SUBSCRIPTION_TYPES",
+            "Free,Q_DEVELOPER_STANDALONE_FREE",
+        ),
+        refresh_lease_wait_seconds: env_f64("KIRO_REFRESH_LEASE_WAIT_SECONDS", 75.0),
+        kiro_lb_container: env_str("KIRO_LB_CONTAINER", "") == "1",
+        upstream_base_override: upstream_override,
+        management_base_override: mgmt_override,
+        inferx_control_token: env_str("INFERX_CONTROL_TOKEN", ""),
+    }
+}
+
+priv fn is_forbidden_host_byte(b: u8) -> bool {
+    b <= 0x20u8
+        || b == 0x7fu8
+        || b == '#'
+        || b == '%'
+        || b == '/'
+        || b == ':'
+        || b == '<'
+        || b == '>'
+        || b == '?'
+        || b == '@'
+        || b == '['
+        || b == '\\'
+        || b == ']'
+        || b == '^'
+        || b == '|'
+        || b == '"'
+}
+
+/// Validates browser-facing dashboard link: http/https origin, valid host/port,
+/// no userinfo `@` in authority (while allowing `@` in path/fragment), no query,
+/// and no whitespace/control bytes.
+pub fn dashboard_link(raw: str) -> Option<str> {
+    let s = str_trim(raw)
+    if s.is_empty() { return .None }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return .None }
+    }
+    let scheme = ""
+    let rest = ""
+    if s.len() >= 8u64 && eq_ascii_ignore_case(s[0u64..8u64], "https://") {
+        scheme = "https"
+        rest = s[8u64..s.len()].clone()
+    } else if s.len() >= 7u64 && eq_ascii_ignore_case(s[0u64..7u64], "http://") {
+        scheme = "http"
+        rest = s[7u64..s.len()].clone()
+    } else {
+        return .None
+    }
+    if rest.is_empty() { return .None }
+    // Split authority from path/query/fragment at first '/', '?', or '#'.
+    let sep = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            sep = i
+            break
+        }
+    }
+    let authority = rest[0u64..sep].clone()
+    let tail = rest[sep..rest.len()].clone()
+    if authority.is_empty() { return .None }
+    // Reject any query component ('?' before '#').
+    for i in 0u64..tail.len() {
+        let b = tail.byte(i)
+        if b == '#' { break }
+        if b == '?' { return .None }
+    }
+    // Reject userinfo '@' or backslash in authority.
+    for i in 0u64..authority.len() {
+        let b = authority.byte(i)
+        if b == '@' || b == '\\' { return .None }
+    }
+    // Parse host and optional :port.
+    let host = ""
+    let has_port = false
+    let port_str = ""
+    if authority.byte(0u64) == '[' {
+        let close_opt: Option<u64> = .None
+        for i in 1u64..authority.len() {
+            if authority.byte(i) == ']' {
+                close_opt = .Some(i)
+                break
+            }
+        }
+        let close = match close_opt {
+            .Some(idx) if idx >= 3u64 => idx,
+            _ => return .None,
+        }
+        for i in 1u64..close {
+            let b = authority.byte(i)
+            if !is_ascii_hexdigit(b) && b != ':' && b != '.' { return .None }
+        }
+        host = to_ascii_lower(authority[0u64..(close + 1u64)].clone())
+        let after = close + 1u64
+        if after < authority.len() {
+            if authority.byte(after) != ':' { return .None }
+            has_port = true
+            port_str = authority[(after + 1u64)..authority.len()].clone()
+        }
+    } else {
+        let colon_opt: Option<u64> = .None
+        for i in 0u64..authority.len() {
+            if authority.byte(i) == ':' {
+                colon_opt = .Some(i)
+                break
+            }
+        }
+        let raw_host = match colon_opt {
+            .Some(idx) => {
+                has_port = true
+                port_str = authority[(idx + 1u64)..authority.len()].clone()
+                authority[0u64..idx].clone()
+            },
+            .None => authority.clone(),
+        }
+        if raw_host.is_empty() { return .None }
+        for i in 0u64..raw_host.len() {
+            if is_forbidden_host_byte(raw_host.byte(i)) { return .None }
+        }
+        host = to_ascii_lower(raw_host)
+    }
+    let port_suffix = ""
+    if has_port {
+        if port_str.is_empty() { return .None }
+        for i in 0u64..port_str.len() {
+            if !is_ascii_digit(port_str.byte(i)) { return .None }
+        }
+        let port_num = match parse_u64(port_str) {
+            .Some(n) if n <= 65535u64 => n,
+            _ => return .None,
+        }
+        let is_default = (scheme == "http" && port_num == 80u64)
+            || (scheme == "https" && port_num == 443u64)
+        if !is_default {
+            port_suffix = ":$port_num"
+        }
+    }
+    let norm_tail = if tail.is_empty() {
+        "/"
+    } else if tail.byte(0u64) == '#' {
+        "/$tail"
+    } else {
+        tail
+    }
+    .Some("$scheme://$host$port_suffix$norm_tail")
+}
+
+/// Validates extensible AWS region syntax (e.g. `us-east-1`, `us-gov-west-1`, `eusc-de-east-1`).
+pub fn validate_region(aws_region: str) -> bool {
+    let n = aws_region.len()
+    if n < 5u64 || n > 63u64 { return false }
+    let parts = str_split_byte(aws_region, '-')
+    if parts.len() < 3u64 { return false }
+    let p0 = parts[0u64]
+    if p0.len() < 2u64 { return false }
+    for i in 0u64..p0.len() {
+        if !is_ascii_lower(p0.byte(i)) { return false }
+    }
+    let last_idx = parts.len() - 1u64
+    for idx in 1u64..last_idx {
+        let part = parts[idx]
+        if part.is_empty() { return false }
+        for j in 0u64..part.len() {
+            let b = part.byte(j)
+            if !is_ascii_lower(b) && !is_ascii_digit(b) { return false }
+        }
+    }
+    let num = parts[last_idx]
+    if num.is_empty() || num.byte(0u64) == '0' { return false }
+    for i in 0u64..num.len() {
+        if !is_ascii_digit(num.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn kiro_refresh_url(aws_region: str) -> Option<str> {
+    if !validate_region(aws_region) { return .None }
+    .Some("https://prod.$aws_region.auth.desktop.kiro.dev/refreshToken")
+}
+
+pub fn aws_sso_oidc_url(aws_region: str) -> Option<str> {
+    if !validate_region(aws_region) { return .None }
+    .Some("https://oidc.$aws_region.amazonaws.com/token")
+}
+
+pub fn kiro_api_host(aws_region: str) -> Option<str> {
+    if !validate_region(aws_region) { return .None }
+    .Some("https://runtime.$aws_region.kiro.dev")
+}
+
+pub fn kiro_q_host(aws_region: str, is_builder_id: bool) -> Option<str> {
+    if !validate_region(aws_region) { return .None }
+    if is_builder_id {
+        .Some("https://q.$aws_region.amazonaws.com")
+    } else {
+        .Some("https://runtime.$aws_region.kiro.dev")
+    }
+}
+
+pub fn fallback_limits(model: str) -> Option<FallbackModel> {
+    let id = get_model_id_for_kiro(model)
+    for m in fallback_models() {
+        if m.model_id == id { return .Some(m.clone()) }
+    }
+    .None
+}

@@ -1,0 +1,350 @@
+/// Per-model and per-session input token calibration tracker (`src/input_calibration.rs`).
+///
+/// Tracks observed ratios between local tokenizer estimates and upstream reported
+/// input tokens (derived from `contextUsagePercentage` or upstream token metadata):
+/// - Ratios are clamped to `[0.5, 2.0]`.
+/// - Per-model ratios use an exponential moving average (`weight = 0.2`) keyed by
+///   canonical Kiro model ID (`kiro_core.get_model_id_for_kiro`).
+/// - Per-session ratios override the model EMA only when the session's recorded
+///   model matches, with LRU-by-timestamp eviction at `10,000` entries.
+/// - `calibrate_count` caches per-model ratios for 600s so repeated `/v1/messages/count_tokens`
+///   calls stay stable and consistent.
+namespace kiro_pool
+
+pub const CALIBRATION_MIN_RATIO: f64 = 0.5
+pub const CALIBRATION_MAX_RATIO: f64 = 2.0
+pub const CALIBRATION_MODEL_WEIGHT: f64 = 0.2
+pub const CALIBRATION_SESSION_CAPACITY: u64 = 10_000u64
+pub const CALIBRATION_COUNT_TOKENS_REFRESH_SECONDS: f64 = 600.0
+
+priv struct SessionRatio {
+    model: str,
+    ratio: f64,
+    observed_at: f64,
+}
+
+priv struct CountTokenRatio {
+    ratio: f64,
+    cached_at: f64,
+}
+
+priv struct InputCalibrationState {
+    sessions: std.Map<u64, SessionRatio>,
+    models: std.Map<str, f64>,
+    count_tokens: std.Map<str, CountTokenRatio>,
+}
+
+/// Snapshot of live calibration ratios for diagnostics/inspection.
+pub struct CalibrationSnapshot {
+    pub model_ratios: std.Map<str, f64>,
+    pub session_count: u64,
+    pub count_token_entries: u64,
+}
+
+pub fn CalibrationSnapshot.as_json(s: CalibrationSnapshot) -> std.json.Value {
+    let models_obj = kiro_core.json_empty_obj()
+    let ks = s.model_ratios.keys_view()
+    let vs = s.model_ratios.values_view()
+    for i in 0u64..ks.len() {
+        kiro_core.json_obj_set(mut models_obj, ks[i], kiro_core.json_f64(vs[i]))
+    }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "models", move models_obj)
+    kiro_core.json_obj_set(mut root, "sessionCount", kiro_core.json_u64(s.session_count))
+    kiro_core.json_obj_set(mut root, "countTokenEntries", kiro_core.json_u64(s.count_token_entries))
+    root
+}
+
+/// Thread-safe input token calibration tracker backed by `Shared<Mutex<...>>`.
+pub struct InputCalibrationTracker {
+    priv inner: std.sync.Shared<std.sync.Mutex<InputCalibrationState>>,
+}
+
+pub fn InputCalibrationTracker.new() -> InputCalibrationTracker {
+    let st = InputCalibrationState {
+        sessions: std.Map.new<u64, SessionRatio>(),
+        models: std.Map.new<str, f64>(),
+        count_tokens: std.Map.new<str, CountTokenRatio>(),
+    }
+    InputCalibrationTracker {
+        inner: std.sync.Shared.new_mutex<InputCalibrationState>(move st),
+    }
+}
+
+pub fn InputCalibrationTracker.share(t: InputCalibrationTracker) -> InputCalibrationTracker {
+    InputCalibrationTracker {
+        inner: std.sync.Shared.share<std.sync.Mutex<InputCalibrationState>>(t.inner),
+    }
+}
+
+pub fn InputCalibrationTracker.release(move t: InputCalibrationTracker) {
+    let InputCalibrationTracker { inner } = move t
+    std.sync.Shared.release_mutex<InputCalibrationState>(move inner)
+}
+
+priv fn cal_key(model: str) -> str {
+    kiro_core.get_model_id_for_kiro(model)
+}
+
+priv fn cal_scale(estimate: i64, ratio: f64) -> i64 {
+    std.f64.round(estimate.to_f64() * ratio).to_i64()
+}
+
+/// Deterministic variant of `record` accepting an explicit timestamp `now` (seconds).
+pub fn InputCalibrationTracker.record_at(
+    t: InputCalibrationTracker,
+    session: Option<u64>,
+    model: str,
+    estimate: i64,
+    reported: i64,
+    now: f64,
+) {
+    if estimate <= 0i64 || reported <= 0i64 {
+        return
+    }
+    let raw_ratio = reported.to_f64() / estimate.to_f64()
+    let ratio = std.f64.clamp(raw_ratio, CALIBRATION_MIN_RATIO, CALIBRATION_MAX_RATIO)
+    let model_key = cal_key(model)
+    std.sync.Shared.with_mutex<InputCalibrationState, ()>(t.inner, |mut st| {
+        let next_model = match st.models.index_of_opt(model_key) {
+            .Some(idx) => {
+                let prev = st.models.values_view()[idx]
+                prev + (ratio - prev) * CALIBRATION_MODEL_WEIGHT
+            },
+            .None => ratio,
+        }
+        st.models.insert(model_key.clone(), next_model)
+
+        if session is .Some(sk) {
+            if st.sessions.len() >= CALIBRATION_SESSION_CAPACITY && st.sessions.index_of_opt(sk) is .None {
+                let evict_key: Option<u64> = {
+                    let ks = st.sessions.keys_view()
+                    let vs = st.sessions.values_view()
+                    if ks.is_empty() {
+                        .None
+                    } else {
+                        let oldest_key = ks[0u64]
+                        let oldest_at = vs[0u64].observed_at
+                        for i in 1u64..ks.len() {
+                            if vs[i].observed_at < oldest_at {
+                                oldest_at = vs[i].observed_at
+                                oldest_key = ks[i]
+                            }
+                        }
+                        .Some(oldest_key)
+                    }
+                }
+                if evict_key is .Some(ok) {
+                    let _ = st.sessions.remove(ok)
+                }
+            }
+            st.sessions.insert(sk, SessionRatio {
+                model: model_key.clone(),
+                ratio,
+                observed_at: now,
+            })
+        }
+    })
+}
+
+/// Records an observation `(estimate, reported)` for `model` and optional `session`.
+pub fn InputCalibrationTracker.record(
+    t: InputCalibrationTracker,
+    session: Option<u64>,
+    model: str,
+    estimate: i64,
+    reported: i64,
+) needs { std.sys.Clock } {
+    t.record_at(session, model, estimate, reported, now_f64())
+}
+
+/// Alias matching Rust `input_calibration::observe`.
+pub fn InputCalibrationTracker.observe(
+    t: InputCalibrationTracker,
+    session: Option<u64>,
+    model: str,
+    estimate: i64,
+    reported: i64,
+) needs { std.sys.Clock } {
+    t.record_at(session, model, estimate, reported, now_f64())
+}
+
+/// Records calibration directly from upstream `contextUsagePercentage`, `output_tokens`, and `max_input_tokens`.
+pub fn InputCalibrationTracker.record_context_usage(
+    t: InputCalibrationTracker,
+    session: Option<u64>,
+    model: str,
+    estimate: i64,
+    context_usage_pct: f64,
+    output_tokens: i64,
+    max_input_tokens: u64,
+) needs { std.sys.Clock } {
+    if !std.f64.is_finite(context_usage_pct) || context_usage_pct <= 0.0 || max_input_tokens == 0u64 {
+        return
+    }
+    let total = std.f64.round((context_usage_pct / 100.0) * max_input_tokens.to_f64()).to_i64()
+    let reported = if total > output_tokens { total - output_tokens } else { 0i64 }
+    t.record_at(session, model, estimate, reported, now_f64())
+}
+
+/// Calibrates an estimated input token count using session ratio (if model matches) or model EMA.
+pub fn InputCalibrationTracker.calibrate(
+    t: InputCalibrationTracker,
+    session: Option<u64>,
+    model: str,
+    estimate: i64,
+) -> i64 {
+    let model_key = cal_key(model)
+    let ratio = std.sync.Shared.with_mutex<InputCalibrationState, f64>(t.inner, |mut st| {
+        if session is .Some(sk) {
+            if st.sessions.index_of_opt(sk) is .Some(idx) {
+                let vs = st.sessions.values_view()
+                if vs[idx].model == model_key {
+                    return vs[idx].ratio
+                }
+            }
+        }
+        match st.models.index_of_opt(model_key) {
+            .Some(idx) => st.models.values_view()[idx],
+            .None => 1.0,
+        }
+    })
+    cal_scale(estimate, ratio)
+}
+
+/// Deterministic variant of `calibrate_count` accepting an explicit timestamp `now` (seconds).
+pub fn InputCalibrationTracker.calibrate_count_at(
+    t: InputCalibrationTracker,
+    model: str,
+    estimate: i64,
+    now: f64,
+) -> i64 {
+    let model_key = cal_key(model)
+    let ratio = std.sync.Shared.with_mutex<InputCalibrationState, f64>(t.inner, |mut st| {
+        let live: Option<f64> = match st.models.index_of_opt(model_key) {
+            .Some(idx) => .Some(st.models.values_view()[idx]),
+            .None => .None,
+        }
+        let cached_fresh: Option<f64> = match st.count_tokens.index_of_opt(model_key) {
+            .Some(idx) => {
+                let vs = st.count_tokens.values_view()
+                if (now - vs[idx].cached_at) < CALIBRATION_COUNT_TOKENS_REFRESH_SECONDS {
+                    .Some(vs[idx].ratio)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        match cached_fresh {
+            .Some(r) => r,
+            .None => {
+                let r = live ?? 1.0
+                if live.is_some() {
+                    st.count_tokens.insert(model_key.clone(), CountTokenRatio {
+                        ratio: r,
+                        cached_at: now,
+                    })
+                }
+                r
+            },
+        }
+    })
+    cal_scale(estimate, ratio)
+}
+
+/// Calibrates `/v1/messages/count_tokens` estimates with a 600-second cached per-model ratio.
+pub fn InputCalibrationTracker.calibrate_count(
+    t: InputCalibrationTracker,
+    model: str,
+    estimate: i64,
+) -> i64 needs { std.sys.Clock } {
+    t.calibrate_count_at(model, estimate, now_f64())
+}
+
+/// Returns a thread-safe snapshot of current per-model ratios and entry counts.
+pub fn InputCalibrationTracker.snapshot(t: InputCalibrationTracker) -> CalibrationSnapshot {
+    std.sync.Shared.with_mutex<InputCalibrationState, CalibrationSnapshot>(t.inner, |mut st| {
+        CalibrationSnapshot {
+            model_ratios: st.models.clone(),
+            session_count: st.sessions.len(),
+            count_token_entries: st.count_tokens.len(),
+        }
+    })
+}
+
+/// Clears all recorded session, model, and count-token calibration entries.
+pub fn InputCalibrationTracker.reset(t: InputCalibrationTracker) {
+    std.sync.Shared.with_mutex<InputCalibrationState, ()>(t.inner, |mut st| {
+        st.sessions = std.Map.new<u64, SessionRatio>()
+        st.models = std.Map.new<str, f64>()
+        st.count_tokens = std.Map.new<str, CountTokenRatio>()
+    })
+}
+
+// ----- Unit tests ---------------------------------------------------------------------------
+
+test "input calibration clamping ema session model matching and count cache" {
+    let cal = InputCalibrationTracker.new()
+    defer cal.release()
+
+    // Uncalibrated defaults to 1.0x.
+    assert cal.calibrate(.None, "claude-opus-4-6", 1000i64) == 1000i64
+    assert cal.calibrate_count_at("claude-opus-4-6", 1000i64, 100.0) == 1000i64
+
+    // Invalid (<= 0) samples are ignored.
+    cal.record_at(.Some(1u64), "claude-opus-4-6", 0i64, 500i64, 100.0)
+    cal.record_at(.Some(1u64), "claude-opus-4-6", 500i64, 0i64, 100.0)
+    assert cal.snapshot().session_count == 0u64
+
+    // First sample seeds model EMA and session ratio (hyphenated and dotted spellings match).
+    cal.record_at(.Some(42u64), "claude-opus-4-6", 1000i64, 1500i64, 100.0)
+    assert cal.calibrate(.Some(42u64), "claude-opus-4.6", 1000i64) == 1500i64
+    assert cal.calibrate(.None, "claude-opus-4.6", 1000i64) == 1500i64
+
+    // Second observation on another session updates model EMA by 0.2 toward 2.0 (clamped from 5.0):
+    // 1.5 + (2.0 - 1.5) * 0.2 = 1.6
+    cal.record_at(.Some(99u64), "claude-opus-4.6", 1000i64, 5000i64, 110.0)
+    assert cal.calibrate(.None, "claude-opus-4-6", 1000i64) == 1600i64
+    // Session 42 retains its own ratio (1.5) for claude-opus-4.6, while session 99 has 2.0.
+    assert cal.calibrate(.Some(42u64), "claude-opus-4-6", 1000i64) == 1500i64
+    assert cal.calibrate(.Some(99u64), "claude-opus-4-6", 1000i64) == 2000i64
+    // Switching model on session 42 must NOT apply opus ratio to sonnet!
+    assert cal.calibrate(.Some(42u64), "claude-sonnet-4-5", 1000i64) == 1000i64
+
+    // Lower clamp at 0.5x.
+    cal.record_at(.None, "claude-sonnet-4-5", 1000i64, 100i64, 120.0)
+    assert cal.calibrate(.None, "claude-sonnet-4.5", 1000i64) == 500i64
+
+    // calibrate_count caches ratio for 600s before refreshing from updated live EMA.
+    assert cal.calibrate_count_at("claude-opus-4-6", 1000i64, 200.0) == 1600i64
+    cal.record_at(.None, "claude-opus-4.6", 1000i64, 500i64, 210.0)
+    // Live EMA is now 1.6 + (0.5 - 1.6) * 0.2 = 1.38
+    assert cal.calibrate(.None, "claude-opus-4-6", 1000i64) == 1380i64
+    // Within 600s window, calibrate_count still returns cached 1600.
+    assert cal.calibrate_count_at("claude-opus-4-6", 1000i64, 799.0) == 1600i64
+    // At >= 600s elapsed, calibrate_count refreshes to 1380.
+    assert cal.calibrate_count_at("claude-opus-4-6", 1000i64, 800.0) == 1380i64
+
+    // Snapshot + JSON export + reset.
+    let snap = cal.snapshot()
+    assert snap.session_count == 2u64
+    assert snap.count_token_entries == 1u64
+    let j = snap.as_json()
+    assert kiro_core.json_get_u64(j, "sessionCount") == .Some(2u64)
+
+    cal.reset()
+    assert cal.snapshot().session_count == 0u64
+    assert cal.calibrate(.None, "claude-opus-4-6", 1000i64) == 1000i64
+}
+
+test "input calibration record_context_usage" {
+    provide { std.sys.Host } {
+        let cal = InputCalibrationTracker.new()
+        defer cal.release()
+
+        // 10% of 200,000 = 20,000 total; minus 2,000 output = 18,000 reported input vs 12,000 estimate -> 1.5x.
+        cal.record_context_usage(.Some(7u64), "claude-sonnet-4.5", 12_000i64, 10.0, 2_000i64, 200_000u64)
+        assert cal.calibrate(.Some(7u64), "claude-sonnet-4-5", 1000i64) == 1500i64
+    }
+}

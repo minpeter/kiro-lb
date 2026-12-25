@@ -1,0 +1,18 @@
+/// kiro-lb Blood workspace: complete port of the Kiro API load balancer / proxy.
+Workspace {
+    members: [
+        "crates/kiro_crypto",
+        "crates/kiro_sqlite",
+        "crates/kiro_tiktoken",
+        "crates/kiro_assets",
+        "crates/kiro_core",
+        "crates/kiro_proto",
+        "crates/kiro_pool",
+        "crates/kiro_server",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

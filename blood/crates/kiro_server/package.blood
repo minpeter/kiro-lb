@@ -1,0 +1,21 @@
+Package {
+    name: "kiro_server"
+    src: "src"
+    entry: "kiro_server.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "kiro_crypto", allow_ffi: true }
+        Dep { name: "kiro_sqlite", allow_ffi: true }
+        Dep { name: "kiro_tiktoken", allow_ffi: true }
+        Dep { name: "kiro_assets", allow_ffi: true }
+        Dep { name: "kiro_core", caps: [.Env, .Fs, .Clock], allow_ffi: true }
+        Dep { name: "kiro_proto", caps: [.Env, .Fs, .Clock], allow_ffi: true }
+        Dep { name: "kiro_pool", caps: [.Env, .Fs, .Clock, .Net, .Random, .Scheduler], allow_ffi: true }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+}

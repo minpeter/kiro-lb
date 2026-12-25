@@ -1,0 +1,414 @@
+/// Token accounting per key, account, and model (`src/usage_tracking.rs`).
+///
+/// Output speed follows the benchmark definition (Artificial Analysis / IETF TPOT):
+/// `(output_tokens - 1) / (t_last - t_first)` between the first and last output event.
+/// Time to first token is measured separately from request arrival and never mixed into speed.
+namespace kiro_pool
+
+pub const ROOT_KEY_ID: str = "root"
+pub const UNKNOWN_ACCOUNT_ID: str = "unknown"
+pub const MIN_DECODE_SECONDS: f64 = 0.25
+
+/// Per-request usage telemetry captured during a generation turn.
+pub struct RequestUsage {
+    pub model: Option<str> = .None,
+    pub input_tokens: Option<i64> = .None,
+    pub output_tokens: Option<i64> = .None,
+    pub credits: Option<f64> = .None,
+    pub generation_ms: Option<i64> = .None,
+    pub ttft_ms: Option<i64> = .None,
+    pub effort: Option<str> = .None,
+    pub upstream_cut: Option<str> = .None,
+}
+
+/// Flattens one pending `(key_id, account_id, model)` counter row for SQLite flushing.
+pub struct UsageRow {
+    pub key_id: str,
+    pub account_id: str,
+    pub model: str,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub requests: i64,
+    pub generation_ms: i64,
+    pub timed_completion_tokens: i64,
+    pub credits: Option<f64>,
+}
+
+/// Measures TTFT (from request arrival) and decode window (first output -> last output)
+/// using monotonic nanoseconds. Non-streaming responses have no per-token timing.
+pub struct GenerationTimer {
+    pub started_ns: u64,
+    pub first_ns: Option<u64> = .None,
+    pub last_ns: Option<u64> = .None,
+}
+
+pub fn GenerationTimer.start(started_ns: u64) -> GenerationTimer {
+    GenerationTimer { started_ns, first_ns: .None, last_ns: .None }
+}
+
+pub fn GenerationTimer.start_now() -> GenerationTimer needs { std.sys.Clock } {
+    GenerationTimer.start(kiro_core.mono_ns())
+}
+
+pub fn GenerationTimer.mark(mut t: GenerationTimer, now_ns: u64) {
+    if t.first_ns is .None {
+        t.first_ns = .Some(now_ns)
+    }
+    t.last_ns = .Some(now_ns)
+}
+
+pub fn GenerationTimer.mark_now(mut t: GenerationTimer) needs { std.sys.Clock } {
+    t.mark(kiro_core.mono_ns())
+}
+
+/// Time to first token in milliseconds (from request arrival to first output event).
+pub fn GenerationTimer.ttft_ms(t: GenerationTimer) -> Option<i64> {
+    match t.first_ns {
+        .Some(f) => {
+            let delta = if f >= t.started_ns { f - t.started_ns } else { 0u64 }
+            .Some((delta / 1_000_000u64).to_i64())
+        },
+        .None => .None,
+    }
+}
+
+/// Decode window in seconds between first and last output events; `.None` if shorter than `MIN_DECODE_SECONDS`.
+pub fn GenerationTimer.decode_seconds(t: GenerationTimer) -> Option<f64> {
+    match (t.first_ns, t.last_ns) {
+        (.Some(first), .Some(last)) if last >= first => {
+            let secs = (last - first).to_f64() / 1_000_000_000.0
+            if secs >= MIN_DECODE_SECONDS { .Some(secs) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Decode window in milliseconds when valid (`>= MIN_DECODE_SECONDS`).
+pub fn GenerationTimer.generation_ms(t: GenerationTimer) -> Option<i64> {
+    match t.decode_seconds() {
+        .Some(secs) => .Some((secs * 1000.0).to_i64()),
+        .None => .None,
+    }
+}
+
+/// Benchmark output speed: `(output_tokens - 1) / (decode_ms / 1000.0)`.
+pub fn tokens_per_second(output_tokens: i64, decode_ms: i64) -> Option<f64> {
+    if output_tokens > 1i64 && decode_ms > 0i64 {
+        .Some((output_tokens - 1i64).to_f64() / (decode_ms.to_f64() / 1000.0))
+    } else {
+        .None
+    }
+}
+
+/// Timed completion tokens per AGENTS.md (`output_tokens - 1` when `output_tokens > 1` and decode window exists).
+pub fn timed_completion_for(output_tokens: i64, generation_ms: Option<i64>) -> i64 {
+    if output_tokens > 1i64 && generation_ms.is_some() {
+        output_tokens - 1i64
+    } else {
+        0i64
+    }
+}
+
+priv struct PendingEntry {
+    key_id: str,
+    account_id: str,
+    model: str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    requests: i64,
+    generation_ms: i64,
+    timed_completion_tokens: i64,
+    credits: Option<f64>,
+}
+
+priv struct PendingUsageState {
+    entries: std.Map<str, PendingEntry>,
+}
+
+/// Thread-safe batched token usage accumulator with an exclusive flush gate
+/// so key limit checks never observe a batch missing from both SQLite and memory.
+pub struct UsageTracker {
+    priv pending: std.sync.Shared<std.sync.Mutex<PendingUsageState>>,
+    priv flush_gate: std.sync.Shared<std.sync.Mutex<i64>>,
+}
+
+pub fn UsageTracker.new() -> UsageTracker {
+    let st = PendingUsageState {
+        entries: std.Map.new<str, PendingEntry>(),
+    }
+    UsageTracker {
+        pending: std.sync.Shared.new_mutex<PendingUsageState>(move st),
+        flush_gate: std.sync.Shared.new_mutex<i64>(0i64),
+    }
+}
+
+pub fn UsageTracker.share(t: UsageTracker) -> UsageTracker {
+    UsageTracker {
+        pending: std.sync.Shared.share<std.sync.Mutex<PendingUsageState>>(t.pending),
+        flush_gate: std.sync.Shared.share<std.sync.Mutex<i64>>(t.flush_gate),
+    }
+}
+
+pub fn UsageTracker.release(move t: UsageTracker) {
+    let UsageTracker { pending, flush_gate } = move t
+    std.sync.Shared.release_mutex<PendingUsageState>(move pending)
+    std.sync.Shared.release_mutex<i64>(move flush_gate)
+}
+
+priv fn usage_map_key(key_id: str, account_id: str, model: str) -> str {
+    "$key_id\x1f$account_id\x1f$model"
+}
+
+priv fn usage_canonical_model(model: str) -> str {
+    let norm = kiro_core.normalize_model_name(model)
+    if norm.is_empty() { model.clone() } else { norm }
+}
+
+/// Records token/request/speed/credit counters for one completed request.
+pub fn UsageTracker.record_tokens(
+    t: UsageTracker,
+    key_id: str,
+    account_id: str,
+    model: str,
+    input_tokens: i64,
+    output_tokens: i64,
+    credits: Option<f64> = .None,
+    generation_ms: Option<i64> = .None,
+    timed_completion_tokens: Option<i64> = .None,
+) {
+    if key_id.is_empty() || model.is_empty() {
+        return
+    }
+    let acct = if account_id.is_empty() { UNKNOWN_ACCOUNT_ID } else { account_id.clone() }
+    let canonical = usage_canonical_model(model)
+    let prompt = if input_tokens > 0i64 { input_tokens } else { 0i64 }
+    let completion = if output_tokens > 0i64 { output_tokens } else { 0i64 }
+    let gen_ms: i64 = match generation_ms {
+        .Some(g) if g > 0i64 && completion > 1i64 => g,
+        _ => 0i64,
+    }
+    let timed_comp: i64 = if gen_ms > 0i64 {
+        match timed_completion_tokens {
+            .Some(tc) if tc > 0i64 => tc,
+            _ => if completion > 1i64 { completion - 1i64 } else { 0i64 },
+        }
+    } else {
+        0i64
+    }
+    let mk = usage_map_key(key_id, acct, canonical)
+    std.sync.Shared.with_mutex<PendingUsageState, ()>(t.pending, |mut st| {
+        match st.entries.index_of_opt(mk) {
+            .Some(idx) => {
+                let prev = st.entries.values_view()[idx].clone()
+                let next_credits: Option<f64> = match (prev.credits, credits) {
+                    (.Some(a), .Some(b)) => .Some(a + b),
+                    (.Some(a), .None) => .Some(a),
+                    (.None, .Some(b)) => .Some(b),
+                    (.None, .None) => .None,
+                }
+                let updated = PendingEntry {
+                    key_id: prev.key_id,
+                    account_id: prev.account_id,
+                    model: prev.model,
+                    prompt_tokens: std.i64.saturating_add(prev.prompt_tokens, prompt),
+                    completion_tokens: std.i64.saturating_add(prev.completion_tokens, completion),
+                    requests: std.i64.saturating_add(prev.requests, 1i64),
+                    generation_ms: std.i64.saturating_add(prev.generation_ms, gen_ms),
+                    timed_completion_tokens: std.i64.saturating_add(prev.timed_completion_tokens, timed_comp),
+                    credits: next_credits,
+                }
+                st.entries.insert(mk.clone(), move updated)
+            },
+            .None => {
+                let entry = PendingEntry {
+                    key_id: key_id.clone(),
+                    account_id: acct.clone(),
+                    model: canonical.clone(),
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    requests: 1i64,
+                    generation_ms: gen_ms,
+                    timed_completion_tokens: timed_comp,
+                    credits,
+                }
+                st.entries.insert(mk.clone(), move entry)
+            },
+        }
+    })
+}
+
+/// Records tokens using a `GenerationTimer` (computes decode window and `output_tokens - 1` automatically).
+pub fn UsageTracker.record_with_timer(
+    t: UsageTracker,
+    key_id: str,
+    account_id: str,
+    model: str,
+    input_tokens: i64,
+    output_tokens: i64,
+    timer: Option<GenerationTimer>,
+    credits: Option<f64> = .None,
+) {
+    let gen_ms: Option<i64> = match timer {
+        .Some(tm) => tm.generation_ms(),
+        .None => .None,
+    }
+    let timed = timed_completion_for(output_tokens, gen_ms)
+    let timed_opt: Option<i64> = if gen_ms.is_some() && timed > 0i64 { .Some(timed) } else { .None }
+    t.record_tokens(key_id, account_id, model, input_tokens, output_tokens, credits, gen_ms, timed_opt)
+}
+
+/// Adds upstream metering credits to the pending batch for `(key_id, account_id, model)`.
+pub fn UsageTracker.record_credits(
+    t: UsageTracker,
+    key_id: str,
+    account_id: str,
+    model: str,
+    credits: f64,
+) {
+    if key_id.is_empty() || model.is_empty() || !std.f64.is_finite(credits) {
+        return
+    }
+    let acct = if account_id.is_empty() { UNKNOWN_ACCOUNT_ID } else { account_id.clone() }
+    let canonical = usage_canonical_model(model)
+    let mk = usage_map_key(key_id, acct, canonical)
+    std.sync.Shared.with_mutex<PendingUsageState, ()>(t.pending, |mut st| {
+        match st.entries.index_of_opt(mk) {
+            .Some(idx) => {
+                let prev = st.entries.values_view()[idx].clone()
+                let next_c = (prev.credits ?? 0.0) + credits
+                let updated = PendingEntry {
+                    credits: .Some(next_c),
+                    ..prev
+                }
+                st.entries.insert(mk.clone(), move updated)
+            },
+            .None => {
+                let entry = PendingEntry {
+                    key_id: key_id.clone(),
+                    account_id: acct.clone(),
+                    model: canonical.clone(),
+                    prompt_tokens: 0i64,
+                    completion_tokens: 0i64,
+                    requests: 0i64,
+                    generation_ms: 0i64,
+                    timed_completion_tokens: 0i64,
+                    credits: .Some(credits),
+                }
+                st.entries.insert(mk.clone(), move entry)
+            },
+        }
+    })
+}
+
+/// Returns `(pending_requests, pending_tokens)` for `key_id` not yet flushed to SQLite.
+pub fn UsageTracker.pending_for_key(t: UsageTracker, key_id: str) -> (i64, i64) {
+    std.sync.Shared.with_mutex<PendingUsageState, (i64, i64)>(t.pending, |mut st| {
+        let reqs: i64 = 0i64
+        let toks: i64 = 0i64
+        let vals = st.entries.values_view()
+        for i in 0u64..vals.len() {
+            let e = vals[i]
+            if e.key_id == key_id {
+                reqs = std.i64.saturating_add(reqs, e.requests)
+                toks = std.i64.saturating_add(toks, e.prompt_tokens)
+                toks = std.i64.saturating_add(toks, e.completion_tokens)
+            }
+        }
+        (reqs, toks)
+    })
+}
+
+/// Drains all pending usage rows from memory.
+pub fn UsageTracker.drain_pending(t: UsageTracker) -> Vec<UsageRow> {
+    std.sync.Shared.with_mutex<PendingUsageState, Vec<UsageRow>>(t.pending, |mut st| {
+        let out = Vec.with_capacity<UsageRow>(st.entries.len())
+        let vals = st.entries.values_view()
+        for i in 0u64..vals.len() {
+            let e = vals[i]
+            out.push(UsageRow {
+                key_id: e.key_id.clone(),
+                account_id: e.account_id.clone(),
+                model: e.model.clone(),
+                prompt_tokens: e.prompt_tokens,
+                completion_tokens: e.completion_tokens,
+                requests: e.requests,
+                generation_ms: e.generation_ms,
+                timed_completion_tokens: e.timed_completion_tokens,
+                credits: e.credits,
+            })
+        }
+        st.entries = std.Map.new<str, PendingEntry>()
+        out
+    })
+}
+
+/// Restores unflushed rows back into the pending map (e.g., if a SQLite flush fails).
+pub fn UsageTracker.restore_pending(t: UsageTracker, rows: Vec<UsageRow>) {
+    std.sync.Shared.with_mutex<PendingUsageState, ()>(t.pending, |mut st| {
+        for r in rows {
+            let mk = usage_map_key(r.key_id, r.account_id, r.model)
+            match st.entries.index_of_opt(mk) {
+                .Some(idx) => {
+                    let prev = st.entries.values_view()[idx].clone()
+                    let next_credits: Option<f64> = match (prev.credits, r.credits) {
+                        (.Some(a), .Some(b)) => .Some(a + b),
+                        (.Some(a), .None) => .Some(a),
+                        (.None, .Some(b)) => .Some(b),
+                        (.None, .None) => .None,
+                    }
+                    let merged = PendingEntry {
+                        key_id: prev.key_id,
+                        account_id: prev.account_id,
+                        model: prev.model,
+                        prompt_tokens: std.i64.saturating_add(prev.prompt_tokens, r.prompt_tokens),
+                        completion_tokens: std.i64.saturating_add(prev.completion_tokens, r.completion_tokens),
+                        requests: std.i64.saturating_add(prev.requests, r.requests),
+                        generation_ms: std.i64.saturating_add(prev.generation_ms, r.generation_ms),
+                        timed_completion_tokens: std.i64.saturating_add(prev.timed_completion_tokens, r.timed_completion_tokens),
+                        credits: next_credits,
+                    }
+                    st.entries.insert(mk.clone(), move merged)
+                },
+                .None => {
+                    let entry = PendingEntry {
+                        key_id: r.key_id.clone(),
+                        account_id: r.account_id.clone(),
+                        model: r.model.clone(),
+                        prompt_tokens: r.prompt_tokens,
+                        completion_tokens: r.completion_tokens,
+                        requests: r.requests,
+                        generation_ms: r.generation_ms,
+                        timed_completion_tokens: r.timed_completion_tokens,
+                        credits: r.credits,
+                    }
+                    st.entries.insert(mk.clone(), move entry)
+                },
+            }
+        }
+    })
+}
+
+/// Returns a shared flush-gate mutex handle so callers can synchronize with `flush()`.
+/// Callers must release the returned handle via `std.sync.Shared.release_mutex<i64>`.
+pub fn UsageTracker.share_flush_gate(t: UsageTracker) -> std.sync.Shared<std.sync.Mutex<i64>> {
+    std.sync.Shared.share<std.sync.Mutex<i64>>(t.flush_gate)
+}
+
+/// Flushes all pending usage rows into `key_model_usage` and `account_model_usage`
+/// under the exclusive `flush_gate`. Restores pending rows on any DB failure.
+pub fn UsageTracker.flush(t: UsageTracker, store: Store) -> Result<u64, str> needs { kiro_sqlite.Native, std.sys.Clock } {
+    std.sync.Shared.with_mutex<i64, Result<u64, str>>(t.flush_gate, |mut _g| {
+        let pending = t.drain_pending()
+        if pending.is_empty() {
+            return .Ok(0u64)
+        }
+        let count = pending.len()
+        match flush_usage_batch(store, pending.view_of()) {
+            .Ok(_) => .Ok(count),
+            .Err(e) => {
+                t.restore_pending(pending)
+                .Err(e)
+            },
+        }
+    })
+}

@@ -1,0 +1,2931 @@
+/// Account pool: lazy initialization, quota-weighted & session-affinity routing,
+/// circuit breaker, monthly/daily/suspension/auth-dead quarantines, rate observations,
+/// and strict model admission (`src/pool.rs`).
+///
+/// Key invariants (AGENTS.md):
+/// - Never send a model absent from an account's catalog to that account, even as a last resort.
+///   An unknown catalog permits no generation (`Unavailable.Temporary`), and every account
+///   confirming unsupported yields `Unavailable.Model` (404).
+/// - Session pins stay first across transient failures (burst cooldown / full slot) and move
+///   only when the pinned account is suspended, signed out, out of quota, or lacks the model.
+/// - `MONTHLY_REQUEST_COUNT` quarantines until reported reset (+ margin); `DAILY_REQUEST_COUNT`
+///   quarantines until next UTC midnight (bounded by `account_quota_quarantine`, never shortening
+///   a longer active monthly deadline); burst/rate limits park for 10s; consent marks only that
+///   model unsupported.
+/// - Never persist `quota_headroom`, `quota_resets_at`, or `quota_overage_enabled` in runtime state.
+namespace kiro_pool
+
+pub const MODEL_REFRESH_RETRY_SECONDS: f64 = 60.0
+pub const WARM_UP_RETRY_SECONDS: f64 = 10.0
+
+/// Stable anonymized 12-hex-char label for dashboard/concurrency reporting.
+pub fn account_label(id: str) -> str needs { kiro_crypto.Native } {
+    let h = try { kiro_crypto.sha256_hex(id)? } catch { _ => "000000000000" }
+    if h.len() >= 12u64 { h[0u64..12u64].clone() } else { h }
+}
+
+/// Deterministic 64-bit session affinity key from a session/conversation string via OpenSSL SHA-256.
+pub fn session_key(seed: str) -> u64 needs { kiro_crypto.Native } {
+    let digest = try { kiro_crypto.sha256(seed)? } catch { _ => return 0u64 }
+    if digest.len() < 8u64 { return 0u64 }
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = (v << 8u64) | digest[i].to_u64()
+    }
+    v
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct AccountStats {
+    pub total: i64 = 0i64,
+    pub success: i64 = 0i64,
+    pub failed: i64 = 0i64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AwsLoginResult {
+    AccountIssue,
+    PasswordRequired,
+    Inconclusive,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct AwsLoginDiagnostic {
+    pub result: AwsLoginResult,
+    pub checked_at: f64,
+}
+
+pub fn AwsLoginResult.as_str(r: AwsLoginResult) -> str {
+    match r {
+        .AccountIssue => "ERR-837",
+        .PasswordRequired => "password_required",
+        .Inconclusive => "inconclusive",
+    }
+}
+
+pub fn parse_aws_login_result(raw: str) -> Option<AwsLoginResult> {
+    if raw == "ERR-837" || raw == "account_issue" { return .Some(AwsLoginResult.AccountIssue) }
+    if raw == "password_required" { return .Some(AwsLoginResult.PasswordRequired) }
+    if raw == "inconclusive" { return .Some(AwsLoginResult.Inconclusive) }
+    .None
+}
+
+pub fn AwsLoginDiagnostic.as_json(d: AwsLoginDiagnostic) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "result", kiro_core.json_str(d.result.as_str()))
+    kiro_core.json_obj_set(mut obj, "checkedAt", kiro_core.json_f64(d.checked_at))
+    obj
+}
+
+pub fn parse_aws_login_diagnostic(v: std.json.Value) -> Option<AwsLoginDiagnostic> {
+    if !v.is_object() { return .None }
+    let res_str = kiro_core.json_get_str(v.clone(), "result") ?? ""
+    let res = match parse_aws_login_result(res_str) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let checked = kiro_core.json_get_f64(v.clone(), "checkedAt")
+        ?? (kiro_core.json_get_f64(v, "checked_at") ?? 0.0)
+    .Some(AwsLoginDiagnostic { result: res, checked_at: checked })
+}
+
+pub struct AccountState {
+    pub login_identity: Option<str> = .None,
+    pub failures: i64 = 0i64,
+    pub last_failure_time: f64 = 0.0,
+    pub rate_limited_until: f64 = 0.0,
+    pub quota_exhausted_until: f64 = 0.0,
+    pub suspended_until: f64 = 0.0,
+    pub auth_dead_until: f64 = 0.0,
+    pub aws_login_issue_at: f64 = 0.0,
+    pub aws_login_diagnostic: Option<AwsLoginDiagnostic> = .None,
+    pub models_cached_at: f64 = 0.0,
+    pub models_retry_at: f64 = 0.0,
+    pub quota_headroom: Option<f64> = .None,
+    pub quota_observed_at: f64 = 0.0,
+    pub quota_resets_at: f64 = 0.0,
+    pub quota_overage_enabled: Option<bool> = .None,
+    pub stats: AccountStats = AccountStats {},
+    pub sessions: i64 = 0i64,
+    pub tier: Option<str> = .None,
+}
+
+pub fn AccountState.models_refresh_due(
+    s: AccountState,
+    now: f64,
+    cache_ttl_seconds: i64,
+) -> bool {
+    if s.models_retry_at > 0.0 {
+        return now >= s.models_retry_at
+    }
+    s.models_cached_at <= 0.0 || (now - s.models_cached_at) > cache_ttl_seconds.to_f64()
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Unavailable {
+    Model,
+    Quota { resets_in: f64 },
+    Accounts,
+    Temporary,
+}
+
+priv struct SessionEntry {
+    account: str,
+    login_identity: Option<str>,
+    touched: f64,
+}
+
+/// Shareable handle to one pool account (clones refcounted `KiroAuth` & `ModelInfoCache`).
+pub struct AccountHandle {
+    pub id: str,
+    pub generation: u64,
+    pub config: std.json.Value,
+    pub auth: Option<KiroAuth>,
+    pub models: kiro_core.ModelInfoCache,
+}
+
+pub fn AccountHandle.share(h: AccountHandle) -> AccountHandle {
+    let auth_copy: Option<KiroAuth> = match h.auth {
+        .Some(a) => .Some(a.share()),
+        .None => .None,
+    }
+    AccountHandle {
+        id: h.id.clone(),
+        generation: h.generation,
+        config: h.config.clone(),
+        auth: auth_copy,
+        models: h.models.share(),
+    }
+}
+
+pub fn AccountHandle.release(move h: AccountHandle) {
+    let AccountHandle { id: _, generation: _, config: _, auth, models } = move h
+    match move auth {
+        .Some(a) => a.release(),
+        .None => {},
+    }
+    models.release()
+}
+
+priv struct AccountEntry {
+    id: str,
+    generation: u64,
+    config: std.json.Value,
+    auth: Option<KiroAuth>,
+    models: kiro_core.ModelInfoCache,
+    state: AccountState,
+    init_lock: std.sync.Shared<std.sync.Mutex<i64>>,
+    models_refresh_lock: std.sync.Shared<std.sync.Mutex<i64>>,
+}
+
+priv fn pool_entry_handle(e: AccountEntry) -> AccountHandle {
+    let auth_copy: Option<KiroAuth> = match e.auth {
+        .Some(a) => .Some(a.share()),
+        .None => .None,
+    }
+    AccountHandle {
+        id: e.id.clone(),
+        generation: e.generation,
+        config: e.config.clone(),
+        auth: auth_copy,
+        models: e.models.share(),
+    }
+}
+
+priv fn pool_entry_release(move e: AccountEntry) {
+    let AccountEntry {
+        id: _, generation: _, config: _, auth, models, state: _,
+        init_lock, models_refresh_lock,
+    } = move e
+    match move auth {
+        .Some(a) => a.release(),
+        .None => {},
+    }
+    models.release()
+    std.sync.Shared.release_mutex<i64>(move init_lock)
+    std.sync.Shared.release_mutex<i64>(move models_refresh_lock)
+}
+
+priv fn pool_registered_tier(cfg: std.json.Value) -> Option<str> {
+    match kiro_core.json_get_str(cfg, "tier") {
+        .Some(t) => {
+            let trimmed = kiro_core.str_trim(t)
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn pool_known_subscription_type(sub: Option<str>) -> Option<str> {
+    match sub {
+        .Some(raw) => {
+            let t = kiro_core.str_trim(raw)
+            if t.is_empty() || kiro_core.eq_ascii_ignore_case(t, "unknown") {
+                .None
+            } else {
+                .Some(t)
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn pool_is_free_tier(s: AccountState, free_types: [str]) -> bool {
+    match s.tier {
+        .Some(tier) => {
+            for i in 0u64..free_types.len() {
+                if kiro_core.eq_ascii_ignore_case(free_types[i], tier) {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn effective_quota_headroom(s: AccountState, now: f64, refresh_interval: i64) -> Option<f64> {
+    if refresh_interval <= 0i64
+        || s.quota_observed_at <= 0.0
+        || s.quota_observed_at < now - (if refresh_interval > 60i64 { refresh_interval } else { 60i64 }).to_f64() * 2.0
+        || (s.quota_resets_at > 0.0 && s.quota_resets_at <= now)
+    {
+        return .None
+    }
+    s.quota_headroom
+}
+
+pub fn quota_depleted_at(s: AccountState, now: f64, refresh_interval: i64) -> bool {
+    match effective_quota_headroom(s.clone(), now, refresh_interval) {
+        .Some(h) if h <= 0.0 => s.quota_overage_enabled == .Some(false),
+        _ => false,
+    }
+}
+
+pub fn cooling_remaining(s: AccountState, now: f64, cfg: kiro_core.Config) -> f64 {
+    if s.failures <= 0i64 {
+        return 0.0
+    }
+    let exp = if s.failures - 1i64 > 60i64 { 60i64 } else { s.failures - 1i64 }
+    let mult = std.f64.min(std.f64.pow(2.0, exp.to_f64()), cfg.account_max_backoff_multiplier)
+    cfg.account_recovery_timeout.to_f64() * mult - (now - s.last_failure_time)
+}
+
+pub fn routing_state(
+    s: AccountState,
+    has_auth: bool,
+    now: f64,
+    cfg: kiro_core.Config,
+) -> (str, i64) {
+    if s.aws_login_issue_at > 0.0 {
+        return ("account_issue", 0i64)
+    }
+    if s.auth_dead_until - now > 0.0 {
+        return ("auth_dead", (s.auth_dead_until - now).to_i64())
+    }
+    if s.suspended_until - now > 0.0 {
+        return ("suspended", (s.suspended_until - now).to_i64())
+    }
+    if s.quota_exhausted_until - now > 0.0 {
+        return ("quota_exhausted", (s.quota_exhausted_until - now).to_i64())
+    }
+    if s.rate_limited_until - now > 0.0 {
+        return ("rate_limited", (s.rate_limited_until - now).to_i64())
+    }
+    let cool = cooling_remaining(s.clone(), now, cfg.clone())
+    if cool > 0.0 {
+        return ("cooling_down", cool.to_i64())
+    }
+    if !has_auth {
+        return ("uninitialized", 0i64)
+    }
+    if quota_depleted_at(s.clone(), now, cfg.usage_refresh_interval_seconds) {
+        let rem = s.quota_resets_at - now
+        return ("quota_depleted", if rem > 0.0 { rem.to_i64() } else { 0i64 })
+    }
+    ("available", 0i64)
+}
+
+/// Computes `MONTHLY_REQUEST_COUNT` quarantine deadline: max of floor and `quota_resets_at + margin`
+/// (capped at `account_quota_quarantine_max`).
+pub fn quota_quarantine_until(s: AccountState, now: f64, cfg: kiro_core.Config) -> f64 {
+    let floor = now + cfg.account_quota_quarantine.to_f64()
+    if s.quota_resets_at <= 0.0 {
+        return floor
+    }
+    let target = s.quota_resets_at + cfg.account_quota_reset_margin.to_f64()
+    let capped = std.f64.min(target, now + cfg.account_quota_quarantine_max.to_f64())
+    std.f64.max(floor, capped)
+}
+
+/// Computes `DAILY_REQUEST_COUNT` quarantine deadline: next UTC midnight, clamped to
+/// `[60s, max(account_quota_quarantine, 60s)]`. Callers take `max(existing, daily)` so a longer
+/// active monthly deadline is never shortened.
+pub fn daily_quota_quarantine_until(now: f64, cfg: kiro_core.Config) -> f64 {
+    let cap = std.f64.max(cfg.account_quota_quarantine.to_f64(), 60.0)
+    let into_day = std.f64.rem_euclid(now, 86_400.0)
+    let until_midnight = std.f64.clamp(86_400.0 - into_day, 60.0, cap)
+    now + until_midnight
+}
+
+priv fn pool_routing_weight(s: AccountState, now: f64, cfg: kiro_core.Config) -> f64 {
+    match effective_quota_headroom(s, now, cfg.usage_refresh_interval_seconds) {
+        .None => std.f64.max(cfg.unknown_quota_weight, kiro_core.MINIMUM_ROUTING_WEIGHT),
+        .Some(h) if h <= 0.0 => std.f64.max(cfg.depleted_quota_weight, kiro_core.MINIMUM_ROUTING_WEIGHT),
+        .Some(h) => std.f64.max(h, kiro_core.MINIMUM_ROUTING_WEIGHT),
+    }
+}
+
+priv fn pool_rand_unit() -> f64 needs { kiro_crypto.Native } {
+    let bytes = try { kiro_crypto.random_bytes(8u64)? } catch { _ => return 0.5 }
+    if bytes.len() < 8u64 { return 0.5 }
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = (v << 8u64) | bytes[i].to_u64()
+    }
+    // Map top 53 bits to `[0.0, 1.0)`.
+    let top53 = v >> 11u64
+    top53.to_f64() / 9_007_199_254_740_992.0
+}
+
+priv struct PoolState {
+    cfg: kiro_core.Config,
+    order: Vec<str>,
+    account_idx: std.Map<str, u64>,
+    slots: Vec<Option<AccountEntry>>,
+    model_to_accounts: std.Map<str, Vec<str>>,
+    current_index: u64,
+    next_generation: u64,
+    observations: Vec<RateObservation>,
+    unsaved: Vec<RateObservation>,
+    sessions: std.Map<u64, SessionEntry>,
+    warm_failed_at_ns: u64,
+    dirty: bool,
+}
+
+priv fn pool_slot_index(st: PoolState, id: str) -> Option<u64> {
+    match st.account_idx.index_of_opt(id) {
+        .Some(mi) => .Some(st.account_idx.values_view()[mi]),
+        .None => .None,
+    }
+}
+
+priv fn pool_slot_take(mut st: PoolState, id: str) -> Option<(u64, AccountEntry)> {
+    let idx = match pool_slot_index(st, id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let slot = std.mem.replace<Option<AccountEntry>>(mut st.slots[idx], .None)
+    match move slot {
+        .Some(entry) => .Some((idx, move entry)),
+        .None => .None,
+    }
+}
+
+priv fn pool_slot_put(mut st: PoolState, idx: u64, move entry: AccountEntry) {
+    let displaced = std.mem.replace<Option<AccountEntry>>(mut st.slots[idx], .Some(move entry))
+    match move displaced {
+        .Some(old) => pool_entry_release(move old),
+        .None => {},
+    }
+}
+
+/// Thread-safe account pool, model admission gate, session affinity table, and circuit breaker.
+pub struct AccountManager {
+    priv inner: std.sync.Shared<std.sync.Mutex<PoolState>>,
+    priv warm_lock: std.sync.Shared<std.sync.Mutex<i64>>,
+}
+
+pub fn AccountManager.new(cfg: kiro_core.Config) -> AccountManager {
+    let st = PoolState {
+        cfg: cfg.clone(),
+        order: [],
+        account_idx: std.Map.new<str, u64>(),
+        slots: Vec.new_linear<Option<AccountEntry>>(),
+        model_to_accounts: std.Map.new<str, Vec<str>>(),
+        current_index: 0u64,
+        next_generation: 1u64,
+        observations: [],
+        unsaved: [],
+        sessions: std.Map.new<u64, SessionEntry>(),
+        warm_failed_at_ns: 0u64,
+        dirty: false,
+    }
+    AccountManager {
+        inner: std.sync.Shared.new_mutex<PoolState>(move st),
+        warm_lock: std.sync.Shared.new_mutex<i64>(0i64),
+    }
+}
+
+pub fn AccountManager.share(m: AccountManager) -> AccountManager {
+    AccountManager {
+        inner: std.sync.Shared.share<std.sync.Mutex<PoolState>>(m.inner),
+        warm_lock: std.sync.Shared.share<std.sync.Mutex<i64>>(m.warm_lock),
+    }
+}
+
+pub fn AccountManager.release(move m: AccountManager) {
+    let AccountManager { inner, warm_lock } = move m
+    std.sync.Shared.release_mutex_with<PoolState>(move inner, |move st| {
+        let PoolState {
+            cfg: _, order: _, account_idx: _, slots, model_to_accounts: _, current_index: _,
+            next_generation: _, observations: _, unsaved: _, sessions: _,
+            warm_failed_at_ns: _, dirty: _,
+        } = move st
+        Vec.drain_with<Option<AccountEntry>>(move slots, |move slot| {
+            match move slot {
+                .Some(entry) => pool_entry_release(move entry),
+                .None => {},
+            }
+        })
+    })
+    std.sync.Shared.release_mutex<i64>(move warm_lock)
+}
+
+pub fn AccountManager.is_dirty(m: AccountManager) -> bool {
+    std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| { st.dirty })
+}
+
+pub fn AccountManager.account_ids(m: AccountManager) -> Vec<str> {
+    std.sync.Shared.with_mutex<PoolState, Vec<str>>(m.inner, |mut st| { st.order.clone() })
+}
+
+pub fn AccountManager.get(m: AccountManager, id: str) -> Option<AccountHandle> {
+    std.sync.Shared.with_mutex<PoolState, Option<AccountHandle>>(m.inner, |mut st| {
+        match pool_slot_index(st, id) {
+            .Some(idx) => match st.slots.view_linear()[idx] {
+                .Some(acct) => .Some(pool_entry_handle(acct)),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    })
+}
+
+/// True when at least one account has initialized auth and an authoritative model catalog.
+pub fn AccountManager.catalog_ready(m: AccountManager) -> bool {
+    std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| {
+        let slots = st.slots.view_linear()
+        for i in 0u64..slots.len() {
+            if slots[i] is .Some(acct) {
+                if acct.auth.is_some() && acct.models.is_authoritative() {
+                    return true
+                }
+            }
+        }
+        false
+    })
+}
+
+/// Adds or registers an account in the pool (does not overwrite an existing ID).
+pub fn AccountManager.add_account(
+    m: AccountManager,
+    id: str,
+    config: std.json.Value,
+    move auth: Option<KiroAuth> = .None,
+    login_identity_val: Option<str> = .None,
+) -> bool {
+    std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| {
+        if st.account_idx.index_of_opt(id) is .Some(_) {
+            if move auth is .Some(a) { a.release() }
+            return false
+        }
+        let gen = st.next_generation
+        st.next_generation += 1u64
+        let state = AccountState {
+            login_identity: login_identity_val.clone(),
+            tier: pool_registered_tier(config.clone()),
+        }
+        let entry = AccountEntry {
+            id: id.clone(),
+            generation: gen,
+            config: config.clone(),
+            auth: move auth,
+            models: kiro_core.ModelInfoCache.new(),
+            state,
+            init_lock: std.sync.Shared.new_mutex<i64>(0i64),
+            models_refresh_lock: std.sync.Shared.new_mutex<i64>(0i64),
+        }
+        let slot_idx = st.slots.len_linear()
+        st.slots.push_linear(.Some(move entry))
+        st.order.push(id.clone())
+        st.account_idx.insert(id.clone(), slot_idx)
+        st.dirty = true
+        true
+    })
+}
+
+/// Removes an account from the pool, clearing its sessions, model mappings, and observations.
+pub fn AccountManager.remove_account(m: AccountManager, id: str) {
+    std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+        if st.account_idx.remove(id) is .Some(idx) {
+            let old = std.mem.replace<Option<AccountEntry>>(mut st.slots[idx], .None)
+            if move old is .Some(entry) {
+                pool_entry_release(move entry)
+            }
+        }
+        let pos: Option<u64> = .None
+        let next_order = Vec.with_capacity<str>(st.order.len())
+        for i in 0u64..st.order.len() {
+            if st.order[i] == id {
+                pos = .Some(i)
+            } else {
+                next_order.push(st.order[i].clone())
+            }
+        }
+        st.order = move next_order
+        // Filter model_to_accounts.
+        let m_keys = st.model_to_accounts.keys()
+        for mk in m_keys {
+            if st.model_to_accounts.index_of_opt(mk) is .Some(mi) {
+                let list = st.model_to_accounts.values_view()[mi]
+                let filtered = Vec.new<str>()
+                for a in list {
+                    if a != id { filtered.push(a.clone()) }
+                }
+                if filtered.is_empty() {
+                    let _ = st.model_to_accounts.remove(mk)
+                } else {
+                    st.model_to_accounts.insert(mk.clone(), move filtered)
+                }
+            }
+        }
+        // Filter sessions.
+        let s_keys = st.sessions.keys()
+        for sk in s_keys {
+            if st.sessions.index_of_opt(sk) is .Some(si) {
+                if st.sessions.values_view()[si].account == id {
+                    let _ = st.sessions.remove(sk)
+                }
+            }
+        }
+        // Filter observations.
+        let next_obs = Vec.new<RateObservation>()
+        for o in st.observations {
+            if o.account_id != id { next_obs.push(o.clone()) }
+        }
+        st.observations = move next_obs
+        let next_uns = Vec.new<RateObservation>()
+        for o in st.unsaved {
+            if o.account_id != id { next_uns.push(o.clone()) }
+        }
+        st.unsaved = move next_uns
+        let n = st.order.len()
+        if n == 0u64 {
+            st.current_index = 0u64
+        } else if pos is .Some(p) && p < st.current_index {
+            st.current_index -= 1u64
+        } else if st.current_index >= n {
+            st.current_index = n - 1u64
+        }
+        st.dirty = true
+    })
+}
+
+/// Attaches an initialized `KiroAuth` to an existing account and updates its login identity.
+pub fn AccountManager.set_account_auth(
+    m: AccountManager,
+    id: str,
+    move auth: KiroAuth,
+) -> bool {
+    let login_id = auth.login_identity()
+    std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| {
+        match pool_slot_take(mut st, id) {
+            .Some((idx, entry)) => {
+                let prev_auth = std.mem.replace<Option<KiroAuth>>(mut entry.auth, .Some(move auth))
+                if move prev_auth is .Some(old) { old.release() }
+                if login_id.is_some() {
+                    entry.state.login_identity = login_id.clone()
+                }
+                pool_slot_put(mut st, idx, move entry)
+                st.dirty = true
+                true
+            },
+            .None => {
+                auth.release()
+                false
+            },
+        }
+    })
+}
+
+/// Applies an authoritative model catalog refresh to `id`, updating `models_cached_at` and `model_to_accounts`.
+pub fn AccountManager.update_account_models(
+    m: AccountManager,
+    id: str,
+    entries: Vec<std.json.Value>,
+    min_obs_rev: u64 = 0u64,
+) -> bool needs { std.sys.Clock } {
+    let now_ns = kiro_core.mono_ns()
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| {
+        match pool_slot_take(mut st, id) {
+            .None => false,
+            .Some((idx, entry)) => {
+                entry.models.update_after_refresh(entries.clone(), min_obs_rev, now_ns)
+                let avail = entry.models.available_models()
+                entry.state.models_cached_at = now
+                entry.state.models_retry_at = 0.0
+                pool_slot_put(mut st, idx, move entry)
+                for model in avail {
+                    match st.model_to_accounts.index_of_opt(model) {
+                        .Some(mi) => {
+                            let list = st.model_to_accounts.values_view()[mi].clone()
+                            if !vec_contains_str(list.clone(), id) {
+                                list.push(id.clone())
+                                st.model_to_accounts.insert(model.clone(), move list)
+                            }
+                        },
+                        .None => {
+                            let list: Vec<str> = [id.clone()]
+                            st.model_to_accounts.insert(model.clone(), move list)
+                        },
+                    }
+                }
+                st.dirty = true
+                true
+            },
+        }
+    })
+}
+
+/// Records a failed model catalog refresh: preserves the last successful `models_cached_at`
+/// and schedules a retry after `MODEL_REFRESH_RETRY_SECONDS` (60s).
+pub fn AccountManager.record_model_refresh_failed(m: AccountManager, id: str) needs { std.sys.Clock } {
+    let retry_at = now_f64() + MODEL_REFRESH_RETRY_SECONDS
+    std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+        if pool_slot_take(mut st, id) is .Some((idx, entry)) {
+            entry.state.models_retry_at = retry_at
+            pool_slot_put(mut st, idx, move entry)
+        }
+    })
+}
+
+/// Returns true when a file matches the expected credential format (`json` or `sqlite`),
+/// reading SQLite files via a read-only copy so external Kiro CLI DBs are never mutated.
+priv fn pool_valid_credential_file(
+    path: str,
+    kind: str,
+) -> bool needs { kiro_sqlite.Native, std.sys.Fs } {
+    if kind == "json" {
+        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+        let txt = match txt_opt { .Some(s) => s, .None => return false }
+        let doc_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(txt)?) } catch { _ => .None }
+        match doc_opt {
+            .Some(doc) => kiro_core.json_get(doc.clone(), "refreshToken").is_some()
+                || kiro_core.json_get(doc, "clientId").is_some(),
+            .None => false,
+        }
+    } else if kind == "sqlite" {
+        sqlite_has_auth_kv_readonly(path)
+    } else {
+        false
+    }
+}
+
+/// Loads enabled credential entries from `store.account_sources`, expanding directory paths
+/// for `json` and `sqlite` sources and canonicalizing file IDs (matching `src/pool.rs:425-510`).
+pub fn AccountManager.load_credentials(
+    m: AccountManager,
+    store: Store,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Fs } {
+    let home = store.home_dir()
+    let sources = load_account_sources(store)
+    for entry in sources {
+        if kiro_core.json_get_bool(entry.clone(), "enabled") == .Some(false) {
+            continue
+        }
+        let kind = match kiro_core.json_get_str(entry.clone(), "type") {
+            .Some(k) => k,
+            .None => continue,
+        }
+        let ids = Vec.new<str>()
+        if kind == "internal" {
+            if kiro_core.json_get_str(entry.clone(), "id") is .Some(aid) && !aid.is_empty() {
+                ids.push(aid)
+            }
+        } else if kind == "refresh_token" {
+            if kiro_core.json_get_str(entry.clone(), "refresh_token") is .Some(rt) && !rt.is_empty() {
+                ids.push(account_id_for_entry_resolved(entry.clone(), home))
+            }
+        } else if kind == "json" || kind == "sqlite" {
+            if kiro_core.json_get_str(entry.clone(), "path") is .Some(p) && !p.is_empty() {
+                let expanded = expand_home_with(p, home)
+                let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(expanded.clone())?) } catch { _ => .None }
+                if stat_opt is .Some(st) {
+                    if st.kind == std.sys.FileKind.Dir {
+                        let list_opt: Option<Vec<std.sys.DirEntry>> = try {
+                            .Some(std.sys.Fs.list(expanded.clone())?)
+                        } catch {
+                            _ => .None
+                        }
+                        if list_opt is .Some(entries) {
+                            let child_paths = Vec.new<str>()
+                            for de in entries {
+                                let child = std.path.join(expanded.clone(), de.name)
+                                let is_file: bool = try {
+                                    let cst = std.sys.Fs.stat(child.clone())?
+                                    cst.kind == std.sys.FileKind.File
+                                } catch {
+                                    _ => false
+                                }
+                                if is_file && pool_valid_credential_file(child.clone(), kind) {
+                                    child_paths.push(canonicalize_path(child, home))
+                                }
+                            }
+                            sort_strings(mut child_paths)
+                            for cp in child_paths {
+                                ids.push(cp.clone())
+                            }
+                        }
+                    } else if st.kind == std.sys.FileKind.File {
+                        ids.push(account_id_for_entry_resolved(entry.clone(), home))
+                    }
+                }
+            }
+        }
+        for aid in ids {
+            if !aid.is_empty() {
+                let _ = m.add_account(aid, entry.clone(), .None, .None)
+            }
+        }
+    }
+}
+
+priv fn pool_source_for_entry(id: str, cfg: std.json.Value) -> Option<AuthSource> {
+    match kiro_core.json_get_str(cfg, "type") {
+        .Some("internal") | .Some("refresh_token") => .Some(AuthSource.Internal { id: id.clone() }),
+        .Some("sqlite") => .Some(AuthSource.Sqlite { path: id.clone() }),
+        .Some("json") => .Some(AuthSource.File { path: id.clone() }),
+        _ => .None,
+    }
+}
+
+/// Restores durable runtime state (index, account health, sessions, model_to_accounts)
+/// and re-seeds quota headroom/resets/overage/subscription tiers from `account_usage`.
+pub fn AccountManager.load_state(
+    m: AccountManager,
+    store: Store,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let durable = load_runtime_state(store)
+    let ids = m.account_ids()
+    // Bind local login identities first.
+    for aid in ids {
+        let cfg_opt: Option<std.json.Value> = std.sync.Shared.with_mutex<PoolState, Option<std.json.Value>>(
+            m.inner,
+            |mut st| {
+                match pool_slot_index(st, aid) {
+                    .Some(idx) => match st.slots.view_linear()[idx] {
+                        .Some(acct) => .Some(acct.config.clone()),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            },
+        )
+        let cfg_val = match cfg_opt { .Some(v) => v, .None => continue }
+        let src = match pool_source_for_entry(aid.clone(), cfg_val.clone()) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let identity = bind_source_login(store, src)
+        std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+            if pool_slot_take(mut st, aid) is .Some((idx, entry)) {
+                let restored = AccountState {
+                    login_identity: identity.clone(),
+                    tier: pool_registered_tier(entry.config.clone()),
+                }
+                if identity is .Some(ident) {
+                    if durable is .Some(doc) {
+                        if kiro_core.json_get(doc, "accounts") is .Some(accts_v) {
+                            if kiro_core.json_get(accts_v, aid) is .Some(d) {
+                                if kiro_core.json_get_str(d.clone(), "login_identity") == .Some(ident.clone()) {
+                                    restored.failures = kiro_core.json_get_i64(d.clone(), "failures") ?? 0i64
+                                    restored.last_failure_time = kiro_core.json_get_f64(d.clone(), "last_failure_time") ?? 0.0
+                                    restored.quota_exhausted_until = kiro_core.json_get_f64(d.clone(), "quota_exhausted_until") ?? 0.0
+                                    restored.suspended_until = kiro_core.json_get_f64(d.clone(), "suspended_until") ?? 0.0
+                                    restored.auth_dead_until = kiro_core.json_get_f64(d.clone(), "auth_dead_until") ?? 0.0
+                                    restored.models_cached_at = kiro_core.json_get_f64(d.clone(), "models_cached_at") ?? 0.0
+                                    if kiro_core.json_get(d.clone(), "aws_login_diagnostic") is .Some(dv) {
+                                        if parse_aws_login_diagnostic(dv) is .Some(diag) {
+                                            restored.aws_login_diagnostic = .Some(diag)
+                                            restored.aws_login_issue_at = kiro_core.json_get_f64(d.clone(), "aws_login_issue_at") ?? 0.0
+                                        }
+                                    }
+                                    if kiro_core.json_get(d.clone(), "stats") is .Some(st_v) {
+                                        restored.stats = AccountStats {
+                                            total: kiro_core.json_get_i64(st_v.clone(), "total_requests") ?? 0i64,
+                                            success: kiro_core.json_get_i64(st_v.clone(), "successful_requests") ?? 0i64,
+                                            failed: kiro_core.json_get_i64(st_v, "failed_requests") ?? 0i64,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                entry.state = restored
+                pool_slot_put(mut st, idx, move entry)
+            }
+        })
+    }
+
+    if durable is .Some(doc) {
+        let now = now_f64()
+        std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+            st.current_index = kiro_core.json_get_u64(doc.clone(), "current_account_index") ?? 0u64
+            let cap = if st.cfg.session_affinity_capacity > 0u64 { st.cfg.session_affinity_capacity } else { 1u64 }
+            let ttl = st.cfg.session_affinity_ttl_seconds.to_f64()
+            if kiro_core.json_get(doc, "sessions") is .Some(.List { items }) {
+                for si in 0u64..items.len() {
+                    if st.sessions.len() >= cap { break }
+                    let item = items.get(si).clone()
+                    let key_opt: Option<u64> = match kiro_core.json_get_str(item.clone(), "key") {
+                        .Some(ks) => kiro_core.parse_u64(ks),
+                        .None => .None,
+                    }
+                    let acct_opt = kiro_core.json_get_str(item.clone(), "account")
+                    let touched_opt = kiro_core.json_get_f64(item.clone(), "touched")
+                    let item_login = kiro_core.json_get_str(item, "login_identity")
+                    if key_opt is .Some(key) {
+                        if acct_opt is .Some(acct) {
+                            if touched_opt is .Some(touched) {
+                                if now - touched >= ttl { continue }
+                                if pool_slot_take(mut st, acct) is .Some((idx, e)) {
+                                    let matches_login = e.state.login_identity == item_login
+                                    if matches_login {
+                                        e.state.sessions += 1i64
+                                    }
+                                    pool_slot_put(mut st, idx, move e)
+                                    if matches_login {
+                                        st.sessions.insert(key, SessionEntry {
+                                            account: acct,
+                                            login_identity: item_login,
+                                            touched,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+    m.seed_quota(store)
+}
+
+/// Re-seeds `quota_headroom`, `quota_observed_at`, `quota_resets_at`, `quota_overage_enabled`,
+/// and `tier` from `account_usage` (these fields are never persisted in `runtime_state`).
+pub fn AccountManager.seed_quota(
+    m: AccountManager,
+    store: Store,
+) needs { kiro_sqlite.Native, std.sys.Clock } {
+    let now = now_f64()
+    let refresh_interval = std.sync.Shared.with_mutex<PoolState, i64>(m.inner, |mut st| {
+        st.cfg.usage_refresh_interval_seconds
+    })
+    let headroom = load_quota_headroom(store, now, refresh_interval)
+    let period = load_quota_period(store, now, refresh_interval)
+    let observed = load_quota_observed_at(store, now, refresh_interval)
+    let subs = load_subscription_types(store)
+    let ids = m.account_ids()
+    for id in ids {
+        let store_login = login_identity(store, id)
+        std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+            match pool_slot_take(mut st, id) {
+                .None => {},
+                .Some((idx, entry)) => {
+                    if entry.state.login_identity == store_login {
+                        if subs.index_of_opt(id) is .Some(si) {
+                            let sub_val = subs.values_view()[si].clone()
+                            if pool_known_subscription_type(.Some(sub_val)) is .Some(known) {
+                                entry.state.tier = .Some(known)
+                            }
+                        }
+                        if observed.index_of_opt(id) is .Some(oi) {
+                            entry.state.quota_observed_at = observed.values_view()[oi]
+                        }
+                        if headroom.index_of_opt(id) is .Some(hi) {
+                            entry.state.quota_headroom = .Some(std.f64.clamp(headroom.values_view()[hi], 0.0, 1.0))
+                        }
+                        if period.index_of_opt(id) is .Some(pi) {
+                            let (reset_opt, overage_opt) = period.values_view()[pi]
+                            entry.state.quota_resets_at = match reset_opt {
+                                .Some(r) if r > now => r,
+                                _ => 0.0,
+                            }
+                            entry.state.quota_overage_enabled = overage_opt
+                        }
+                    }
+                    pool_slot_put(mut st, idx, move entry)
+                },
+            }
+        })
+    }
+}
+
+/// Serializes runtime state JSON (explicitly excluding `quota_headroom`, `quota_resets_at`,
+/// and `quota_overage_enabled` per AGENTS.md).
+pub fn AccountManager.state_document(m: AccountManager) -> std.json.Value needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, std.json.Value>(m.inner, |mut st| {
+        let accts_obj = kiro_core.json_empty_obj()
+        for id in st.order {
+            if pool_slot_index(st, id) is .Some(idx) {
+                if st.slots.view_linear()[idx] is .Some(acct) {
+                    let s = acct.state.clone()
+                    let stats_obj = kiro_core.json_empty_obj()
+                    kiro_core.json_obj_set(mut stats_obj, "total_requests", kiro_core.json_i64(s.stats.total))
+                    kiro_core.json_obj_set(mut stats_obj, "successful_requests", kiro_core.json_i64(s.stats.success))
+                    kiro_core.json_obj_set(mut stats_obj, "failed_requests", kiro_core.json_i64(s.stats.failed))
+                    let aobj = kiro_core.json_empty_obj()
+                    kiro_core.json_obj_set(mut aobj, "login_identity", dash_json_opt_str(s.login_identity))
+                    kiro_core.json_obj_set(mut aobj, "failures", kiro_core.json_i64(s.failures))
+                    kiro_core.json_obj_set(mut aobj, "last_failure_time", kiro_core.json_f64(s.last_failure_time))
+                    kiro_core.json_obj_set(mut aobj, "quota_exhausted_until", kiro_core.json_f64(s.quota_exhausted_until))
+                    kiro_core.json_obj_set(mut aobj, "suspended_until", kiro_core.json_f64(s.suspended_until))
+                    kiro_core.json_obj_set(mut aobj, "auth_dead_until", kiro_core.json_f64(s.auth_dead_until))
+                    kiro_core.json_obj_set(mut aobj, "models_cached_at", kiro_core.json_f64(s.models_cached_at))
+                    kiro_core.json_obj_set(mut aobj, "aws_login_issue_at", kiro_core.json_f64(s.aws_login_issue_at))
+                    match s.aws_login_diagnostic {
+                        .Some(diag) => kiro_core.json_obj_set(mut aobj, "aws_login_diagnostic", diag.as_json()),
+                        .None => kiro_core.json_obj_set(mut aobj, "aws_login_diagnostic", kiro_core.json_null()),
+                    }
+                    kiro_core.json_obj_set(mut aobj, "stats", move stats_obj)
+                    kiro_core.json_obj_set(mut accts_obj, id, move aobj)
+                }
+            }
+        }
+        let models_obj = kiro_core.json_empty_obj()
+        let mks = st.model_to_accounts.keys_view()
+        let mvs = st.model_to_accounts.values_view()
+        for i in 0u64..mks.len() {
+            let arr = Vec.with_capacity<std.json.Value>(mvs[i].len())
+            for a in mvs[i] { arr.push(kiro_core.json_str(a.clone())) }
+            let entry = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut entry, "accounts", kiro_core.json_list(move arr))
+            kiro_core.json_obj_set(mut models_obj, mks[i], move entry)
+        }
+        let ttl = st.cfg.session_affinity_ttl_seconds.to_f64()
+        let sess_arr = Vec.new<std.json.Value>()
+        let sks = st.sessions.keys_view()
+        let svs = st.sessions.values_view()
+        for i in 0u64..sks.len() {
+            if now - svs[i].touched < ttl {
+                let sobj = kiro_core.json_empty_obj()
+                kiro_core.json_obj_set(mut sobj, "key", kiro_core.json_str("${sks[i]}"))
+                kiro_core.json_obj_set(mut sobj, "account", kiro_core.json_str(svs[i].account.clone()))
+                kiro_core.json_obj_set(mut sobj, "login_identity", dash_json_opt_str(svs[i].login_identity.clone()))
+                kiro_core.json_obj_set(mut sobj, "touched", kiro_core.json_f64(svs[i].touched))
+                sess_arr.push(move sobj)
+            }
+        }
+        let root = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut root, "current_account_index", kiro_core.json_u64(st.current_index))
+        kiro_core.json_obj_set(mut root, "accounts", move accts_obj)
+        kiro_core.json_obj_set(mut root, "model_to_accounts", move models_obj)
+        kiro_core.json_obj_set(mut root, "sessions", kiro_core.json_list(move sess_arr))
+        root
+    })
+}
+
+pub fn AccountManager.save_state(
+    m: AccountManager,
+    store: Store,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| { st.dirty = false })
+    let sources = load_account_sources(store)
+    let doc = m.state_document_for_sources(store, sources.view_of())
+    let ok = save_runtime_state(store, doc)
+    if !ok {
+        std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| { st.dirty = true })
+    }
+    ok
+}
+
+// ----- Selection, model admission & session affinity ----------------------------------------
+
+priv fn pool_pin_is_lost(st: PoolState, entry: SessionEntry, model: str, now: f64) -> bool {
+    let idx = match pool_slot_index(st, entry.account) {
+        .Some(i) => i,
+        .None => return true,
+    }
+    match st.slots.view_linear()[idx] {
+        .Some(acct) => {
+            if acct.auth.is_none() || acct.models.support(model) == kiro_core.ModelSupport.Unsupported {
+                return true
+            }
+            let s = acct.state.clone()
+            s.login_identity != entry.login_identity
+                || s.aws_login_issue_at > 0.0
+                || s.auth_dead_until > now
+                || s.suspended_until > now
+                || s.quota_exhausted_until > now
+                || quota_depleted_at(s, now, st.cfg.usage_refresh_interval_seconds)
+        },
+        .None => true,
+    }
+}
+
+priv fn pool_pin_session_locked(mut st: PoolState, key: u64, account_id: str, now: f64) {
+    let cap = if st.cfg.session_affinity_capacity > 0u64 { st.cfg.session_affinity_capacity } else { 1u64 }
+    let ttl = st.cfg.session_affinity_ttl_seconds.to_f64()
+    let identity: Option<str> = match pool_slot_index(st, account_id) {
+        .Some(idx) => match st.slots.view_linear()[idx] {
+            .Some(acct) => acct.state.login_identity.clone(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if st.sessions.index_of_opt(key) is .Some(si) {
+        let cur = st.sessions.values_view()[si].clone()
+        if cur.account == account_id {
+            st.sessions.insert(key, SessionEntry {
+                account: account_id.clone(),
+                login_identity: identity,
+                touched: now,
+            })
+            return
+        }
+    }
+    if st.sessions.len() >= cap {
+        // Prune expired first.
+        let ks = st.sessions.keys()
+        for k in ks {
+            if st.sessions.index_of_opt(k) is .Some(si) {
+                if now - st.sessions.values_view()[si].touched >= ttl {
+                    if st.sessions.remove(k) is .Some(old) {
+                        if pool_slot_take(mut st, old.account) is .Some((idx, ae)) {
+                            ae.state.sessions -= 1i64
+                            pool_slot_put(mut st, idx, move ae)
+                        }
+                    }
+                }
+            }
+        }
+        // Evict oldest if still at capacity.
+        if st.sessions.len() >= cap {
+            let oldest_k: Option<u64> = .None
+            let oldest_t: f64 = 1e300
+            let ks2 = st.sessions.keys_view()
+            let vs2 = st.sessions.values_view()
+            for i in 0u64..ks2.len() {
+                if oldest_k.is_none() || vs2[i].touched < oldest_t {
+                    oldest_k = .Some(ks2[i])
+                    oldest_t = vs2[i].touched
+                }
+            }
+            if oldest_k is .Some(ok) {
+                if st.sessions.remove(ok) is .Some(old) {
+                    if pool_slot_take(mut st, old.account) is .Some((idx, ae)) {
+                        ae.state.sessions -= 1i64
+                        pool_slot_put(mut st, idx, move ae)
+                    }
+                }
+            }
+        }
+    }
+    if st.sessions.remove(key) is .Some(prev) {
+        if pool_slot_take(mut st, prev.account) is .Some((idx, ae)) {
+            ae.state.sessions -= 1i64
+            pool_slot_put(mut st, idx, move ae)
+        }
+    }
+    if pool_slot_take(mut st, account_id) is .Some((idx, ae)) {
+        ae.state.sessions += 1i64
+        pool_slot_put(mut st, idx, move ae)
+    }
+    st.sessions.insert(key, SessionEntry {
+        account: account_id.clone(),
+        login_identity: identity,
+        touched: now,
+    })
+}
+
+priv fn pool_support_rank(s: kiro_core.ModelSupport) -> u8 {
+    match s {
+        .Supported => 0u8,
+        .Unknown => 1u8,
+        .Unsupported => 2u8,
+    }
+}
+
+priv fn pool_in_flight_for(in_flight: [(str, u64)], id: str) -> u64 {
+    for i in 0u64..in_flight.len() {
+        if in_flight[i].0 == id {
+            return in_flight[i].1
+        }
+    }
+    0u64
+}
+
+priv fn pool_select_candidate(
+    st: PoolState,
+    model: str,
+    exclude: [str],
+    session: Option<u64>,
+    strategy: str,
+    saturated_accounts: [str],
+    in_flight: [(str, u64)],
+    last_resort: bool,
+    now: f64,
+) -> Option<AccountHandle> needs { kiro_crypto.Native } {
+    let n = st.order.len()
+    if n == 0u64 { return .None }
+    let single = n == 1u64
+    let ttl = st.cfg.session_affinity_ttl_seconds.to_f64()
+    let slots = st.slots.view_linear()
+
+    // 1. Build base candidate order per load_balancing strategy.
+    let ordered = Vec.with_capacity<str>(n)
+    let pinned_id: Option<str> = .None
+    if strategy == LOAD_BALANCING_SESSION {
+        if session is .Some(sk) {
+            if st.sessions.index_of_opt(sk) is .Some(si) {
+                let se = st.sessions.values_view()[si].clone()
+                if now - se.touched < ttl {
+                    if pool_slot_index(st, se.account) is .Some(ai) {
+                        if slots[ai] is .Some(acct) {
+                            if acct.state.login_identity == se.login_identity {
+                                pinned_id = .Some(se.account.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !st.cfg.quota_weighted_routing || strategy == LOAD_BALANCING_STICKY {
+        let start = st.current_index % n
+        for o in 0u64..n {
+            ordered.push(st.order[(start + o) % n].clone())
+        }
+    } else if strategy == LOAD_BALANCING_MOST_CREDITS {
+        let pairs = Vec.with_capacity<(f64, str)>(n)
+        for id in st.order {
+            let w: f64 = match pool_slot_index(st, id) {
+                .Some(idx) => match slots[idx] {
+                    .Some(acct) => pool_routing_weight(acct.state.clone(), now, st.cfg.clone()),
+                    .None => kiro_core.MINIMUM_ROUTING_WEIGHT,
+                },
+                .None => kiro_core.MINIMUM_ROUTING_WEIGHT,
+            }
+            pairs.push((w, id.clone()))
+        }
+        // Insertion sort descending by weight.
+        let i: u64 = 1u64
+        while i < pairs.len() {
+            let cur = pairs[i].clone()
+            let j = i
+            while j > 0u64 && pairs[j - 1u64].0 < cur.0 {
+                pairs[j] = pairs[j - 1u64].clone()
+                j -= 1u64
+            }
+            pairs[j] = cur
+            i += 1u64
+        }
+        for p in pairs { ordered.push(p.1.clone()) }
+    } else {
+        // Weighted exponential race (`-ln(1 - u) / w`) — every account keeps a nonzero weight.
+        let keys = Vec.with_capacity<(f64, str)>(n)
+        for id in st.order {
+            let w: f64 = match pool_slot_index(st, id) {
+                .Some(idx) => match slots[idx] {
+                    .Some(acct) => pool_routing_weight(acct.state.clone(), now, st.cfg.clone()),
+                    .None => kiro_core.MINIMUM_ROUTING_WEIGHT,
+                },
+                .None => kiro_core.MINIMUM_ROUTING_WEIGHT,
+            }
+            let u = std.f64.clamp(pool_rand_unit(), 0.0, 0.999999999)
+            let score = (0.0 - std.f64.ln(1.0 - u)) / w
+            keys.push((score, id.clone()))
+        }
+        let i: u64 = 1u64
+        while i < keys.len() {
+            let cur = keys[i].clone()
+            let j = i
+            while j > 0u64 && keys[j - 1u64].0 > cur.0 {
+                keys[j] = keys[j - 1u64].clone()
+                j -= 1u64
+            }
+            keys[j] = cur
+            i += 1u64
+        }
+        for k in keys { ordered.push(k.1.clone()) }
+    }
+
+    // 2. Separate eligible live pin (if unsaturated and not unsupported).
+    let active_pin: Option<str> = .None
+    let rest = Vec.with_capacity<str>(n)
+    for id in ordered {
+        let is_pin = pinned_id == .Some(id.clone())
+        if is_pin {
+            let ok_model = match pool_slot_index(st, id) {
+                .Some(idx) => match slots[idx] {
+                    .Some(acct) => acct.models.support(model) != kiro_core.ModelSupport.Unsupported,
+                    .None => false,
+                },
+                .None => false,
+            }
+            let saturated = false
+            for si in 0u64..saturated_accounts.len() {
+                if saturated_accounts[si] == id { saturated = true; break }
+            }
+            if ok_model && !saturated {
+                active_pin = .Some(id.clone())
+            } else {
+                rest.push(id.clone())
+            }
+        } else {
+            rest.push(id.clone())
+        }
+    }
+
+    // 2b. Stable-sort non-pinned candidates by `(saturated, support_rank, in_flight_held)`
+    //     matching `src/pool.rs:1265-1273`, preserving weighted/most_credits/sticky order within ties.
+    let keyed_rest = Vec.with_capacity<(u8, u8, u64, str)>(rest.len())
+    for id in rest {
+        let sat_rank: u8 = 0u8
+        for si in 0u64..saturated_accounts.len() {
+            if saturated_accounts[si] == id { sat_rank = 1u8; break }
+        }
+        let sup_rank: u8 = match pool_slot_index(st, id) {
+            .Some(idx) => match slots[idx] {
+                .Some(acct) => pool_support_rank(acct.models.support(model)),
+                .None => 2u8,
+            },
+            .None => 2u8,
+        }
+        let held = pool_in_flight_for(in_flight, id)
+        keyed_rest.push((sat_rank, sup_rank, held, id.clone()))
+    }
+    let ri: u64 = 1u64
+    while ri < keyed_rest.len() {
+        let cur = keyed_rest[ri].clone()
+        let rj = ri
+        while rj > 0u64 {
+            let prev = keyed_rest[rj - 1u64]
+            let prev_gt = prev.0 > cur.0
+                || (prev.0 == cur.0 && prev.1 > cur.1)
+                || (prev.0 == cur.0 && prev.1 == cur.1 && prev.2 > cur.2)
+            if prev_gt {
+                keyed_rest[rj] = prev.clone()
+                rj -= 1u64
+            } else {
+                break
+            }
+        }
+        keyed_rest[rj] = cur
+        ri += 1u64
+    }
+    let sorted_rest = Vec.with_capacity<str>(keyed_rest.len())
+    for kr in keyed_rest {
+        sorted_rest.push(kr.3.clone())
+    }
+
+    // 3. Free-tier routing preference (only when a free-tier account's live catalog supports `model`;
+    //    never outranks capacity or a live session pin).
+    let free_routed = false
+    for i in 0u64..slots.len() {
+        if slots[i] is .Some(acct) {
+            if acct.models.support(model) == kiro_core.ModelSupport.Supported
+                && pool_is_free_tier(acct.state.clone(), st.cfg.free_tier_subscription_types.view_of())
+            {
+                free_routed = true
+                break
+            }
+        }
+    }
+    let ready_free = Vec.new<str>()
+    let ready_other = Vec.new<str>()
+    let sat_free = Vec.new<str>()
+    let sat_other = Vec.new<str>()
+    for id in sorted_rest {
+        let sat = false
+        for si in 0u64..saturated_accounts.len() {
+            if saturated_accounts[si] == id { sat = true; break }
+        }
+        let is_free = free_routed && match pool_slot_index(st, id) {
+            .Some(idx) => match slots[idx] {
+                .Some(acct) => pool_is_free_tier(acct.state.clone(), st.cfg.free_tier_subscription_types.view_of()),
+                .None => false,
+            },
+            .None => false,
+        }
+        if !sat {
+            if is_free { ready_free.push(id.clone()) } else { ready_other.push(id.clone()) }
+        } else {
+            if is_free { sat_free.push(id.clone()) } else { sat_other.push(id.clone()) }
+        }
+    }
+    let candidates = Vec.with_capacity<str>(n)
+    if active_pin is .Some(p) { candidates.push(p) }
+    for id in ready_free { candidates.push(id.clone()) }
+    for id in ready_other { candidates.push(id.clone()) }
+    for id in sat_free { candidates.push(id.clone()) }
+    for id in sat_other { candidates.push(id.clone()) }
+
+    // 4. Filter by exclusion, model admission (STRICT: Supported only, even on last_resort),
+    //    health/quarantine, and initialized auth.
+    for id in candidates {
+        let excluded = false
+        for ex in exclude {
+            if ex == id { excluded = true; break }
+        }
+        if excluded { continue }
+        let idx = match pool_slot_index(st, id) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        if slots[idx] is .Some(acct) {
+            if acct.state.aws_login_issue_at > 0.0 { continue }
+            // STRICT MODEL ADMISSION: never route Unknown or Unsupported, even on last_resort!
+            if acct.models.support(model) != kiro_core.ModelSupport.Supported {
+                continue
+            }
+            if !single {
+                let s = acct.state.clone()
+                if s.auth_dead_until > now
+                    || s.suspended_until > now
+                    || s.quota_exhausted_until > now
+                    || s.rate_limited_until > now
+                {
+                    continue
+                }
+                if !last_resort && quota_depleted_at(s.clone(), now, st.cfg.usage_refresh_interval_seconds) {
+                    continue
+                }
+                if cooling_remaining(s, now, st.cfg.clone()) > 0.0 {
+                    if pool_rand_unit() > st.cfg.account_probabilistic_retry_chance {
+                        continue
+                    }
+                }
+            }
+            if acct.auth.is_none() { continue }
+            return .Some(pool_entry_handle(acct))
+        }
+    }
+    .None
+}
+
+priv fn pool_next_account_inner(
+    m: AccountManager,
+    model: str,
+    exclude: [str],
+    session: Option<u64>,
+    strategy: str,
+    saturated_accounts: [str],
+    in_flight: [(str, u64)],
+) -> Option<AccountHandle> needs { kiro_crypto.Native, std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, Option<AccountHandle>>(m.inner, |mut st| {
+        if pool_select_candidate(st, model, exclude, session, strategy, saturated_accounts, in_flight, false, now) is .Some(h) {
+            return .Some(move h)
+        }
+        let any_depleted = false
+        let slots = st.slots.view_linear()
+        for i in 0u64..slots.len() {
+            if slots[i] is .Some(acct) {
+                if quota_depleted_at(acct.state.clone(), now, st.cfg.usage_refresh_interval_seconds) {
+                    any_depleted = true
+                    break
+                }
+            }
+        }
+        if !any_depleted { return .None }
+        pool_select_candidate(st, model, exclude, session, strategy, saturated_accounts, in_flight, true, now)
+    })
+}
+
+/// Selects the next eligible account for `model`, strictly requiring `ModelSupport.Supported`.
+/// Falls back to a quota-depleted last-resort pass only when no non-depleted account is eligible
+/// (still strictly enforcing `ModelSupport.Supported`).
+pub fn AccountManager.next_account(
+    m: AccountManager,
+    model: str,
+    exclude: [str],
+    session: Option<u64> = .None,
+    strategy: str = LOAD_BALANCING_SESSION,
+) -> Option<AccountHandle> needs { kiro_crypto.Native, std.sys.Clock } {
+    let empty_sat: Vec<str> = []
+    let empty_load: Vec<(str, u64)> = []
+    pool_next_account_inner(m, model, exclude, session, strategy, empty_sat.view_of(), empty_load.view_of())
+}
+
+/// Selects the next eligible account while deprioritizing accounts currently at `account_limit`
+/// and breaking ties by least in-flight requests from `gate`.
+pub fn AccountManager.next_account_gated(
+    m: AccountManager,
+    model: str,
+    exclude: [str],
+    session: Option<u64>,
+    strategy: str,
+    gate: ConcurrencyGate,
+    account_limit: u64,
+) -> Option<AccountHandle> needs { kiro_crypto.Native, std.sys.Clock } {
+    let sat = Vec.new<str>()
+    let loads = Vec.new<(str, u64)>()
+    if account_limit > 0u64 {
+        let ids = m.account_ids()
+        for id in ids {
+            if gate.account_load(id, account_limit) is .Some((held, lim)) {
+                loads.push((id.clone(), held))
+                if held >= lim {
+                    sat.push(id.clone())
+                }
+            }
+        }
+    }
+    pool_next_account_inner(m, model, exclude, session, strategy, sat.view_of(), loads.view_of())
+}
+
+/// Explains why no account can serve `model`:
+/// - `Unavailable.Temporary` (503) if pool is empty, any account has `Unknown` catalog, or healthy/cooling accounts exist
+/// - `Unavailable.Model` (404) if every account confirms `Unsupported`
+/// - `Unavailable.Quota` (402) if every supporting account is out of quota/depleted (with soonest reset)
+/// - `Unavailable.Accounts` (403) if every supporting account is suspended/auth-dead/account-issue
+pub fn AccountManager.unavailability(
+    m: AccountManager,
+    model: str,
+) -> Unavailable needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, Unavailable>(m.inner, |mut st| {
+        if st.order.is_empty() {
+            return Unavailable.Temporary
+        }
+        let serving: i64 = 0i64
+        let quota: i64 = 0i64
+        let gone: i64 = 0i64
+        let soonest: f64 = 1e300
+        let slots = st.slots.view_linear()
+        for id in st.order {
+            let idx = match pool_slot_index(st, id) {
+                .Some(i) => i,
+                .None => continue,
+            }
+            if slots[idx] is .Some(acct) {
+                match acct.models.support(model) {
+                    .Unknown => return Unavailable.Temporary,
+                    .Unsupported => continue,
+                    .Supported => {},
+                }
+                serving += 1i64
+                let s = acct.state.clone()
+                if s.aws_login_issue_at > 0.0 {
+                    gone += 1i64
+                } else if s.quota_exhausted_until > now {
+                    quota += 1i64
+                    soonest = std.f64.min(soonest, s.quota_exhausted_until - now)
+                } else if quota_depleted_at(s.clone(), now, st.cfg.usage_refresh_interval_seconds) {
+                    quota += 1i64
+                    let r = std.f64.max(s.quota_resets_at - now, 0.0)
+                    soonest = std.f64.min(soonest, r)
+                } else if s.suspended_until > now || s.auth_dead_until > now {
+                    gone += 1i64
+                }
+            }
+        }
+        if serving == 0i64 {
+            Unavailable.Model
+        } else if quota + gone < serving {
+            Unavailable.Temporary
+        } else if quota > 0i64 {
+            Unavailable.Quota { resets_in: soonest }
+        } else {
+            Unavailable.Accounts
+        }
+    })
+}
+
+priv fn pool_record_event_locked(mut st: PoolState, id: str, outcome: str, now: f64) {
+    let cutoff = now - st.cfg.rate_window_seconds.to_f64()
+    let rpm: i64 = 1i64
+    let idx = st.observations.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let o = st.observations[idx]
+        if o.at <= cutoff { break }
+        if o.account_id == id { rpm += 1i64 }
+    }
+    let obs = RateObservation {
+        account_id: id.clone(),
+        at: now,
+        rpm,
+        rejected: outcome == "rate_limited",
+        outcome: outcome.clone(),
+    }
+    st.observations.push(obs.clone())
+    st.unsaved.push(move obs)
+}
+
+/// Commits a successful generation turn on `handle` (ignored if account was replaced).
+/// Under `load_balancing == "session"`, preserves an existing live pin across transient failures
+/// (e.g., burst cooldown or full slot) and moves the pin only when the prior pin is lost.
+pub fn AccountManager.commit_success(
+    m: AccountManager,
+    handle: AccountHandle,
+    model: str,
+    session: Option<u64> = .None,
+    strategy: str = LOAD_BALANCING_SESSION,
+) -> bool needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| {
+        match pool_slot_take(mut st, handle.id) {
+            .None => false,
+            .Some((idx, entry)) => {
+                if entry.generation != handle.generation {
+                    pool_slot_put(mut st, idx, move entry)
+                    return false
+                }
+                entry.models.record_supported(model)
+                entry.state.failures = 0i64
+                entry.state.rate_limited_until = 0.0
+                entry.state.auth_dead_until = 0.0
+                entry.state.suspended_until = 0.0
+                entry.state.quota_exhausted_until = 0.0
+                entry.state.stats.total += 1i64
+                entry.state.stats.success += 1i64
+                pool_slot_put(mut st, idx, move entry)
+                pool_record_event_locked(mut st, handle.id, "success", now)
+                let norm = kiro_core.normalize_model_name(model)
+                match st.model_to_accounts.index_of_opt(norm) {
+                    .Some(mi) => {
+                        let list = st.model_to_accounts.values_view()[mi].clone()
+                        if !vec_contains_str(list.clone(), handle.id) {
+                            list.push(handle.id.clone())
+                            st.model_to_accounts.insert(norm, move list)
+                        }
+                    },
+                    .None => {
+                        let list: Vec<str> = [handle.id.clone()]
+                        st.model_to_accounts.insert(norm, move list)
+                    },
+                }
+                for i in 0u64..st.order.len() {
+                    if st.order[i] == handle.id {
+                        st.current_index = i
+                        break
+                    }
+                }
+                if strategy == LOAD_BALANCING_SESSION {
+                    if session is .Some(sk) {
+                        let ttl = st.cfg.session_affinity_ttl_seconds.to_f64()
+                        let keep_existing = match st.sessions.index_of_opt(sk) {
+                            .Some(si) => {
+                                let se = st.sessions.values_view()[si].clone()
+                                se.account != handle.id
+                                    && (now - se.touched < ttl)
+                                    && !pool_pin_is_lost(st, se, model, now)
+                            },
+                            .None => false,
+                        }
+                        if !keep_existing {
+                            pool_pin_session_locked(mut st, sk, handle.id, now)
+                        }
+                    }
+                }
+                st.dirty = true
+                true
+            },
+        }
+    })
+}
+
+/// Commits an upstream failure on `handle` with exact quarantine classification:
+/// - `INVALID_MODEL_ID` / `CONSENT_REQUIRED` / `RECONSENT_REQUIRED`: mark only `model` unsupported
+/// - `USER_REQUEST_RATE_EXCEEDED` / `CREDIT_CONSUMPTION_RATE_EXCEEDED` / `INSUFFICIENT_MODEL_CAPACITY`: 10s cooldown
+/// - Suspension (403 / `TEMPORARILY_SUSPENDED`): suspension quarantine
+/// - `MONTHLY_REQUEST_COUNT`: quarantine until `quota_resets_at + margin` (never shortened)
+/// - `DAILY_REQUEST_COUNT`: quarantine until next UTC midnight (bounded, never shortening monthly)
+/// - `Recoverable`: increment failure backoff counter
+pub fn AccountManager.commit_failure(
+    m: AccountManager,
+    handle: AccountHandle,
+    model: str,
+    error_type: kiro_core.ErrorType,
+    status: u16,
+    reason: Option<str> = .None,
+    message: Option<str> = .None,
+) -> bool needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| {
+        match pool_slot_take(mut st, handle.id) {
+            .None => false,
+            .Some((idx, entry)) => {
+                if entry.generation != handle.generation {
+                    pool_slot_put(mut st, idx, move entry)
+                    return false
+                }
+                let outcome: Option<str> = .None
+                if reason == .Some("INVALID_MODEL_ID") || kiro_core.is_consent_reason(reason) {
+                    entry.models.record_unsupported(model)
+                    entry.state.stats.total += 1i64
+                } else if kiro_core.is_rate_limit_reason(reason) {
+                    let until = now + st.cfg.account_rate_limit_cooldown.to_f64()
+                    entry.state.rate_limited_until = until
+                    entry.state.stats.total += 1i64
+                    entry.state.stats.failed += 1i64
+                    outcome = .Some("rate_limited")
+                } else if kiro_core.is_suspension_error(status, message, reason) {
+                    let until = now + st.cfg.account_suspension_quarantine.to_f64()
+                    entry.state.suspended_until = until
+                    entry.state.stats.total += 1i64
+                    entry.state.stats.failed += 1i64
+                    outcome = .Some("suspended")
+                } else if reason == .Some("MONTHLY_REQUEST_COUNT") {
+                    let target = quota_quarantine_until(entry.state.clone(), now, st.cfg.clone())
+                    entry.state.quota_exhausted_until = std.f64.max(entry.state.quota_exhausted_until, target)
+                    entry.state.stats.total += 1i64
+                    entry.state.stats.failed += 1i64
+                    outcome = .Some("quota_exhausted")
+                } else if reason == .Some("DAILY_REQUEST_COUNT") {
+                    let target = daily_quota_quarantine_until(now, st.cfg.clone())
+                    entry.state.quota_exhausted_until = std.f64.max(entry.state.quota_exhausted_until, target)
+                    entry.state.stats.total += 1i64
+                    entry.state.stats.failed += 1i64
+                    outcome = .Some("quota_exhausted")
+                } else {
+                    if error_type == kiro_core.ErrorType.Recoverable {
+                        entry.state.failures += 1i64
+                        entry.state.last_failure_time = now
+                    }
+                    entry.state.stats.total += 1i64
+                    entry.state.stats.failed += 1i64
+                    outcome = .Some("failure")
+                }
+                pool_slot_put(mut st, idx, move entry)
+                if outcome is .Some(o) {
+                    pool_record_event_locked(mut st, handle.id, o, now)
+                }
+                st.dirty = true
+                true
+            },
+        }
+    })
+}
+
+pub fn AccountManager.commit_credential_dead(
+    m: AccountManager,
+    handle: AccountHandle,
+    _status: u16,
+) -> bool needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| {
+        match pool_slot_take(mut st, handle.id) {
+            .None => false,
+            .Some((idx, entry)) => {
+                if entry.generation != handle.generation {
+                    pool_slot_put(mut st, idx, move entry)
+                    return false
+                }
+                let until = now + st.cfg.account_auth_dead_quarantine.to_f64()
+                let already = entry.state.auth_dead_until > now
+                entry.state.auth_dead_until = until
+                entry.state.stats.total += 1i64
+                entry.state.stats.failed += 1i64
+                pool_slot_put(mut st, idx, move entry)
+                if !already {
+                    pool_record_event_locked(mut st, handle.id, "auth_dead", now)
+                }
+                st.dirty = true
+                true
+            },
+        }
+    })
+}
+
+pub fn AccountManager.set_quota(
+    m: AccountManager,
+    id: str,
+    login_identity_val: str,
+    headroom: Option<f64>,
+    resets_at: Option<f64>,
+    overage: Option<bool>,
+) needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+        if pool_slot_take(mut st, id) is .Some((idx, entry)) {
+            if entry.state.login_identity == .Some(login_identity_val.clone()) {
+                entry.state.quota_headroom = match headroom {
+                    .Some(h) => .Some(std.f64.clamp(h, 0.0, 1.0)),
+                    .None => .None,
+                }
+                entry.state.quota_observed_at = if headroom.is_some() || resets_at.is_some() || overage.is_some() {
+                    now
+                } else {
+                    0.0
+                }
+                entry.state.quota_resets_at = match resets_at {
+                    .Some(r) if std.f64.is_finite(r) && r > now => r,
+                    _ => 0.0,
+                }
+                entry.state.quota_overage_enabled = overage
+                if resets_at.is_some() && entry.state.quota_resets_at == 0.0 {
+                    entry.state.quota_headroom = .None
+                    entry.state.quota_observed_at = 0.0
+                    entry.state.quota_overage_enabled = .None
+                }
+            }
+            pool_slot_put(mut st, idx, move entry)
+        }
+    })
+}
+
+pub fn AccountManager.set_subscription_type(
+    m: AccountManager,
+    id: str,
+    login_identity_val: str,
+    subscription_type: Option<str>,
+) {
+    let known = match pool_known_subscription_type(subscription_type) {
+        .Some(k) => k,
+        .None => return,
+    }
+    std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+        if pool_slot_take(mut st, id) is .Some((idx, entry)) {
+            if entry.state.login_identity == .Some(login_identity_val.clone()) {
+                entry.state.tier = .Some(known.clone())
+            }
+            pool_slot_put(mut st, idx, move entry)
+        }
+    })
+}
+
+/// Returns total number of configured accounts in the pool.
+pub fn AccountManager.count(m: AccountManager) -> u64 {
+    std.sync.Shared.with_mutex<PoolState, u64>(m.inner, |mut st| { st.order.len() })
+}
+
+/// Returns count of currently healthy (non-quarantined, non-dead) accounts.
+pub fn AccountManager.healthy_count(m: AccountManager) -> u64 needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, u64>(m.inner, |mut st| {
+        let count: u64 = 0u64
+        let slots = st.slots.view_linear()
+        for i in 0u64..slots.len() {
+            if slots[i] is .Some(acct) {
+                let s = acct.state
+                let q = std.num.max<f64>(
+                    std.num.max<f64>(s.auth_dead_until, s.suspended_until),
+                    std.num.max<f64>(s.quota_exhausted_until, s.rate_limited_until),
+                )
+                if q <= now {
+                    count += 1u64
+                }
+            }
+        }
+        count
+    })
+}
+
+/// Returns a JSON array describing all accounts and their health/quota/models for dashboard APIs.
+pub fn AccountManager.status_json(m: AccountManager) -> Vec<std.json.Value> needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, Vec<std.json.Value>>(m.inner, |mut st| {
+        let out = Vec.with_capacity<std.json.Value>(st.order.len())
+        let slots = st.slots.view_linear()
+        for id in st.order {
+            if pool_slot_index(st, id) is .Some(idx) {
+                if slots[idx] is .Some(acct) {
+                    let s = acct.state
+                    let obj = kiro_core.json_empty_obj()
+                    kiro_core.json_obj_set(mut obj, "id", kiro_core.json_str(acct.id.clone()))
+                    kiro_core.json_obj_set(mut obj, "tier", kiro_core.json_str(s.tier.clone() ?? ""))
+                    let auth_dead = s.auth_dead_until > now
+                    let q_until = std.num.max<f64>(
+                        std.num.max<f64>(s.auth_dead_until, s.suspended_until),
+                        std.num.max<f64>(s.quota_exhausted_until, s.rate_limited_until),
+                    )
+                    let healthy = !auth_dead && q_until <= now
+                    kiro_core.json_obj_set(mut obj, "healthy", kiro_core.json_bool(healthy))
+                    kiro_core.json_obj_set(mut obj, "authDead", kiro_core.json_bool(auth_dead))
+                    kiro_core.json_obj_set(mut obj, "consecutiveFailures", kiro_core.json_i64(s.failures))
+                    kiro_core.json_obj_set(mut obj, "quarantinedUntil", kiro_core.json_f64(q_until))
+                    let ms = acct.models.available_models()
+                    let mvals = Vec.with_capacity<std.json.Value>(ms.len())
+                    for mod_id in ms { mvals.push(kiro_core.json_str(mod_id.clone())) }
+                    kiro_core.json_obj_set(mut obj, "models", kiro_core.json_list(move mvals))
+                    out.push(move obj)
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Returns a sorted deduplicated list of all public model IDs supported by at least one
+/// initialized (`auth.is_some()`) pool account.
+pub fn AccountManager.all_available_models(m: AccountManager) -> Vec<str> {
+    let raw = std.sync.Shared.with_mutex<PoolState, Vec<str>>(m.inner, |mut st| {
+        let out = Vec.new<str>()
+        let slots = st.slots.view_linear()
+        for i in 0u64..slots.len() {
+            if slots[i] is .Some(acct) {
+                if acct.auth.is_none() { continue }
+                let avail = acct.models.available_models()
+                for model in avail {
+                    out.push(model.clone())
+                }
+            }
+        }
+        out
+    })
+    sort_strings(mut raw)
+    dedup_sorted_strings(raw)
+}
+
+/// Returns the account currently pinned for `session_id` (if live), useful for diagnostics and tests.
+pub fn AccountManager.pinned_account(
+    m: AccountManager,
+    session_id: u64,
+) -> Option<str> needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, Option<str>>(m.inner, |mut st| {
+        let ttl = st.cfg.session_affinity_ttl_seconds.to_f64()
+        match st.sessions.index_of_opt(session_id) {
+            .Some(si) => {
+                let se = st.sessions.values_view()[si].clone()
+                if now - se.touched < ttl { .Some(se.account) } else { .None }
+            },
+            .None => .None,
+        }
+    })
+}
+
+/// Reads a snapshot of `AccountState` for `id`.
+pub fn AccountManager.account_state(m: AccountManager, id: str) -> Option<AccountState> {
+    std.sync.Shared.with_mutex<PoolState, Option<AccountState>>(m.inner, |mut st| {
+        match pool_slot_index(st, id) {
+            .Some(idx) => match st.slots.view_linear()[idx] {
+                .Some(acct) => .Some(acct.state.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    })
+}
+
+/// Drains unsaved rate observations for persistence into SQLite `rate_observations`.
+pub fn AccountManager.drain_unsaved_observations(m: AccountManager) -> Vec<RateObservation> {
+    std.sync.Shared.with_mutex<PoolState, Vec<RateObservation>>(m.inner, |mut st| {
+        let out = st.unsaved.clone()
+        st.unsaved = []
+        out
+    })
+}
+
+/// Restores unsaved observations to the front of the pending buffer if a DB flush failed.
+pub fn AccountManager.restore_unsaved_observations(m: AccountManager, rows: Vec<RateObservation>) {
+    if rows.is_empty() { return }
+    std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+        let merged = Vec.with_capacity<RateObservation>(rows.len() + st.unsaved.len())
+        for r in rows { merged.push(r.clone()) }
+        for r in st.unsaved { merged.push(r.clone()) }
+        st.unsaved = move merged
+    })
+}
+
+/// Seeds in-memory observations from SQLite on startup.
+pub fn AccountManager.load_observations(m: AccountManager, rows: Vec<RateObservation>) {
+    if rows.is_empty() { return }
+    std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+        let merged = Vec.with_capacity<RateObservation>(rows.len() + st.observations.len())
+        for r in rows { merged.push(r.clone()) }
+        for r in st.observations { merged.push(r.clone()) }
+        st.observations = move merged
+    })
+}
+
+/// Returns live session counts per account ID.
+pub fn AccountManager.session_counts(m: AccountManager) -> std.Map<str, i64> needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, std.Map<str, i64>>(m.inner, |mut st| {
+        let ttl = st.cfg.session_affinity_ttl_seconds.to_f64()
+        let out = std.Map.new<str, i64>()
+        let vs = st.sessions.values_view()
+        for i in 0u64..vs.len() {
+            if now - vs[i].touched < ttl {
+                let aid = vs[i].account.clone()
+                let prev: i64 = match out.index_of_opt(aid) {
+                    .Some(idx) => out.values_view()[idx],
+                    .None => 0i64,
+                }
+                out.insert(aid, prev + 1i64)
+            }
+        }
+        out
+    })
+}
+
+/// Returns the first account in pool order that has initialized `KiroAuth`.
+pub fn AccountManager.first_initialized(m: AccountManager) -> Option<AccountHandle> {
+    std.sync.Shared.with_mutex<PoolState, Option<AccountHandle>>(m.inner, |mut st| {
+        let slots = st.slots.view_linear()
+        for id in st.order {
+            if pool_slot_index(st, id) is .Some(idx) {
+                if slots[idx] is .Some(acct) {
+                    if acct.auth.is_some() {
+                        return .Some(pool_entry_handle(acct))
+                    }
+                }
+            }
+        }
+        .None
+    })
+}
+
+/// Returns total number of initialized accounts (those with `auth.is_some()`).
+pub fn AccountManager.initialized_count(m: AccountManager) -> u64 {
+    std.sync.Shared.with_mutex<PoolState, u64>(m.inner, |mut st| {
+        let count: u64 = 0u64
+        let slots = st.slots.view_linear()
+        for i in 0u64..slots.len() {
+            if slots[i] is .Some(acct) {
+                if acct.auth.is_some() { count += 1u64 }
+            }
+        }
+        count
+    })
+}
+
+/// Reloads durable credentials and runtime state from SQLite (preserving in-memory observations).
+pub fn AccountManager.reload_durable_state(
+    m: AccountManager,
+    store: Store,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+        let old_slots = std.mem.replace<Vec<Option<AccountEntry>>>(
+            mut st.slots,
+            Vec.new_linear<Option<AccountEntry>>(),
+        )
+        Vec.drain_with<Option<AccountEntry>>(move old_slots, |move slot| {
+            if move slot is .Some(entry) { pool_entry_release(move entry) }
+        })
+        st.order = []
+        st.account_idx = std.Map.new<str, u64>()
+        st.model_to_accounts = std.Map.new<str, Vec<str>>()
+        st.sessions = std.Map.new<u64, SessionEntry>()
+        st.current_index = 0u64
+        st.dirty = false
+    })
+    m.load_credentials(store)
+    m.load_state(store)
+}
+
+/// Restores runtime state for a single re-enabled account from SQLite.
+pub fn AccountManager.restore_account_state(
+    m: AccountManager,
+    store: Store,
+    id: str,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let cfg_opt: Option<std.json.Value> = std.sync.Shared.with_mutex<PoolState, Option<std.json.Value>>(
+        m.inner,
+        |mut st| {
+            match pool_slot_index(st, id) {
+                .Some(idx) => match st.slots.view_linear()[idx] {
+                    .Some(acct) => .Some(acct.config.clone()),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+    )
+    let cfg_val = match cfg_opt { .Some(v) => v, .None => return }
+    let src = match pool_source_for_entry(id.clone(), cfg_val) { .Some(s) => s, .None => return }
+    let identity = bind_source_login(store, src)
+    let durable = load_runtime_state(store)
+    std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+        if pool_slot_take(mut st, id) is .Some((idx, entry)) {
+            let restored = AccountState {
+                login_identity: identity.clone(),
+                tier: pool_registered_tier(entry.config.clone()),
+            }
+            if identity is .Some(ident) {
+                if durable is .Some(doc) {
+                    if kiro_core.json_get(doc, "accounts") is .Some(accts_v) {
+                        if kiro_core.json_get(accts_v, id) is .Some(d) {
+                            if kiro_core.json_get_str(d.clone(), "login_identity") == .Some(ident.clone()) {
+                                restored.failures = kiro_core.json_get_i64(d.clone(), "failures") ?? 0i64
+                                restored.last_failure_time = kiro_core.json_get_f64(d.clone(), "last_failure_time") ?? 0.0
+                                restored.quota_exhausted_until = kiro_core.json_get_f64(d.clone(), "quota_exhausted_until") ?? 0.0
+                                restored.suspended_until = kiro_core.json_get_f64(d.clone(), "suspended_until") ?? 0.0
+                                restored.auth_dead_until = kiro_core.json_get_f64(d.clone(), "auth_dead_until") ?? 0.0
+                                restored.models_cached_at = kiro_core.json_get_f64(d.clone(), "models_cached_at") ?? 0.0
+                                if kiro_core.json_get(d.clone(), "aws_login_diagnostic") is .Some(dv) {
+                                    if parse_aws_login_diagnostic(dv) is .Some(diag) {
+                                        restored.aws_login_diagnostic = .Some(diag)
+                                        restored.aws_login_issue_at = kiro_core.json_get_f64(d.clone(), "aws_login_issue_at") ?? 0.0
+                                    }
+                                }
+                                if kiro_core.json_get(d.clone(), "stats") is .Some(st_v) {
+                                    restored.stats = AccountStats {
+                                        total: kiro_core.json_get_i64(st_v.clone(), "total_requests") ?? 0i64,
+                                        success: kiro_core.json_get_i64(st_v.clone(), "successful_requests") ?? 0i64,
+                                        failed: kiro_core.json_get_i64(st_v, "failed_requests") ?? 0i64,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Drop stale sessions for this account whose login identity changed.
+            let sks = st.sessions.keys()
+            let live_sessions: i64 = 0i64
+            for sk in sks {
+                if st.sessions.index_of_opt(sk) is .Some(si) {
+                    let se = st.sessions.values_view()[si].clone()
+                    if se.account == id {
+                        if se.login_identity != identity {
+                            let _ = st.sessions.remove(sk)
+                        } else {
+                            live_sessions += 1i64
+                        }
+                    }
+                }
+            }
+            restored.sessions = live_sessions
+            entry.state = restored
+            pool_slot_put(mut st, idx, move entry)
+        }
+    })
+    m.seed_quota(store)
+}
+
+/// Builds a runtime state document preserving paused snapshots for disabled entries in `sources`.
+pub fn AccountManager.state_document_for_sources(
+    m: AccountManager,
+    store: Store,
+    sources: [std.json.Value],
+) -> std.json.Value needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let home = store.home_dir()
+    let doc = m.state_document()
+    let disabled_ids = Vec.new<str>()
+    for i in 0u64..sources.len() {
+        let e = sources[i].clone()
+        if kiro_core.json_get_bool(e.clone(), "enabled") == .Some(false) {
+            disabled_ids.push(account_id_for_entry_with_home(e, home))
+        }
+    }
+    if !disabled_ids.is_empty() {
+        if load_runtime_state(store) is .Some(prev) {
+            if kiro_core.json_get(prev, "accounts") is .Some(prev_accts) {
+                let cur_accts = kiro_core.json_get(doc.clone(), "accounts") ?? kiro_core.json_empty_obj()
+                for did in disabled_ids {
+                    if kiro_core.json_get(cur_accts.clone(), did) is .None {
+                        if kiro_core.json_get(prev_accts.clone(), did) is .Some(snap) {
+                            kiro_core.json_obj_set(mut cur_accts, did, snap)
+                        }
+                    }
+                }
+                kiro_core.json_obj_set(mut doc, "accounts", move cur_accts)
+            }
+        }
+    }
+    doc
+}
+
+/// Updates AWS login diagnostic for an active account with optimistic revision check.
+/// Returns `.Ok((prev_issue_at, prev_diag))` on success, or `.Err(msg)` on state conflict.
+pub fn AccountManager.apply_login_diagnostic(
+    m: AccountManager,
+    id: str,
+    login_identity_val: str,
+    previous_checked_at: f64,
+    result: AwsLoginResult,
+) -> Result<(f64, Option<AwsLoginDiagnostic>), str> needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, Result<(f64, Option<AwsLoginDiagnostic>), str>>(
+        m.inner,
+        |mut st| {
+            match pool_slot_take(mut st, id) {
+                .None => .Err("Account is no longer active"),
+                .Some((idx, entry)) => {
+                    let s = entry.state.clone()
+                    let cur_checked = match s.aws_login_diagnostic {
+                        .Some(d) => d.checked_at,
+                        .None => 0.0,
+                    }
+                    let needs_diag = s.auth_dead_until > now
+                        || s.suspended_until > now
+                        || s.aws_login_issue_at > 0.0
+                    if s.login_identity != .Some(login_identity_val.clone())
+                        || cur_checked != previous_checked_at
+                        || !needs_diag
+                    {
+                        pool_slot_put(mut st, idx, move entry)
+                        return .Err("Account state changed during diagnosis")
+                    }
+                    let prev = (s.aws_login_issue_at, s.aws_login_diagnostic)
+                    let checked_at = std.f64.max(std.f64.floor(now), previous_checked_at + 1.0)
+                    match result {
+                        .AccountIssue => { entry.state.aws_login_issue_at = checked_at },
+                        .PasswordRequired => { entry.state.aws_login_issue_at = 0.0 },
+                        .Inconclusive => {},
+                    }
+                    entry.state.aws_login_diagnostic = .Some(AwsLoginDiagnostic {
+                        result,
+                        checked_at,
+                    })
+                    pool_slot_put(mut st, idx, move entry)
+                    st.dirty = true
+                    .Ok(prev)
+                },
+            }
+        },
+    )
+}
+
+pub fn AccountManager.rollback_login_diagnostic(
+    m: AccountManager,
+    id: str,
+    prev_issue_at: f64,
+    prev_diag: Option<AwsLoginDiagnostic>,
+) {
+    std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+        if pool_slot_take(mut st, id) is .Some((idx, entry)) {
+            entry.state.aws_login_issue_at = prev_issue_at
+            entry.state.aws_login_diagnostic = prev_diag
+            pool_slot_put(mut st, idx, move entry)
+        }
+    })
+}
+
+/// Returns true when `id` needs a model catalog refresh based on `models_retry_at`,
+/// `models_cached_at`, and `account_cache_ttl` (matching `src/pool.rs:Account::models_refresh_due`).
+pub fn AccountManager.models_refresh_due(
+    m: AccountManager,
+    id: str,
+) -> bool needs { std.sys.Clock } {
+    let now = now_f64()
+    std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| {
+        match pool_slot_index(st, id) {
+            .Some(idx) => match st.slots.view_linear()[idx] {
+                .Some(acct) => acct.state.models_refresh_due(now, st.cfg.account_cache_ttl),
+                .None => false,
+            },
+            .None => false,
+        }
+    })
+}
+
+priv fn pool_account_locks(
+    m: AccountManager,
+    id: str,
+) -> Option<(std.sync.Shared<std.sync.Mutex<i64>>, std.sync.Shared<std.sync.Mutex<i64>>)> {
+    std.sync.Shared.with_mutex<PoolState, Option<(std.sync.Shared<std.sync.Mutex<i64>>, std.sync.Shared<std.sync.Mutex<i64>>)>>(
+        m.inner,
+        |mut st| {
+            match pool_slot_index(st, id) {
+                .Some(idx) => match st.slots.view_linear()[idx] {
+                    .Some(acct) => .Some((
+                        std.sync.Shared.share<std.sync.Mutex<i64>>(acct.init_lock),
+                        std.sync.Shared.share<std.sync.Mutex<i64>>(acct.models_refresh_lock),
+                    )),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+    )
+}
+
+priv fn pool_refresh_models_inner(
+    m: AccountManager,
+    store: Store,
+    http_pool: HttpPool,
+    id: str,
+    force: bool,
+    refresh_threshold_secs: i64,
+    mgmt_override: Option<str>,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let pair = match pool_account_locks(m, id.clone()) {
+        .Some(p) => move p,
+        .None => return false,
+    }
+    let (init_lk, refresh_lk) = move pair
+    std.sync.Shared.release_mutex<i64>(move init_lk)
+    let ok = std.sync.Shared.with_mutex<i64, bool>(refresh_lk, |mut _flight| {
+        if !force && !m.models_refresh_due(id.clone()) {
+            return std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| {
+                match pool_slot_index(st, id) {
+                    .Some(idx) => match st.slots.view_linear()[idx] {
+                        .Some(acct) => acct.models.is_authoritative() && acct.state.models_retry_at == 0.0,
+                        .None => false,
+                    },
+                    .None => false,
+                }
+            })
+        }
+        let h = match m.get(id.clone()) {
+            .Some(v) => move v,
+            .None => return false,
+        }
+        let expected_gen = h.generation
+        let auth_opt: Option<KiroAuth> = match h.auth {
+            .Some(a) => .Some(a.share()),
+            .None => .None,
+        }
+        let min_rev = h.models.refresh_revision()
+        h.release()
+        let auth = match move auth_opt {
+            .Some(a) => move a,
+            .None => return false,
+        }
+        let st_opt = Option.Some<Store>(store.share())
+        let fetched = fetch_available_models_authoritative(auth, http_pool, mgmt_override, st_opt, refresh_threshold_secs)
+        // Re-verify login and slot generation before applying catalog (matching `src/pool.rs:1066`).
+        let still_current = auth.is_current_login(st_opt)
+        if move st_opt is .Some(sr) { sr.release() }
+        let expected_login = auth.login_identity()
+        auth.release()
+        if !still_current {
+            return false
+        }
+        let slot_matches = std.sync.Shared.with_mutex<PoolState, bool>(m.inner, |mut st| {
+            match pool_slot_index(st, id) {
+                .Some(idx) => match st.slots.view_linear()[idx] {
+                    .Some(acct) => acct.generation == expected_gen
+                        && acct.auth.is_some()
+                        && acct.state.login_identity == expected_login,
+                    .None => false,
+                },
+                .None => false,
+            }
+        })
+        if !slot_matches {
+            return false
+        }
+        match fetched {
+            .Some(entries) => m.update_account_models(id, entries, min_rev),
+            .None => {
+                m.record_model_refresh_failed(id)
+                false
+            },
+        }
+    })
+    std.sync.Shared.release_mutex<i64>(move refresh_lk)
+    ok
+}
+
+/// Refreshes the authoritative model catalog for a single account when due (single-flight).
+pub fn AccountManager.refresh_models(
+    m: AccountManager,
+    store: Store,
+    http_pool: HttpPool,
+    id: str,
+    refresh_threshold_secs: i64 = 600i64,
+    mgmt_override: Option<str> = .None,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    pool_refresh_models_inner(m, store, http_pool, id, false, refresh_threshold_secs, mgmt_override)
+}
+
+/// Forces an authoritative model catalog refresh for a single account (single-flight,
+/// verifying login currency before applying).
+pub fn AccountManager.force_refresh_models(
+    m: AccountManager,
+    store: Store,
+    http_pool: HttpPool,
+    id: str,
+    refresh_threshold_secs: i64 = 600i64,
+    mgmt_override: Option<str> = .None,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    pool_refresh_models_inner(m, store, http_pool, id, true, refresh_threshold_secs, mgmt_override)
+}
+
+/// Initializes a single account's `KiroAuth` and authoritative model catalog (single-flight).
+pub fn AccountManager.initialize_account(
+    m: AccountManager,
+    store: Store,
+    http_pool: HttpPool,
+    id: str,
+    refresh_threshold_secs: i64 = 600i64,
+    mgmt_override: Option<str> = .None,
+    proxy_chain: Option<ProxyChain> = .None,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let pair = match pool_account_locks(m, id.clone()) {
+        .Some(p) => move p,
+        .None => return false,
+    }
+    let (init_lk, refresh_lk) = move pair
+    std.sync.Shared.release_mutex<i64>(move refresh_lk)
+    let ok = std.sync.Shared.with_mutex<i64, bool>(init_lk, |mut _guard| {
+        let h = match m.get(id.clone()) {
+            .Some(v) => move v,
+            .None => return false,
+        }
+        let issue_at = match m.account_state(id.clone()) {
+            .Some(s) => s.aws_login_issue_at,
+            .None => 0.0,
+        }
+        if issue_at > 0.0 {
+            h.release()
+            return false
+        }
+        if h.auth.is_some() {
+            h.release()
+            return true
+        }
+        let cfg = h.config.clone()
+        let aws_region: str = match kiro_core.json_get(cfg.clone(), "region") {
+            .None => kiro_core.REGION,
+            .Some(v) if v.is_null() => kiro_core.REGION,
+            .Some(v) => match v.as_str() {
+                .Some(r) => r,
+                .None => {
+                    h.release()
+                    return false
+                },
+            },
+        }
+        let api_region: Option<str> = match kiro_core.json_get(cfg.clone(), "api_region") {
+            .None => .None,
+            .Some(v) if v.is_null() => .None,
+            .Some(v) => match v.as_str() {
+                .Some(r) => .Some(r),
+                .None => {
+                    h.release()
+                    return false
+                },
+            },
+        }
+        let src = match pool_source_for_entry(id.clone(), cfg) {
+            .Some(s) => s,
+            .None => {
+                h.release()
+                return false
+            },
+        }
+        let auth = match KiroAuth.from_source(store, src, aws_region, api_region) {
+            .Ok(a) => move a,
+            .Err(_) => {
+                h.release()
+                return false
+            },
+        }
+        let st_opt = Option.Some<Store>(store.share())
+        let tok_res = auth.access_token(http_pool, st_opt, refresh_threshold_secs, proxy_chain)
+        if move st_opt is .Some(sr) { sr.release() }
+        match tok_res {
+            .Ok(_) => {},
+            .Err(.CredentialDead { account: _, status }) => {
+                let _ = m.commit_credential_dead(h, status)
+                auth.release()
+                h.release()
+                return false
+            },
+            .Err(_) => {
+                auth.release()
+                h.release()
+                return false
+            },
+        }
+        h.release()
+        if !m.set_account_auth(id.clone(), move auth) {
+            return false
+        }
+        let _ = m.refresh_models(store, http_pool, id, refresh_threshold_secs, mgmt_override)
+        true
+    })
+    std.sync.Shared.release_mutex<i64>(move init_lk)
+    ok
+}
+
+/// Initializes uninitialized accounts and refreshes missing/due authoritative catalogs
+/// (single-flight via `warm_lock`, matching `src/pool.rs:AccountManager::warm_up`).
+pub fn AccountManager.warm_up(
+    m: AccountManager,
+    store: Store,
+    http_pool: HttpPool,
+    refresh_threshold_secs: i64 = 600i64,
+    mgmt_override: Option<str> = .None,
+    proxy_chain: Option<ProxyChain> = .None,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    std.sync.Shared.with_mutex<i64, bool>(m.warm_lock, |mut _flight| {
+        let now = now_f64()
+        let ids = m.account_ids()
+        for aid in ids {
+            let st_opt = m.account_state(aid.clone())
+            if st_opt is .Some(s) {
+                if s.aws_login_issue_at > 0.0 || s.auth_dead_until > now {
+                    continue
+                }
+            }
+            let h = match m.get(aid.clone()) {
+                .Some(v) => move v,
+                .None => continue,
+            }
+            let has_auth = h.auth.is_some()
+            let auth_cat = h.models.is_authoritative()
+            h.release()
+            if !has_auth {
+                let _ = m.initialize_account(
+                    store,
+                    http_pool,
+                    aid,
+                    refresh_threshold_secs,
+                    mgmt_override.clone(),
+                    proxy_chain,
+                )
+            } else if !auth_cat || m.models_refresh_due(aid.clone()) {
+                let _ = m.refresh_models(
+                    store,
+                    http_pool,
+                    aid,
+                    refresh_threshold_secs,
+                    mgmt_override.clone(),
+                )
+            }
+        }
+        let ready = m.catalog_ready()
+        let has_accts = m.count() > 0u64
+        let failed_ns: u64 = if !ready && has_accts { kiro_core.mono_ns() } else { 0u64 }
+        std.sync.Shared.with_mutex<PoolState, ()>(m.inner, |mut st| {
+            st.warm_failed_at_ns = failed_ns
+        })
+        ready
+    })
+}
+
+/// Ensures at least one account has an authoritative model catalog, running `warm_up`
+/// (with `WARM_UP_RETRY_SECONDS` backoff after a failed warm-up, matching `src/pool.rs:ensure_catalog`).
+pub fn AccountManager.ensure_catalog(
+    m: AccountManager,
+    store: Store,
+    http_pool: HttpPool,
+    refresh_threshold_secs: i64 = 600i64,
+    mgmt_override: Option<str> = .None,
+    proxy_chain: Option<ProxyChain> = .None,
+) -> bool needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    if m.catalog_ready() || m.count() == 0u64 {
+        return true
+    }
+    let failed_at = std.sync.Shared.with_mutex<PoolState, u64>(m.inner, |mut st| {
+        st.warm_failed_at_ns
+    })
+    let retry_ns = (WARM_UP_RETRY_SECONDS * 1_000_000_000.0).to_u64()
+    if failed_at > 0u64 {
+        let now_ns = kiro_core.mono_ns()
+        if now_ns >= failed_at && (now_ns - failed_at) < retry_ns {
+            return false
+        }
+    }
+    m.warm_up(store, http_pool, refresh_threshold_secs, mgmt_override, proxy_chain)
+}
+
+priv fn pool_estimate_rate(observations: [RateObservation], id: str, now: f64, window: i64) -> std.json.Value {
+    let cutoff = now - window.to_f64()
+    let served_peak: i64 = 0i64
+    let rej_count: u64 = 0u64
+    let rejections = Vec.new<i64>()
+    for i in 0u64..observations.len() {
+        let o = observations[i]
+        if o.account_id != id || o.at < cutoff { continue }
+        if !o.rejected {
+            if o.rpm > served_peak { served_peak = o.rpm }
+        } else {
+            rej_count += 1u64
+            rejections.push(o.rpm)
+        }
+    }
+    let info_count: u64 = 0u64
+    let min_limit: Option<i64> = .None
+    for r in rejections {
+        if r >= served_peak {
+            info_count += 1u64
+            min_limit = match min_limit {
+                .Some(cur) if cur <= r => .Some(cur),
+                _ => .Some(r),
+            }
+        }
+    }
+    let obj = kiro_core.json_empty_obj()
+    match min_limit {
+        .Some(l) => {
+            kiro_core.json_obj_set(mut obj, "limitRpm", kiro_core.json_i64(l))
+            kiro_core.json_obj_set(mut obj, "limitUnknownReason", kiro_core.json_null())
+            let prec = if l > served_peak { l - served_peak } else { 0i64 }
+            kiro_core.json_obj_set(mut obj, "limitPrecisionRpm", kiro_core.json_i64(prec))
+        },
+        .None => {
+            kiro_core.json_obj_set(mut obj, "limitRpm", kiro_core.json_null())
+            let reason = if rej_count > 0u64 {
+                "rejections seen only below the rate this account serves cleanly"
+            } else {
+                "no rate rejection observed yet"
+            }
+            kiro_core.json_obj_set(mut obj, "limitUnknownReason", kiro_core.json_str(reason))
+            kiro_core.json_obj_set(mut obj, "limitPrecisionRpm", kiro_core.json_null())
+        },
+    }
+    kiro_core.json_obj_set(mut obj, "safeRpm", kiro_core.json_i64(served_peak))
+    kiro_core.json_obj_set(mut obj, "rateLimitSamples", kiro_core.json_u64(rej_count))
+    kiro_core.json_obj_set(mut obj, "informativeSamples", kiro_core.json_u64(info_count))
+    kiro_core.json_obj_set(mut obj, "estimateWindowSeconds", kiro_core.json_i64(window))
+    obj
+}
+
+/// Computes bucketed per-account request-rate time series matching `src/pool.rs:request_rate_series`.
+pub fn AccountManager.request_rate_series(
+    m: AccountManager,
+    window: i64,
+    bucket_in: i64,
+) -> std.json.Value needs { kiro_crypto.Native, std.sys.Clock } {
+    let now = now_f64()
+    let bucket = if bucket_in < 1i64 { 1i64 } else { bucket_in }
+    let latest = (now.to_i64() / bucket) * bucket
+    let count_raw = window / bucket
+    let count: u64 = if count_raw < 1i64 { 1u64 } else { count_raw.to_u64() }
+    let starts = Vec.with_capacity<i64>(count)
+    let index = std.Map.new<i64, u64>()
+    let k: u64 = count
+    while k > 0u64 {
+        k -= 1u64
+        let s_val = latest - k.to_i64() * bucket
+        let slot_i = starts.len()
+        starts.push(s_val)
+        index.insert(s_val, slot_i)
+    }
+    std.sync.Shared.with_mutex<PoolState, std.json.Value>(m.inner, |mut st| {
+        // Prune old observations beyond rate_estimate_window_seconds.
+        let prune_cutoff = now - st.cfg.rate_estimate_window_seconds.to_f64()
+        let kept = Vec.new<RateObservation>()
+        for o in st.observations {
+            if o.at >= prune_cutoff { kept.push(o.clone()) }
+        }
+        st.observations = move kept
+
+        let series = Vec.with_capacity<std.json.Value>(st.order.len())
+        let slots = st.slots.view_linear()
+        for aid in st.order {
+            let ok = Vec.with_capacity<i64>(count)
+            let rl = Vec.with_capacity<i64>(count)
+            let fail_vec = Vec.with_capacity<i64>(count)
+            let peak = Vec.with_capacity<i64>(count)
+            for _ in 0u64..count {
+                ok.push(0i64)
+                rl.push(0i64)
+                fail_vec.push(0i64)
+                peak.push(0i64)
+            }
+            for o in st.observations {
+                if o.account_id != aid { continue }
+                let b_key = (o.at.to_i64() / bucket) * bucket
+                if index.index_of_opt(b_key) is .Some(mi) {
+                    let b = index.values_view()[mi]
+                    if o.outcome == "success" {
+                        ok.set(b, ok[b] + 1i64) ?? ()
+                    } else if o.outcome == "rate_limited" {
+                        rl.set(b, rl[b] + 1i64) ?? ()
+                    } else {
+                        fail_vec.set(b, fail_vec[b] + 1i64) ?? ()
+                    }
+                    if o.rpm > peak[b] { peak.set(b, o.rpm) ?? () }
+                }
+            }
+            let r_state: str = match pool_slot_index(st, aid) {
+                .Some(idx) => match slots[idx] {
+                    .Some(acct) => routing_state(acct.state.clone(), acct.auth.is_some(), now, st.cfg.clone()).0,
+                    .None => "uninitialized",
+                },
+                .None => "uninitialized",
+            }
+            let ok_j = Vec.with_capacity<std.json.Value>(count)
+            let rl_j = Vec.with_capacity<std.json.Value>(count)
+            let fail_j = Vec.with_capacity<std.json.Value>(count)
+            let peak_j = Vec.with_capacity<std.json.Value>(count)
+            for bi in 0u64..count {
+                ok_j.push(kiro_core.json_i64(ok[bi]))
+                rl_j.push(kiro_core.json_i64(rl[bi]))
+                fail_j.push(kiro_core.json_i64(fail_vec[bi]))
+                peak_j.push(kiro_core.json_i64(peak[bi]))
+            }
+            let v = pool_estimate_rate(st.observations.view_of(), aid, now, st.cfg.rate_estimate_window_seconds)
+            kiro_core.json_obj_set(mut v, "account", kiro_core.json_str(account_label(aid)))
+            kiro_core.json_obj_set(mut v, "success", kiro_core.json_list(move ok_j))
+            kiro_core.json_obj_set(mut v, "rateLimited", kiro_core.json_list(move rl_j))
+            kiro_core.json_obj_set(mut v, "failure", kiro_core.json_list(move fail_j))
+            kiro_core.json_obj_set(mut v, "peakRpm", kiro_core.json_list(move peak_j))
+            kiro_core.json_obj_set(mut v, "routingState", kiro_core.json_str(r_state))
+            series.push(move v)
+        }
+        let starts_j = Vec.with_capacity<std.json.Value>(starts.len())
+        for sv in starts { starts_j.push(kiro_core.json_i64(sv)) }
+        let root = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut root, "bucketSeconds", kiro_core.json_i64(bucket))
+        kiro_core.json_obj_set(mut root, "bucketStarts", kiro_core.json_list(move starts_j))
+        kiro_core.json_obj_set(mut root, "rateWindowSeconds", kiro_core.json_i64(st.cfg.rate_window_seconds))
+        kiro_core.json_obj_set(mut root, "accounts", kiro_core.json_list(move series))
+        root
+    })
+}
+
+// ============================================================================================
+// Unit tests for kiro_pool: SQLite schema + scrypt + fail-closed policy cache,
+// HTTP/1.1 URL/header/chunked parsing, and AccountManager model admission / session pins /
+// monthly & daily quarantine classification.
+// ============================================================================================
+
+test "sqlite schema scrypt key auth fail closed policy and limits" {
+    provide { std.sys.Host, kiro_sqlite.Native, kiro_crypto.Native } {
+        let store = match Store.open(":memory:", "") {
+            .Ok(s) => move s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        defer store.release()
+
+        let cache = ApiKeyCache.new()
+        defer cache.release()
+
+        let tracker = UsageTracker.new()
+        defer tracker.release()
+
+        // 1. Create scrypt-hashed API key with limits and allowed models.
+        let allowed = Vec.new<str>()
+        allowed.push(kiro_core.listing_key("claude-sonnet-4-5"))
+        let created_res = create_data_api_key(
+            store,
+            cache,
+            "Test Key",
+            KeyLimits { requests: .Some(2i64), tokens: .Some(1000i64) },
+            .Some(move allowed),
+        )
+        let (raw_key, meta) = match created_res {
+            .Ok(pair) => pair,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let key_id = kiro_core.json_get_str(meta, "id") ?? ""
+        assert !key_id.is_empty()
+        assert kiro_core.strip_prefix(raw_key, "klb_").is_some()
+
+        // 2. Verify env root key and scrypt key via constant-time OpenSSL paths.
+        assert identify_data_api_key(store, cache, "env-secret-key", "env-secret-key") == .Some(ROOT_KEY_ID)
+        assert identify_data_api_key(store, cache, "env-secret-key", raw_key) == .Some(key_id.clone())
+        assert identify_data_api_key(store, cache, "env-secret-key", "klb_wrong_key").is_none()
+
+        // 3. Allowed models match across hyphen/dot spellings.
+        assert key_allows_model(store, cache, key_id, "claude-sonnet-4.5") == .Ok(true)
+        assert key_allows_model(store, cache, key_id, "claude-sonnet-4-5") == .Ok(true)
+        assert key_allows_model(store, cache, key_id, "claude-opus-4.6") == .Ok(false)
+
+        // 4. Policy cache generation race: stale load begun before invalidation must NOT publish.
+        let stale_gen = cache.policy_generation()
+        cache.invalidate()
+        cache.publish_policies(stale_gen, std.Map.new<str, KeyPolicy>(), kiro_core.mono_ns())
+        assert !cache.has_cached_policies()
+
+        // 5. Usage limits count pending + flushed usage through flush_gate.
+        assert key_limit_hit(store, cache, tracker, key_id) == .Ok(.None)
+        tracker.record_tokens(key_id, "acct-1", "claude-sonnet-4-5", 600i64, 500i64)
+        match key_limit_hit(store, cache, tracker, key_id) {
+            .Ok(.Some(.Tokens { used, limit })) => {
+                assert used == 1100i64
+                assert limit == 1000i64
+            },
+            _ => assert false,
+        }
+        let flushed = match tracker.flush(store) {
+            .Ok(n) => n,
+            .Err(_) => {
+                assert false
+                0u64
+            },
+        }
+        assert flushed == 1u64
+        match key_limit_hit(store, cache, tracker, key_id) {
+            .Ok(.Some(.Tokens { used, limit })) => {
+                assert used == 1100i64
+                assert limit == 1000i64
+            },
+            _ => assert false,
+        }
+
+        // 6. Fail-closed on corrupted allowed_models JSON in SQLite.
+        let bad_params: Vec<kiro_sqlite.SqlValue> = [.Text("{not-json"), .Text(key_id.clone())]
+        assert store.execute("UPDATE api_keys SET allowed_models = ?1 WHERE id = ?2", bad_params.view_of()).is_ok()
+        cache.invalidate()
+        assert key_allows_model(store, cache, key_id, "claude-sonnet-4.5").is_err()
+    }
+}
+
+test "http url response head chunked decoding and iso timestamps" {
+    provide { kiro_crypto.Native } {
+        match parse_url("https://runtime.us-east-1.kiro.dev/v1/test?a=1#frag") {
+            .Ok(u) => {
+                assert u.scheme == "https"
+                assert u.host == "runtime.us-east-1.kiro.dev"
+                assert u.port == 443u16
+                assert u.path_and_query == "/v1/test?a=1"
+                assert u.host_header() == "runtime.us-east-1.kiro.dev"
+            },
+            .Err(_) => assert false,
+        }
+        match parse_url("http://user:pass@[::1]:8080/chat") {
+            .Ok(u) => {
+                assert u.scheme == "http"
+                assert u.host == "::1"
+                assert u.port == 8080u16
+                assert u.userinfo == .Some("user:pass")
+                assert u.host_header() == "[::1]:8080"
+            },
+            .Err(_) => assert false,
+        }
+        assert mask_proxy("http://alice:supersecret@proxy.local:3128") == "http://alice:***@proxy.local:3128"
+
+        let raw_head = "HTTP/1.1 429 Too Many Requests\r\nTransfer-Encoding: chunked\r\nx-amz-retry-after: 2500\r\nConnection: keep-alive"
+        match parse_response_head(raw_head) {
+            .Ok(h) => {
+                assert h.status == 429u16
+                assert h.chunked
+                assert !h.connection_close
+                assert parse_retry_after_seconds(h) == .Some(2.5)
+            },
+            .Err(_) => assert false,
+        }
+
+        let chunked = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n"
+        match decode_chunked_bytes(chunked) {
+            .Ok(decoded) => {
+                let s = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move decoded))
+                assert s == "hello world"
+            },
+            .Err(_) => assert false,
+        }
+
+        let ts: f64 = 1_750_000_123.0
+        let iso = iso_from_epoch(ts)
+        match epoch_from_iso(iso) {
+            .Some(parsed) => {
+                let diff = if parsed > ts { parsed - ts } else { ts - parsed }
+                assert diff < 0.001
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "pool model admission session pin persistence and quarantine classification" {
+    provide { std.sys.Host, kiro_crypto.Native } {
+        let cfg = kiro_core.Config.from_env()
+        let pool = AccountManager.new(cfg.clone())
+        defer pool.release()
+
+        // Create two accounts with ephemeral auth.
+        let doc1 = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut doc1, "accessToken", kiro_core.json_str("tok-1"))
+        kiro_core.json_obj_set(mut doc1, "refreshToken", kiro_core.json_str("rt-1"))
+        kiro_core.json_obj_set(mut doc1, "expiresAt", kiro_core.json_str(iso_from_epoch(now_f64() + 3600.0)))
+        let auth1 = match KiroAuth.from_document("acct-1", doc1) {
+            .Ok(a) => move a,
+            .Err(_) => { assert false; return },
+        }
+        let doc2 = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut doc2, "accessToken", kiro_core.json_str("tok-2"))
+        kiro_core.json_obj_set(mut doc2, "refreshToken", kiro_core.json_str("rt-2"))
+        kiro_core.json_obj_set(mut doc2, "expiresAt", kiro_core.json_str(iso_from_epoch(now_f64() + 3600.0)))
+        let auth2 = match KiroAuth.from_document("acct-2", doc2) {
+            .Ok(a) => move a,
+            .Err(_) => { auth1.release(); assert false; return },
+        }
+
+        assert pool.add_account("acct-1", kiro_core.json_empty_obj(), .Some(move auth1), .Some("login-1"))
+        assert pool.add_account("acct-2", kiro_core.json_empty_obj(), .Some(move auth2), .Some("login-2"))
+
+        // 1. Unknown catalog permits NO generation and yields Unavailable.Temporary.
+        let no_ex: Vec<str> = []
+        let pick0 = pool.next_account("claude-opus-4.6", no_ex.view_of())
+        match move pick0 {
+            .None => {},
+            .Some(h) => { h.release(); assert false },
+        }
+        assert pool.unavailability("claude-opus-4.6") == Unavailable.Temporary
+
+        // 2. Populate authoritative catalogs: both support sonnet-4.5, neither supports opus-5.
+        let sonnet_entry = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut sonnet_entry, "modelId", kiro_core.json_str("claude-sonnet-4.5"))
+        let m1: Vec<std.json.Value> = [sonnet_entry.clone()]
+        let m2: Vec<std.json.Value> = [sonnet_entry]
+        assert pool.update_account_models("acct-1", m1)
+        assert pool.update_account_models("acct-2", m2)
+
+        let pick1 = pool.next_account("claude-opus-5", no_ex.view_of())
+        match move pick1 {
+            .None => {},
+            .Some(h) => { h.release(); assert false },
+        }
+        assert pool.unavailability("claude-opus-5") == Unavailable.Model
+
+        // 3. Session pin persists across transient burst rate limit, and moves when suspended.
+        let sk = session_key("conv-alpha")
+        let h1 = match pool.get("acct-1") {
+            .Some(h) => move h,
+            .None => { assert false; return },
+        }
+        let h2 = match pool.get("acct-2") {
+            .Some(h) => move h,
+            .None => { h1.release(); assert false; return },
+        }
+        assert pool.commit_success(h1, "claude-sonnet-4.5", .Some(sk), LOAD_BALANCING_SESSION)
+        assert pool.pinned_account(sk) == .Some("acct-1")
+
+        // Transient 429 burst cooldown on acct-1 -> acct-2 serves turn, pin STAYS on acct-1!
+        assert pool.commit_failure(
+            h1,
+            "claude-sonnet-4.5",
+            kiro_core.ErrorType.RateLimited,
+            429u16,
+            .Some("USER_REQUEST_RATE_EXCEEDED"),
+        )
+        let picked = pool.next_account("claude-sonnet-4.5", no_ex.view_of(), .Some(sk), LOAD_BALANCING_SESSION)
+        match move picked {
+            .Some(p) => {
+                assert p.id == "acct-2"
+                assert pool.commit_success(p, "claude-sonnet-4.5", .Some(sk), LOAD_BALANCING_SESSION)
+                p.release()
+            },
+            .None => assert false,
+        }
+        assert pool.pinned_account(sk) == .Some("acct-1")
+
+        // Suspension on acct-1 -> pin MOVES to acct-2 on next success!
+        assert pool.commit_failure(
+            h1,
+            "claude-sonnet-4.5",
+            kiro_core.ErrorType.Suspended,
+            403u16,
+            .Some("TEMPORARILY_SUSPENDED"),
+        )
+        assert pool.commit_success(h2, "claude-sonnet-4.5", .Some(sk), LOAD_BALANCING_SESSION)
+        assert pool.pinned_account(sk) == .Some("acct-2")
+
+        // 4. Quarantine classification: MONTHLY > DAILY never shortened; CONSENT marks only model unsupported.
+        let far_reset = now_f64() + 5.0 * 86_400.0
+        pool.set_quota("acct-2", "login-2", .Some(0.0), .Some(far_reset), .Some(false))
+        assert pool.commit_failure(
+            h2,
+            "claude-sonnet-4.5",
+            kiro_core.ErrorType.QuotaExhausted,
+            402u16,
+            .Some("MONTHLY_REQUEST_COUNT"),
+        )
+        let monthly_until = match pool.account_state("acct-2") {
+            .Some(st) => st.quota_exhausted_until,
+            .None => 0.0,
+        }
+        assert monthly_until >= far_reset
+
+        // Subsequent DAILY_REQUEST_COUNT must NOT shorten the monthly quarantine.
+        assert pool.commit_failure(
+            h2,
+            "claude-sonnet-4.5",
+            kiro_core.ErrorType.QuotaExhausted,
+            402u16,
+            .Some("DAILY_REQUEST_COUNT"),
+        )
+        let after_daily = match pool.account_state("acct-2") {
+            .Some(st) => st.quota_exhausted_until,
+            .None => 0.0,
+        }
+        assert after_daily == monthly_until
+
+        // CONSENT_REQUIRED marks only that model unsupported without altering failures.
+        let prev_failures = match pool.account_state("acct-2") {
+            .Some(st) => st.failures,
+            .None => -1i64,
+        }
+        assert pool.commit_failure(
+            h2,
+            "claude-sonnet-4.5",
+            kiro_core.ErrorType.ModelUnavailable,
+            403u16,
+            .Some("CONSENT_REQUIRED"),
+        )
+        assert h2.models.support("claude-sonnet-4.5") == kiro_core.ModelSupport.Unsupported
+        let next_failures = match pool.account_state("acct-2") {
+            .Some(st) => st.failures,
+            .None => -1i64,
+        }
+        assert next_failures == prev_failures
+
+        // State document must NEVER persist quota_headroom / quota_resets_at / quota_overage_enabled.
+        let doc = pool.state_document()
+        if kiro_core.json_pointer(doc, "/accounts/acct-2") is .Some(a2_doc) {
+            assert kiro_core.json_get(a2_doc.clone(), "quota_headroom").is_none()
+            assert kiro_core.json_get(a2_doc.clone(), "quota_resets_at").is_none()
+            assert kiro_core.json_get(a2_doc, "quota_overage_enabled").is_none()
+        } else {
+            assert false
+        }
+
+        h1.release()
+        h2.release()
+    }
+}

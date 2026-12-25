@@ -1,0 +1,50 @@
+/// Safe Blood interface to the embedded `static/` React dashboard assets compiled into
+/// `.rodata` via C23 `#embed` (matching Rust `include_dir!("$CARGO_MANIFEST_DIR/static")`).
+namespace kiro_assets
+
+pub shareable extern service Native {
+    priv fn raw_count() -> u64 = "kiro_assets_count"
+    priv fn raw_lookup_len(path: [u8]) -> i64 = "kiro_assets_lookup_len"
+    priv fn raw_copy(path: [u8], mut out: [u8]) -> i64 = "kiro_assets_copy"
+}
+
+pub fn asset_count() -> u64 needs { Native } {
+    Native.raw_count()
+}
+
+pub fn get_bytes(rel_path: str) -> Option<Vec<u8>> needs { Native } {
+    if rel_path.is_empty() { return .None }
+    let len_i = Native.raw_lookup_len(rel_path)
+    if len_i < 0i64 { return .None }
+    let len = len_i.to_u64()
+    if len == 0u64 {
+        return .Some(Vec.new<u8>())
+    }
+    let buf = std.bytes.Bytes.zeroed(len)
+    let copied = Native.raw_copy(rel_path, mut buf.slice_mut(0u64, len))
+    if copied != len_i { return .None }
+    .Some(buf.into_vec())
+}
+
+pub fn get_text(rel_path: str) -> Option<str> needs { Native } {
+    let bytes = match get_bytes(rel_path) {
+        .Some(b) => move b,
+        .None => return .None,
+    }
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+test "embedded static dashboard assets are present in binary" {
+    provide { Native } {
+        assert asset_count() >= 5u64
+        let html = get_text("index.html")
+        assert html is .Some(_)
+        let icon = get_bytes("kiro-icon.svg")
+        assert icon is .Some(_)
+        assert get_bytes("nonexistent/file.xyz") is .None
+    }
+}

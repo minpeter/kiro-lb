@@ -1,0 +1,547 @@
+/// Model name normalization, canonicalization, alias resolution, and per-account
+/// ModelInfoCache (`Supported` / `Unknown` / `Unsupported`), matching `src/model_resolver.rs`.
+namespace kiro_core
+
+priv fn mr_is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn mr_is_claude_family(s: str) -> bool {
+    s == "haiku" || s == "sonnet" || s == "opus"
+}
+
+/// Strips trailing `(?i)\[\d+[mk]\]$` context window suffix.
+priv fn strip_ctx_suffix(name: str) -> str {
+    let n = name.len()
+    if n < 4u64 || name.byte(n - 1u64) != ']' {
+        return name.clone()
+    }
+    let unit = name.byte(n - 2u64)
+    if unit != 'm' && unit != 'M' && unit != 'k' && unit != 'K' {
+        return name.clone()
+    }
+    let i = n - 2u64
+    let digit_count: u64 = 0u64
+    while i > 0u64 && is_ascii_digit(name.byte(i - 1u64)) {
+        i -= 1u64
+        digit_count += 1u64
+    }
+    if digit_count > 0u64 && i > 0u64 && name.byte(i - 1u64) == '[' {
+        return name[0u64..(i - 1u64)].clone()
+    }
+    name.clone()
+}
+
+/// Splits `s` into `(digits_before_dot, digits_after_dot)` if it matches `^\d+\.\d+$`.
+priv fn mr_split_dotted_ver(s: str) -> Option<(str, str)> {
+    match str_split_once_byte(s, '.') {
+        .Some((a, b)) if mr_is_digits(a) && mr_is_digits(b) => .Some((a, b)),
+        _ => .None,
+    }
+}
+
+/// Matches `^(claude-(?:\d+\.\d+-)?(?:haiku|sonnet|opus)(?:-\d+\.\d+)?)-\d{8}$` on `lower`.
+priv fn mr_match_dot_with_date(lower: str) -> Option<str> {
+    let n = lower.len()
+    if n <= 9u64 || lower.byte(n - 9u64) != '-' { return .None }
+    let date_part = lower[(n - 8u64)..n].clone()
+    if !mr_is_digits(date_part) { return .None }
+    let base = lower[0u64..(n - 9u64)].clone()
+    let rest = match strip_prefix(base, "claude-") {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let parts = str_split_byte(rest, '-')
+    if parts.len() == 1u64 {
+        if mr_is_claude_family(parts[0u64]) { return .Some(base) }
+        return .None
+    }
+    if parts.len() == 2u64 {
+        if mr_split_dotted_ver(parts[0u64]) is .Some(_) && mr_is_claude_family(parts[1u64]) {
+            return .Some(base)
+        }
+        if mr_is_claude_family(parts[0u64]) && mr_split_dotted_ver(parts[1u64]) is .Some(_) {
+            return .Some(base)
+        }
+        return .None
+    }
+    if parts.len() == 3u64 {
+        if mr_split_dotted_ver(parts[0u64]) is .Some(_)
+            && mr_is_claude_family(parts[1u64])
+            && mr_split_dotted_ver(parts[2u64]) is .Some(_)
+        {
+            return .Some(base)
+        }
+    }
+    .None
+}
+
+/// Matches `^claude-(\d+)\.(\d+)-(haiku|sonnet|opus)-(.+)$` on `lower`.
+priv fn mr_match_inverted(lower: str) -> Option<str> {
+    let rest = match strip_prefix(lower, "claude-") {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let (ver, after_ver) = match str_split_once_byte(rest, '-') {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let (major, minor) = match mr_split_dotted_ver(ver) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let (fam, tail) = match str_split_once_byte(after_ver, '-') {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if !mr_is_claude_family(fam) || tail.is_empty() { return .None }
+    .Some("claude-$fam-$major.$minor")
+}
+
+/// Client model name to Kiro format. Unknown names pass through unchanged (matching `src/model_resolver.rs`).
+pub fn normalize_model_name(name: str) -> str {
+    if name.is_empty() { return "" }
+    let stripped = strip_ctx_suffix(name)
+    let lower = to_ascii_lower(stripped.clone())
+
+    // 1. standard: ^(claude-(?:haiku|sonnet|opus)-\d+)-(\d{1,2})(?:-(?:\d{8}|latest|\d+))?$
+    // 2. no_minor: ^(claude-(?:haiku|sonnet|opus)-\d+)(?:-\d{8})?$
+    if strip_prefix(lower.clone(), "claude-") is .Some(after_claude) {
+        let parts = str_split_byte(after_claude, '-')
+        if parts.len() >= 2u64 && mr_is_claude_family(parts[0u64]) && mr_is_digits(parts[1u64]) {
+            let fam = parts[0u64].clone()
+            let major = parts[1u64].clone()
+            // standard (2 or 3 segments after family: major, minor[1..=2], optional suffix)
+            if parts.len() == 3u64 && mr_is_digits(parts[2u64]) && parts[2u64].len() <= 2u64 {
+                return "claude-$fam-$major.${parts[2u64]}"
+            }
+            if parts.len() == 4u64
+                && mr_is_digits(parts[2u64])
+                && parts[2u64].len() <= 2u64
+                && (parts[3u64] == "latest" || mr_is_digits(parts[3u64]))
+            {
+                return "claude-$fam-$major.${parts[2u64]}"
+            }
+            // no_minor (1 segment after family, or 2 segments where 2nd is 8-digit date)
+            if parts.len() == 2u64 {
+                return "claude-$fam-$major"
+            }
+            if parts.len() == 3u64 && parts[2u64].len() == 8u64 && mr_is_digits(parts[2u64]) {
+                return "claude-$fam-$major"
+            }
+        }
+        // 3. legacy: ^(claude)-(\d+)-(\d+)-(haiku|sonnet|opus)(?:-(?:\d{8}|latest|\d+))?$
+        if (parts.len() == 3u64 || parts.len() == 4u64)
+            && mr_is_digits(parts[0u64])
+            && mr_is_digits(parts[1u64])
+            && mr_is_claude_family(parts[2u64])
+        {
+            let suffix_ok = if parts.len() == 3u64 {
+                true
+            } else {
+                parts[3u64] == "latest" || mr_is_digits(parts[3u64])
+            }
+            if suffix_ok {
+                return "claude-${parts[0u64]}.${parts[1u64]}-${parts[2u64]}"
+            }
+        }
+    }
+
+    // 4. dot_with_date
+    if mr_match_dot_with_date(lower.clone()) is .Some(m) {
+        return m
+    }
+
+    // 5. inverted: ^claude-(\d+)\.(\d+)-(haiku|sonnet|opus)-(.+)$
+    if mr_match_inverted(lower) is .Some(m) {
+        return m
+    }
+
+    stripped
+}
+
+/// Resolves aliases and normalizes to Kiro's internal model id.
+pub fn get_model_id_for_kiro(external: str) -> str {
+    let normalized = normalize_model_name(external.clone())
+    let target_opt: Option<str> = match resolve_model_alias(normalized.clone()) {
+        .Some(t) => .Some(t),
+        .None => resolve_model_alias(external),
+    }
+    if target_opt is .Some(target) {
+        normalized = normalize_model_name(target)
+    }
+    normalized
+}
+
+/// Public Anthropic/OpenAI listing id: converts dotted Claude versions (`claude-opus-4.6`,
+/// `claude-3.7-sonnet`, `claude-opus-4.10`) into hyphenated ids matching `src/model_resolver.rs`.
+pub fn public_model_id(kiro_id: str) -> str {
+    if strip_prefix(kiro_id.clone(), "claude-") is .Some(after_claude) {
+        let parts = str_split_byte(after_claude, '-')
+        // ^(claude-(?:haiku|sonnet|opus)-\d+)\.(\d+)$
+        if parts.len() == 2u64 && mr_is_claude_family(parts[0u64]) {
+            if mr_split_dotted_ver(parts[1u64]) is .Some((major, minor)) {
+                return "claude-${parts[0u64]}-$major-$minor"
+            }
+        }
+        // ^claude-(\d+)\.(\d+)-(haiku|sonnet|opus)$
+        if parts.len() == 2u64 && mr_is_claude_family(parts[1u64]) {
+            if mr_split_dotted_ver(parts[0u64]) is .Some((major, minor)) {
+                return "claude-$major-$minor-${parts[1u64]}"
+            }
+        }
+    }
+    kiro_id.clone()
+}
+
+pub fn extract_model_family(model_name: str) -> Option<str> {
+    let lower = to_ascii_lower(model_name)
+    let best_pos: Option<u64> = .None
+    let best_fam = ""
+    let p_h = find_substr(lower.clone(), "haiku", 0u64)
+    if p_h is .Some(pos) {
+        best_pos = .Some(pos)
+        best_fam = "haiku"
+    }
+    let p_s = find_substr(lower.clone(), "sonnet", 0u64)
+    if p_s is .Some(pos) {
+        let better = match best_pos { .Some(cur) => pos < cur, .None => true }
+        if better {
+            best_pos = .Some(pos)
+            best_fam = "sonnet"
+        }
+    }
+    let p_o = find_substr(lower, "opus", 0u64)
+    if p_o is .Some(pos) {
+        let better = match best_pos { .Some(cur) => pos < cur, .None => true }
+        if better {
+            best_pos = .Some(pos)
+            best_fam = "opus"
+        }
+    }
+    match best_pos {
+        .Some(_) => .Some(best_fam),
+        .None => .None,
+    }
+}
+
+/// Canonical listing key for comparing API key `allowed_models` across spellings.
+pub fn listing_key(model: str) -> str {
+    get_model_id_for_kiro(model)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ModelSupport {
+    Supported,
+    Unknown,
+    Unsupported,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ModelResolution {
+    pub internal_id: str,
+    pub source: str,
+    pub normalized: str,
+    pub is_verified: bool,
+}
+
+priv struct ModelCacheState {
+    models: std.Map<str, std.json.Value>,
+    confirmed: std.Map<str, u64>,
+    rejected: std.Map<str, u64>,
+    authoritative: bool,
+    refreshed_at_ns: u64,
+    has_refreshed: bool,
+    observation_revision: u64,
+}
+
+/// Thread-safe per-account model catalog cache.
+pub struct ModelInfoCache {
+    priv inner: std.sync.Shared<std.sync.Mutex<ModelCacheState>>,
+}
+
+pub fn ModelInfoCache.new() -> ModelInfoCache {
+    let st = ModelCacheState {
+        models: std.Map.new<str, std.json.Value>(),
+        confirmed: std.Map.new<str, u64>(),
+        rejected: std.Map.new<str, u64>(),
+        authoritative: false,
+        refreshed_at_ns: 0u64,
+        has_refreshed: false,
+        observation_revision: 0u64,
+    }
+    ModelInfoCache {
+        inner: std.sync.Shared.new_mutex<ModelCacheState>(move st),
+    }
+}
+
+pub fn ModelInfoCache.share(c: ModelInfoCache) -> ModelInfoCache {
+    ModelInfoCache { inner: std.sync.Shared.share<std.sync.Mutex<ModelCacheState>>(c.inner) }
+}
+
+pub fn ModelInfoCache.release(move c: ModelInfoCache) {
+    let ModelInfoCache { inner } = move c
+    std.sync.Shared.release_mutex<ModelCacheState>(move inner)
+}
+
+pub fn ModelInfoCache.refresh_revision(c: ModelInfoCache) -> u64 {
+    std.sync.Shared.with_mutex<ModelCacheState, u64>(c.inner, |mut st| {
+        st.observation_revision
+    })
+}
+
+pub fn ModelInfoCache.seed_fallback(c: ModelInfoCache, now_ns: u64 = 0u64) {
+    let fallbacks = fallback_models()
+    std.sync.Shared.with_mutex<ModelCacheState, ()>(c.inner, |mut st| {
+        let map = std.Map.new<str, std.json.Value>()
+        for fm in fallbacks {
+            let lim = json_empty_obj()
+            json_obj_set(mut lim, "maxInputTokens", json_u64(fm.max_input_tokens))
+            json_obj_set(mut lim, "maxOutputTokens", json_u64(fm.max_output_tokens))
+            let entry = json_empty_obj()
+            json_obj_set(mut entry, "modelId", json_str(fm.model_id.clone()))
+            json_obj_set(mut entry, "tokenLimits", move lim)
+            map.insert(fm.model_id.clone(), move entry)
+        }
+        st.models = move map
+        st.refreshed_at_ns = now_ns
+        st.has_refreshed = true
+        st.authoritative = false
+    })
+}
+
+priv fn model_cache_update_after(
+    c: ModelInfoCache,
+    entries: Vec<std.json.Value>,
+    preserve_after: Option<u64>,
+    now_ns: u64,
+) {
+    std.sync.Shared.with_mutex<ModelCacheState, ()>(c.inner, |mut st| {
+        let next_models = std.Map.new<str, std.json.Value>()
+        for entry in entries {
+            if json_get_str(entry, "modelId") is .Some(id) && !id.is_empty() {
+                next_models.insert(id.clone(), entry.clone())
+            }
+        }
+        st.models = move next_models
+        st.authoritative = true
+        st.refreshed_at_ns = now_ns
+        st.has_refreshed = true
+        match preserve_after {
+            .Some(revision) => {
+                let next_conf = std.Map.new<str, u64>()
+                let cks = st.confirmed.keys_view()
+                let cvs = st.confirmed.values_view()
+                for i in 0u64..cks.len() {
+                    if cvs[i] > revision {
+                        next_conf.insert(cks[i].clone(), cvs[i])
+                    }
+                }
+                st.confirmed = move next_conf
+                let next_rej = std.Map.new<str, u64>()
+                let rks = st.rejected.keys_view()
+                let rvs = st.rejected.values_view()
+                for i in 0u64..rks.len() {
+                    if rvs[i] > revision {
+                        next_rej.insert(rks[i].clone(), rvs[i])
+                    }
+                }
+                st.rejected = move next_rej
+            },
+            .None => {
+                st.confirmed = std.Map.new<str, u64>()
+                st.rejected = std.Map.new<str, u64>()
+            },
+        }
+    })
+}
+
+pub fn ModelInfoCache.update(c: ModelInfoCache, entries: Vec<std.json.Value>, now_ns: u64) {
+    model_cache_update_after(c, entries, .None, now_ns)
+}
+
+pub fn ModelInfoCache.update_after_refresh(
+    c: ModelInfoCache,
+    entries: Vec<std.json.Value>,
+    min_obs_rev: u64,
+    now_ns: u64,
+) {
+    model_cache_update_after(c, entries, .Some(min_obs_rev), now_ns)
+}
+
+pub fn ModelInfoCache.get(c: ModelInfoCache, id: str) -> Option<std.json.Value> {
+    std.sync.Shared.with_mutex<ModelCacheState, Option<std.json.Value>>(c.inner, |mut st| {
+        match st.models.index_of_opt(id) {
+            .Some(idx) => .Some(st.models.values_view()[idx].clone()),
+            .None => .None,
+        }
+    })
+}
+
+pub fn ModelInfoCache.record_supported(c: ModelInfoCache, external: str) {
+    let id = get_model_id_for_kiro(external)
+    std.sync.Shared.with_mutex<ModelCacheState, ()>(c.inner, |mut st| {
+        st.rejected.remove(id)
+        st.observation_revision += 1u64
+        let rev = st.observation_revision
+        st.confirmed.insert(id.clone(), rev)
+    })
+}
+
+pub fn ModelInfoCache.record_unsupported(c: ModelInfoCache, external: str) {
+    let id = get_model_id_for_kiro(external)
+    std.sync.Shared.with_mutex<ModelCacheState, ()>(c.inner, |mut st| {
+        st.confirmed.remove(id)
+        st.observation_revision += 1u64
+        let rev = st.observation_revision
+        st.rejected.insert(id.clone(), rev)
+    })
+}
+
+pub fn ModelInfoCache.support(c: ModelInfoCache, external: str) -> ModelSupport {
+    let id = get_model_id_for_kiro(external)
+    std.sync.Shared.with_mutex<ModelCacheState, ModelSupport>(c.inner, |mut st| {
+        if st.confirmed.index_of_opt(id) is .Some(_) {
+            return ModelSupport.Supported
+        }
+        if st.rejected.index_of_opt(id) is .Some(_) {
+            return ModelSupport.Unsupported
+        }
+        if !st.authoritative {
+            return ModelSupport.Unknown
+        }
+        if st.models.index_of_opt(id) is .Some(_) {
+            ModelSupport.Supported
+        } else {
+            ModelSupport.Unsupported
+        }
+    })
+}
+
+/// Returns true if `id` is present in the cache's model map (including fallback caches),
+/// matching `src/model_resolver.rs:200-202`.
+pub fn ModelInfoCache.is_valid_model(c: ModelInfoCache, id: str) -> bool {
+    std.sync.Shared.with_mutex<ModelCacheState, bool>(c.inner, |mut st| {
+        st.models.index_of_opt(id) is .Some(_)
+    })
+}
+
+pub fn ModelInfoCache.is_empty(c: ModelInfoCache) -> bool {
+    std.sync.Shared.with_mutex<ModelCacheState, bool>(c.inner, |mut st| {
+        st.models.keys_view().is_empty()
+    })
+}
+
+pub fn ModelInfoCache.is_authoritative(c: ModelInfoCache) -> bool {
+    std.sync.Shared.with_mutex<ModelCacheState, bool>(c.inner, |mut st| { st.authoritative })
+}
+
+pub fn ModelInfoCache.is_stale(c: ModelInfoCache, now_ns: u64, ttl_secs: u64) -> bool {
+    std.sync.Shared.with_mutex<ModelCacheState, bool>(c.inner, |mut st| {
+        if !st.has_refreshed { return true }
+        if now_ns < st.refreshed_at_ns { return false }
+        (now_ns - st.refreshed_at_ns) > ttl_secs * 1_000_000_000u64
+    })
+}
+
+pub fn ModelInfoCache.max_input_tokens(c: ModelInfoCache, external: str) -> u64 {
+    let id = get_model_id_for_kiro(external)
+    let found = std.sync.Shared.with_mutex<ModelCacheState, Option<u64>>(c.inner, |mut st| {
+        match st.models.index_of_opt(id) {
+            .Some(idx) => {
+                let entry = st.models.values_view()[idx].clone()
+                match json_pointer(entry, "/tokenLimits/maxInputTokens") {
+                    .Some(v) => v.as_u64(),
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
+    })
+    match found {
+        .Some(v) if v > 0u64 => v,
+        _ => DEFAULT_MAX_INPUT_TOKENS,
+    }
+}
+
+pub fn ModelInfoCache.all_model_ids(c: ModelInfoCache) -> Vec<str> {
+    std.sync.Shared.with_mutex<ModelCacheState, Vec<str>>(c.inner, |mut st| {
+        let out = Vec.new<str>()
+        let ks = st.models.keys_view()
+        for i in 0u64..ks.len() { out.push(ks[i].clone()) }
+        out
+    })
+}
+
+pub fn ModelInfoCache.all_models(c: ModelInfoCache) -> Vec<std.json.Value> {
+    std.sync.Shared.with_mutex<ModelCacheState, Vec<std.json.Value>>(c.inner, |mut st| {
+        let out = Vec.new<std.json.Value>()
+        let vs = st.models.values_view()
+        for i in 0u64..vs.len() { out.push(vs[i].clone()) }
+        out
+    })
+}
+
+priv fn mr_sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = xs[i].clone()
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > cur {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = cur
+        i += 1u64
+    }
+}
+
+pub fn ModelInfoCache.available_models(c: ModelInfoCache) -> Vec<str> {
+    let candidates = std.sync.Shared.with_mutex<ModelCacheState, Vec<str>>(c.inner, |mut st| {
+        let out = Vec.new<str>()
+        let ks = st.models.keys_view()
+        for i in 0u64..ks.len() { out.push(ks[i].clone()) }
+        let cks = st.confirmed.keys_view()
+        for i in 0u64..cks.len() { out.push(cks[i].clone()) }
+        out
+    })
+    for a in model_alias_keys() {
+        candidates.push(a.clone())
+    }
+    let out = Vec.new<str>()
+    let seen = std.Map.new<str, bool>()
+    for id in candidates {
+        if !is_hidden_from_list(id) && c.support(id) == ModelSupport.Supported {
+            if seen.index_of_opt(id) is .None {
+                seen.insert(id.clone(), true)
+                out.push(id.clone())
+            }
+        }
+    }
+    mr_sort_strings(mut out)
+    out
+}
+
+pub fn resolve_model(cache: ModelInfoCache, external: str) -> ModelResolution {
+    let resolved = resolve_model_alias(external.clone()) ?? external
+    let normalized = normalize_model_name(resolved)
+    if cache.is_valid_model(normalized.clone()) {
+        return ModelResolution {
+            internal_id: normalized.clone(),
+            source: "cache",
+            normalized,
+            is_verified: true,
+        }
+    }
+    ModelResolution {
+        internal_id: normalized.clone(),
+        source: "passthrough",
+        normalized,
+        is_verified: false,
+    }
+}

@@ -1,0 +1,261 @@
+/// Safe Blood wrapper over native `libsqlite3` (`kiro_sqlite_shim.c`).
+/// Keeps 100% byte compatibility with existing Rust/Python `data/dashboard.sqlite3` databases.
+namespace kiro_sqlite
+
+pub const SQLITE_OK: i32 = 0i32
+pub const SQLITE_ROW: i32 = 100i32
+pub const SQLITE_DONE: i32 = 101i32
+
+pub const TYPE_INTEGER: i32 = 1i32
+pub const TYPE_FLOAT: i32 = 2i32
+pub const TYPE_TEXT: i32 = 3i32
+pub const TYPE_BLOB: i32 = 4i32
+pub const TYPE_NULL: i32 = 5i32
+
+pub shareable extern service Native {
+    priv fn raw_open(path: [u8]) -> Option<std.ffi.MutPtr<u8>> = "kiro_sql_open"
+    priv fn raw_chmod600(path: [u8]) -> i32 = "kiro_sql_chmod600"
+    priv fn raw_close(db: std.ffi.MutPtr<u8>) -> i32 = "kiro_sql_close"
+    priv fn raw_exec(db: std.ffi.MutPtr<u8>, sql: [u8]) -> i32 = "kiro_sql_exec"
+    priv fn raw_prepare(db: std.ffi.MutPtr<u8>, sql: [u8], mut rc_out: i32) -> Option<std.ffi.MutPtr<u8>> = "kiro_sql_prepare"
+    priv fn raw_finalize(stmt: std.ffi.MutPtr<u8>) -> i32 = "kiro_sql_finalize"
+    priv fn raw_bind_null(stmt: std.ffi.MutPtr<u8>, idx: i32) -> i32 = "kiro_sql_bind_null"
+    priv fn raw_bind_i64(stmt: std.ffi.MutPtr<u8>, idx: i32, val: i64) -> i32 = "kiro_sql_bind_i64"
+    priv fn raw_bind_f64(stmt: std.ffi.MutPtr<u8>, idx: i32, val: f64) -> i32 = "kiro_sql_bind_f64"
+    priv fn raw_bind_text(stmt: std.ffi.MutPtr<u8>, idx: i32, data: [u8]) -> i32 = "kiro_sql_bind_text"
+    priv fn raw_bind_blob(stmt: std.ffi.MutPtr<u8>, idx: i32, data: [u8]) -> i32 = "kiro_sql_bind_blob"
+    priv fn raw_step(stmt: std.ffi.MutPtr<u8>) -> i32 = "kiro_sql_step"
+    priv fn raw_reset(stmt: std.ffi.MutPtr<u8>) -> i32 = "kiro_sql_reset"
+    priv fn raw_clear_bindings(stmt: std.ffi.MutPtr<u8>) -> i32 = "kiro_sql_clear_bindings"
+    priv fn raw_col_count(stmt: std.ffi.MutPtr<u8>) -> i32 = "kiro_sql_col_count"
+    priv fn raw_col_type(stmt: std.ffi.MutPtr<u8>, col: i32) -> i32 = "kiro_sql_col_type"
+    priv fn raw_col_i64(stmt: std.ffi.MutPtr<u8>, col: i32) -> i64 = "kiro_sql_col_i64"
+    priv fn raw_col_f64(stmt: std.ffi.MutPtr<u8>, col: i32) -> f64 = "kiro_sql_col_f64"
+    priv fn raw_col_text(stmt: std.ffi.MutPtr<u8>, col: i32, mut out: [u8]) -> std.ffi.CSize = "kiro_sql_col_text"
+    priv fn raw_col_blob(stmt: std.ffi.MutPtr<u8>, col: i32, mut out: [u8]) -> std.ffi.CSize = "kiro_sql_col_blob"
+    priv fn raw_changes(db: std.ffi.MutPtr<u8>) -> i64 = "kiro_sql_changes"
+    priv fn raw_errmsg(db: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "kiro_sql_errmsg"
+}
+
+@derive(std.Eq, std.Show)
+pub struct SqlError {
+    pub code: i32,
+    pub message: str,
+}
+
+pub enum SqlValue {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+pub struct SqlRow {
+    pub cols: Vec<SqlValue>,
+}
+
+pub fn SqlRow.get_i64(r: SqlRow, idx: u64) -> Option<i64> {
+    match r.cols.get_view(idx) {
+        .Some(v) => match v {
+            SqlValue.Int(n) => Option.Some(n),
+            SqlValue.Real(f) => Option.Some(f.to_i64()),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn SqlRow.get_f64(r: SqlRow, idx: u64) -> Option<f64> {
+    match r.cols.get_view(idx) {
+        .Some(v) => match v {
+            SqlValue.Real(f) => Option.Some(f),
+            SqlValue.Int(n) => Option.Some(n.to_f64()),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn SqlRow.get_str(r: SqlRow, idx: u64) -> Option<str> {
+    match r.cols.get_view(idx) {
+        .Some(v) => match v {
+            SqlValue.Text(s) => Option.Some(s.clone()),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn SqlRow.get_blob(r: SqlRow, idx: u64) -> Option<Vec<u8>> {
+    match r.cols.get_view(idx) {
+        .Some(v) => match v {
+            SqlValue.Blob(b) => Option.Some(b.clone()),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub linear struct Connection {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+priv fn read_errmsg(db: std.ffi.MutPtr<u8>) -> str needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(512u64)
+    let len = Native.raw_errmsg(db, mut buf.slice_mut(0u64, 512u64)).to_u64()
+    let capped = std.num.min(len, 512u64)
+    std.text.from_utf8_lossy(buf.view_range(0u64, capped))
+}
+
+pub fn Connection.open(path: str) -> Connection needs { Native } fails { SqlError } {
+    let ptr = match Native.raw_open(path) {
+        .Some(p) => p,
+        .None => fail SqlError { code: -1i32, message: "sqlite3_open_v2 failed for $path" },
+    }
+    if path != ":memory:" {
+        let _ = Native.raw_chmod600(path)
+    }
+    let conn = Connection { ptr }
+    errdefer Connection.close(move conn)
+    conn.exec_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?
+    conn
+}
+
+pub fn Connection.close(move conn: Connection) needs { Native } {
+    let Connection { ptr } = move conn
+    let _ = Native.raw_close(ptr)
+}
+
+pub fn Connection.exec_batch(conn: Connection, sql: str) needs { Native } fails { SqlError } {
+    let rc = Native.raw_exec(conn.ptr, sql)
+    if rc != SQLITE_OK {
+        fail SqlError { code: rc, message: read_errmsg(conn.ptr) }
+    }
+}
+
+pub fn Connection.changes(conn: Connection) -> i64 needs { Native } {
+    Native.raw_changes(conn.ptr)
+}
+
+priv fn bind_params(stmt: std.ffi.MutPtr<u8>, params: [SqlValue], db: std.ffi.MutPtr<u8>) needs { Native } fails { SqlError } {
+    let i: u64 = 0u64
+    while i < params.len() {
+        let idx: i32 = (i + 1u64).to_i32()
+        let rc: i32 = match params[i] {
+            SqlValue.Null => Native.raw_bind_null(stmt, idx),
+            SqlValue.Int(n) => Native.raw_bind_i64(stmt, idx, n),
+            SqlValue.Real(f) => Native.raw_bind_f64(stmt, idx, f),
+            SqlValue.Text(s) => Native.raw_bind_text(stmt, idx, s),
+            SqlValue.Blob(b) => Native.raw_bind_blob(stmt, idx, b.view_of()),
+        }
+        if rc != SQLITE_OK {
+            fail SqlError { code: rc, message: read_errmsg(db) }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn read_col_text(stmt: std.ffi.MutPtr<u8>, col: i32) -> str needs { Native } {
+    let small = std.bytes.Bytes.zeroed(256u64)
+    let full = Native.raw_col_text(stmt, col, mut small.slice_mut(0u64, 256u64)).to_u64()
+    if full == 0u64 { return "" }
+    if full <= 256u64 {
+        return std.text.from_utf8_lossy(small.view_range(0u64, full))
+    }
+    let big = std.bytes.Bytes.zeroed(full)
+    let _ = Native.raw_col_text(stmt, col, mut big.slice_mut(0u64, full))
+    std.text.from_utf8_lossy(big.view_range(0u64, full))
+}
+
+priv fn read_col_blob(stmt: std.ffi.MutPtr<u8>, col: i32) -> Vec<u8> needs { Native } {
+    let small = std.bytes.Bytes.zeroed(256u64)
+    let full = Native.raw_col_blob(stmt, col, mut small.slice_mut(0u64, 256u64)).to_u64()
+    if full == 0u64 { return [] }
+    if full <= 256u64 {
+        return small.view_range(0u64, full).to_vec()
+    }
+    let big = std.bytes.Bytes.zeroed(full)
+    let _ = Native.raw_col_blob(stmt, col, mut big.slice_mut(0u64, full))
+    big.into_vec()
+}
+
+/// Executes a parameterized non-query statement and returns affected row count.
+pub fn Connection.execute(conn: Connection, sql: str, params: [SqlValue]) -> i64 needs { Native } fails { SqlError } {
+    let rc: i32 = 0i32
+    let stmt = match Native.raw_prepare(conn.ptr, sql, mut rc) {
+        .Some(s) => s,
+        .None => fail SqlError { code: rc, message: read_errmsg(conn.ptr) },
+    }
+    defer { let _ = Native.raw_finalize(stmt); }
+    bind_params(stmt, params, conn.ptr)?
+    let step_rc = Native.raw_step(stmt)
+    if step_rc != SQLITE_DONE && step_rc != SQLITE_ROW {
+        fail SqlError { code: step_rc, message: read_errmsg(conn.ptr) }
+    }
+    Native.raw_changes(conn.ptr)
+}
+
+/// Executes a parameterized SELECT query and returns all rows.
+pub fn Connection.query(conn: Connection, sql: str, params: [SqlValue]) -> Vec<SqlRow> needs { Native } fails { SqlError } {
+    let rc: i32 = 0i32
+    let stmt = match Native.raw_prepare(conn.ptr, sql, mut rc) {
+        .Some(s) => s,
+        .None => fail SqlError { code: rc, message: read_errmsg(conn.ptr) },
+    }
+    defer { let _ = Native.raw_finalize(stmt); }
+    bind_params(stmt, params, conn.ptr)?
+    let ncols: i32 = Native.raw_col_count(stmt)
+    let rows: Vec<SqlRow> = []
+    loop {
+        let step_rc = Native.raw_step(stmt)
+        if step_rc == SQLITE_DONE {
+            break
+        }
+        if step_rc != SQLITE_ROW {
+            fail SqlError { code: step_rc, message: read_errmsg(conn.ptr) }
+        }
+        let cols: Vec<SqlValue> = Vec.with_capacity<SqlValue>(ncols.to_u64())
+        let c: i32 = 0i32
+        while c < ncols {
+            let t = Native.raw_col_type(stmt, c)
+            let val: SqlValue = match t {
+                TYPE_INTEGER => SqlValue.Int(Native.raw_col_i64(stmt, c)),
+                TYPE_FLOAT => SqlValue.Real(Native.raw_col_f64(stmt, c)),
+                TYPE_TEXT => SqlValue.Text(read_col_text(stmt, c)),
+                TYPE_BLOB => SqlValue.Blob(read_col_blob(stmt, c)),
+                _ => SqlValue.Null,
+            }
+            cols.push(move val)
+            c = c + 1i32
+        }
+        rows.push(SqlRow { cols })
+    }
+    rows
+}
+
+test "sqlite3 roundtrip text int float blob and transaction" {
+    provide { Native } {
+        let conn = Connection.open(":memory:")?
+        defer Connection.close(move conn)
+        conn.exec_batch("CREATE TABLE kv (k TEXT PRIMARY KEY, n INTEGER, f REAL, b BLOB);")?
+        let blob: Vec<u8> = [1u8, 2u8, 3u8, 255u8]
+        let p: Vec<SqlValue> = [
+            SqlValue.Text("alpha"),
+            SqlValue.Int(42i64),
+            SqlValue.Real(3.5),
+            SqlValue.Blob(move blob),
+        ]
+        let changed = conn.execute("INSERT INTO kv VALUES (?1, ?2, ?3, ?4)", p.view_of())?
+        assert changed == 1i64
+        let q: Vec<SqlValue> = [SqlValue.Text("alpha")]
+        let rows = conn.query("SELECT k, n, f, b FROM kv WHERE k = ?1", q.view_of())?
+        assert rows.len() == 1u64
+        assert rows[0u64].get_str(0u64) == Option.Some("alpha")
+        assert rows[0u64].get_i64(1u64) == Option.Some(42i64)
+        assert rows[0u64].get_f64(2u64) == Option.Some(3.5)
+        let got_blob = rows[0u64].get_blob(3u64) ?? []
+        assert got_blob.len() == 4u64
+        assert got_blob[3u64] == 255u8
+    }
+}

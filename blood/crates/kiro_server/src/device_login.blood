@@ -1,0 +1,1228 @@
+/// Device authorization login for Kiro Social, AWS Builder ID, and IAM Identity Center
+/// (`src/device_login.rs`).
+///
+/// Supports:
+/// - Kiro Social device flow (`Google` / `Github` via `prod.us-east-1.auth.desktop.kiro.dev`)
+/// - AWS SSO OIDC device flow (`BuilderId` / `IdentityCenter` via `oidc.<region>.amazonaws.com`)
+/// - IAM Identity Center profile discovery (`AmazonCodeWhispererService.ListAvailableProfiles`
+///   across `q.us-east-1.amazonaws.com` and `q.eu-central-1.amazonaws.com`)
+///
+/// Uses audited OpenSSL `kiro_crypto` and `kiro_pool.send_request_buffered` exclusively.
+namespace kiro_server
+
+pub const DEVICE_SOCIAL_AUTH_HOST: str = "https://prod.us-east-1.auth.desktop.kiro.dev"
+pub const DEVICE_SOCIAL_REGION: str = "us-east-1"
+pub const DEVICE_CLIENT_ID: str = "kiro-cli"
+pub const DEVICE_BUILDER_ID_START_URL: str = "https://view.awsapps.com/start"
+pub const DEVICE_BUILDER_ID_REGION: str = "us-east-1"
+pub const DEVICE_FLOW_GRACE_SECS: f64 = 60.0
+pub const DEVICE_PROFILE_SELECTION_WINDOW_SECS: f64 = 600.0
+pub const DEVICE_FLOW_MAX_COUNT: u64 = 16u64
+pub const DEVICE_MAX_POLL_INTERVAL_SECS: u64 = 60u64
+pub const DEVICE_HTTP_TIMEOUT_MS: i32 = 20_000i32
+pub const DEVICE_MAX_RESPONSE_BYTES: u64 = 2_097_152u64
+pub const DEVICE_MAX_PROFILE_PAGES: u64 = 20u64
+
+// ----- Provider & Identity Center Config Validation -----------------------------------------
+
+/// Resolves a device login provider name to canonical `"Google"`, `"Github"`, `"BuilderId"`,
+/// or `"IdentityCenter"`.
+pub fn resolve_device_provider(raw: str) -> Result<str, str> {
+    let low = kiro_core.to_ascii_lower(kiro_core.str_trim(raw))
+    if low == "google" { return .Ok("Google") }
+    if low == "github" { return .Ok("Github") }
+    if low == "builderid" || low == "builder_id" || low == "builder-id" || low == "aws" {
+        return .Ok("BuilderId")
+    }
+    if low == "identitycenter" || low == "identity_center" || low == "identity-center"
+        || low == "idc" || low == "enterprise" || low == "sso"
+    {
+        return .Ok("IdentityCenter")
+    }
+    .Err("provider must be google, github, builder-id, or idc")
+}
+
+@derive(std.Eq, std.Show)
+pub struct IdentityCenterConfig {
+    pub start_url: str,
+    pub aws_region: str,
+}
+
+/// Validates and extracts IAM Identity Center configuration (`startUrl`, `region`) from JSON payload.
+/// Rejects missing or empty `region` (never defaults to `us-east-1`, matching `src/device_login.rs`).
+pub fn IdentityCenterConfig.from_payload(payload: std.json.Value) -> Result<IdentityCenterConfig, str> {
+    let raw_url = kiro_core.str_trim(kiro_core.json_get_str(payload.clone(), "startUrl") ?? "")
+    if raw_url.is_empty() {
+        return .Err("Identity Center requires a start URL")
+    }
+    if kiro_core.str_contains(raw_url.clone(), "?") || kiro_core.str_contains(raw_url.clone(), "#") {
+        return .Err("Identity Center requires an HTTPS start URL without credentials, query, or fragment")
+    }
+    if raw_url.len() < 8u64 || !kiro_core.eq_ascii_ignore_case(raw_url[0u64..8u64], "https://") {
+        return .Err("Identity Center requires an HTTPS start URL without credentials, query, or fragment")
+    }
+    let parsed = match kiro_pool.parse_url(raw_url.clone()) {
+        .Ok(u) => u,
+        .Err(_) => return .Err("Identity Center requires an absolute HTTPS start URL"),
+    }
+    if parsed.scheme != "https" || parsed.host.is_empty() || parsed.userinfo.is_some() {
+        return .Err("Identity Center requires an HTTPS start URL without credentials, query, or fragment")
+    }
+    let aws_region = kiro_core.str_trim(kiro_core.json_get_str(payload, "region") ?? "")
+    if aws_region.is_empty() {
+        return .Err("Identity Center requires a region")
+    }
+    if !kiro_core.validate_region(aws_region.clone()) {
+        return .Err("invalid region: expected a lowercase AWS region such as us-east-1")
+    }
+    .Ok(IdentityCenterConfig {
+        start_url: raw_url,
+        aws_region,
+    })
+}
+
+priv fn device_iso_utc_z(epoch_secs: f64) -> str {
+    let iso = kiro_pool.iso_from_epoch(std.f64.floor(epoch_secs))
+    match kiro_core.strip_suffix(iso.clone(), "+00:00") {
+        .Some(prefix) => "${prefix}Z",
+        .None => iso,
+    }
+}
+
+priv fn device_identity_center_error(reason: str) -> str {
+    let code = match kiro_core.str_split_once_byte(reason.clone(), ':') {
+        .Some((c, _)) => kiro_core.str_trim(c),
+        .None => "",
+    }
+    let valid_code = !code.is_empty() && code.len() <= 64u64
+    if valid_code {
+        for i in 0u64..code.len() {
+            let b = code.byte(i)
+            if !kiro_core.is_ascii_alnum(b) && b != '_' {
+                valid_code = false
+                break
+            }
+        }
+    }
+    if valid_code {
+        "AWS SSO OIDC rejected the organization login ($code)"
+    } else {
+        "AWS SSO OIDC could not complete the organization login"
+    }
+}
+
+// ----- Flow & Registration Types ------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct DeviceProfile {
+    pub arn: str,
+    pub profile_name: str,
+}
+
+pub struct OidcRegistration {
+    pub client_id: str,
+    pub client_secret: str,
+    pub aws_region: str,
+    pub start_url: str,
+    pub oidc_base_url: str,
+}
+
+pub struct DeviceFlow {
+    pub id: str,
+    pub provider: str,
+    pub device_code: str,
+    pub user_code: str,
+    pub verification_uri: str,
+    pub verification_uri_complete: Option<str>,
+    pub expires_at: f64,
+    pub interval: u64,
+    pub status: str,
+    pub detail: Option<str>,
+    pub token: Option<std.json.Value>,
+    pub registration: Option<OidcRegistration>,
+    pub profiles: Vec<DeviceProfile>,
+    pub next_poll_at: f64,
+    pub polling: bool,
+}
+
+pub fn DeviceFlow.expires_at_ms(f: DeviceFlow) -> i64 {
+    std.f64.floor(f.expires_at * 1000.0).to_i64()
+}
+
+pub fn DeviceFlow.interval_seconds(f: DeviceFlow) -> u64 {
+    if f.interval < 1u64 { 1u64 } else { f.interval }
+}
+
+pub fn DeviceFlow.authorization_url(f: DeviceFlow) -> str {
+    match f.verification_uri_complete {
+        .Some(u) if kiro_core.strip_prefix(u.clone(), "https://").is_some() => u.clone(),
+        _ => f.verification_uri.clone(),
+    }
+}
+
+/// Renders the dashboard JSON view matching `DeviceLoginFlow` in `types.ts` and `src/device_login.rs`.
+pub fn DeviceFlow.view(f: DeviceFlow) -> std.json.Value needs { std.sys.Clock } {
+    let rem = f.expires_at - kiro_core.now_f64()
+    let expires_in: i64 = if rem > 0.0 { rem.to_i64() } else { 0i64 }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "flowId", kiro_core.json_str(f.id.clone()))
+    kiro_core.json_obj_set(mut obj, "provider", kiro_core.json_str(f.provider.clone()))
+    kiro_core.json_obj_set(mut obj, "status", kiro_core.json_str(f.status.clone()))
+    kiro_core.json_obj_set(mut obj, "detail", json_opt_str(f.detail.clone()))
+    kiro_core.json_obj_set(mut obj, "userCode", kiro_core.json_str(f.user_code.clone()))
+    kiro_core.json_obj_set(mut obj, "verificationUri", kiro_core.json_str(f.verification_uri.clone()))
+    kiro_core.json_obj_set(mut obj, "verificationUriComplete", kiro_core.json_str(f.verification_uri_complete ?? ""))
+    kiro_core.json_obj_set(mut obj, "interval", kiro_core.json_u64(f.interval))
+    kiro_core.json_obj_set(mut obj, "expiresInSeconds", kiro_core.json_i64(expires_in))
+    let plist = Vec.with_capacity<std.json.Value>(f.profiles.len())
+    for p in f.profiles {
+        let po = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut po, "arn", kiro_core.json_str(p.arn.clone()))
+        kiro_core.json_obj_set(mut po, "profileName", kiro_core.json_str(p.profile_name.clone()))
+        plist.push(move po)
+    }
+    kiro_core.json_obj_set(mut obj, "profiles", kiro_core.json_list(move plist))
+    obj
+}
+
+/// Computes the slowed-down poll interval (increased by 5s, capped at 60s).
+pub fn slowed_poll_interval(current: u64) -> u64 {
+    let next = current + 5u64
+    if next > DEVICE_MAX_POLL_INTERVAL_SECS {
+        DEVICE_MAX_POLL_INTERVAL_SECS
+    } else {
+        next
+    }
+}
+
+// ----- Device Login Store -------------------------------------------------------------------
+
+priv struct DeviceLoginStoreState {
+    flows: std.Map<str, DeviceFlow>,
+}
+
+/// Thread-safe store of active device authorization login flows.
+pub struct DeviceLoginStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<DeviceLoginStoreState>>,
+}
+
+pub fn DeviceLoginStore.new() -> DeviceLoginStore {
+    let st = DeviceLoginStoreState {
+        flows: std.Map.new<str, DeviceFlow>(),
+    }
+    DeviceLoginStore {
+        inner: std.sync.Shared.new_mutex<DeviceLoginStoreState>(move st),
+    }
+}
+
+pub fn DeviceLoginStore.share(s: DeviceLoginStore) -> DeviceLoginStore {
+    DeviceLoginStore {
+        inner: std.sync.Shared.share<std.sync.Mutex<DeviceLoginStoreState>>(s.inner),
+    }
+}
+
+pub fn DeviceLoginStore.release(move s: DeviceLoginStore) {
+    let DeviceLoginStore { inner } = move s
+    std.sync.Shared.release_mutex<DeviceLoginStoreState>(move inner)
+}
+
+priv fn device_prune_expired(mut flows: std.Map<str, DeviceFlow>, now: f64) {
+    let cutoff = now - DEVICE_FLOW_GRACE_SECS
+    let keys = flows.keys()
+    for k in keys {
+        if flows.index_of_opt(k) is .Some(idx) {
+            if flows.values_view()[idx].expires_at < cutoff {
+                let _ = flows.remove(k)
+            }
+        }
+    }
+}
+
+priv fn device_evict_oldest_if_full(mut flows: std.Map<str, DeviceFlow>) {
+    while flows.len() >= DEVICE_FLOW_MAX_COUNT {
+        let keys = flows.keys()
+        if keys.is_empty() { break }
+        let oldest_key = keys[0u64].clone()
+        let oldest_exp = match flows.index_of_opt(oldest_key.clone()) {
+            .Some(idx) => flows.values_view()[idx].expires_at,
+            .None => 0.0,
+        }
+        let i: u64 = 1u64
+        while i < keys.len() {
+            let k = keys[i].clone()
+            if flows.index_of_opt(k.clone()) is .Some(idx) {
+                let exp = flows.values_view()[idx].expires_at
+                if exp < oldest_exp {
+                    oldest_exp = exp
+                    oldest_key = k
+                }
+            }
+            i += 1u64
+        }
+        let _ = flows.remove(oldest_key)
+    }
+}
+
+pub fn DeviceLoginStore.insert(s: DeviceLoginStore, move flow: DeviceFlow, now: f64) {
+    let id = flow.id.clone()
+    std.sync.Shared.with_mutex<DeviceLoginStoreState, ()>(s.inner, |mut st| {
+        device_prune_expired(mut st.flows, now)
+        device_evict_oldest_if_full(mut st.flows)
+        st.flows.insert(id, move flow)
+    })
+}
+
+priv fn device_store_put_if_present(s: DeviceLoginStore, flow: DeviceFlow) {
+    let id = flow.id.clone()
+    std.sync.Shared.with_mutex<DeviceLoginStoreState, ()>(s.inner, |mut st| {
+        if st.flows.index_of_opt(id.clone()).is_some() {
+            st.flows.insert(id, flow.clone())
+        }
+    })
+}
+
+pub fn DeviceLoginStore.get(s: DeviceLoginStore, id: str) -> Option<DeviceFlow> {
+    std.sync.Shared.with_mutex<DeviceLoginStoreState, Option<DeviceFlow>>(s.inner, |mut st| {
+        match st.flows.index_of_opt(id) {
+            .Some(idx) => .Some(st.flows.values_view()[idx].clone()),
+            .None => .None,
+        }
+    })
+}
+
+pub fn DeviceLoginStore.discard(s: DeviceLoginStore, id: str) {
+    std.sync.Shared.with_mutex<DeviceLoginStoreState, ()>(s.inner, |mut st| {
+        let _ = st.flows.remove(id)
+    })
+}
+
+/// Selects one of the discovered IAM Identity Center profiles on a flow in `"selecting_profile"` state,
+/// verifying that the profile selection window has not expired (`now <= flow.expires_at`).
+pub fn DeviceLoginStore.select_profile(
+    s: DeviceLoginStore,
+    id: str,
+    profile_arn: str,
+) -> Result<DeviceFlow, str> needs { std.sys.Clock } {
+    let target_arn = kiro_core.str_trim(profile_arn)
+    if target_arn.is_empty() {
+        return .Err("Select a profile returned by this login")
+    }
+    let now = kiro_core.now_f64()
+    std.sync.Shared.with_mutex<DeviceLoginStoreState, Result<DeviceFlow, str>>(s.inner, |mut st| {
+        let flow = match st.flows.remove(id) {
+            .Some(f) => f,
+            .None => return .Err("Unknown or expired login flow"),
+        }
+        if flow.status != "selecting_profile" || now > flow.expires_at {
+            st.flows.insert(id.clone(), move flow)
+            return .Err("Login is not waiting for profile selection")
+        }
+        let matched = false
+        for p in flow.profiles {
+            if p.arn == target_arn {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            st.flows.insert(id.clone(), move flow)
+            return .Err("Select a profile returned by this login")
+        }
+        let tok = match flow.token.clone() {
+            .Some(t) => t,
+            .None => {
+                st.flows.insert(id.clone(), move flow)
+                return .Err("Login has no approved token")
+            },
+        }
+        kiro_core.json_obj_set(mut tok, "profileArn", kiro_core.json_str(target_arn))
+        flow.token = .Some(move tok)
+        flow.status = "approved"
+        flow.detail = .None
+        let out = flow.clone()
+        st.flows.insert(id.clone(), move flow)
+        .Ok(out)
+    })
+}
+
+// ----- HTTP Helpers -------------------------------------------------------------------------
+
+priv fn device_post_json(
+    http_pool: kiro_pool.HttpPool,
+    url: str,
+    payload: std.json.Value,
+    extra_headers: Vec<kiro_core.HeaderPair>,
+) -> Result<(u16, Option<str>, str), str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let body_str = payload.encode()
+    let body_vec = Vec.with_capacity<u8>(body_str.len())
+    for i in 0u64..body_str.len() { body_vec.push(body_str.byte(i)) }
+
+    let headers = extra_headers.clone()
+    let has_ct = false
+    let has_ua = false
+    for h in headers {
+        if kiro_core.eq_ascii_ignore_case(h.name, "content-type") { has_ct = true }
+        if kiro_core.eq_ascii_ignore_case(h.name, "user-agent") { has_ua = true }
+    }
+    if !has_ct {
+        headers.push(kiro_core.HeaderPair { name: "Content-Type", value: "application/json" })
+    }
+    if !has_ua {
+        headers.push(kiro_core.HeaderPair { name: "User-Agent", value: kiro_core.AUTH_USER_AGENT })
+    }
+    let req = kiro_pool.HttpRequest {
+        method: "POST",
+        url: url.clone(),
+        headers,
+        body: move body_vec,
+        connect_timeout_ms: DEVICE_HTTP_TIMEOUT_MS,
+        read_timeout_ms: DEVICE_HTTP_TIMEOUT_MS,
+        proxy_url: .None,
+    }
+    match kiro_pool.send_request_buffered(http_pool, req, DEVICE_MAX_RESPONSE_BYTES) {
+        .Ok((head, bytes)) => {
+            let errtype = head.header("x-amzn-errortype")
+            let text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move bytes))
+            .Ok((head.status, errtype, text))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn device_oidc_call(
+    http_pool: kiro_pool.HttpPool,
+    aws_region: str,
+    path: str,
+    body: std.json.Value,
+) -> Result<std.json.Value, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    if !kiro_core.validate_region(aws_region.clone()) {
+        return .Err("invalid region: $aws_region")
+    }
+    let url = "https://oidc.$aws_region.amazonaws.com$path"
+    let (status, errtype_opt, text) = match device_post_json(http_pool, url, body, []) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let payload: std.json.Value = try {
+        std.json.Value.parse(text.clone())?
+    } catch {
+        _ => kiro_core.json_empty_obj()
+    }
+    if status >= 400u16 {
+        let errtype = match errtype_opt {
+            .Some(et) => match kiro_core.str_split_once_byte(et.clone(), ':') {
+                .Some((head, _)) => head,
+                .None => et,
+            },
+            .None => "",
+        }
+        let code = match kiro_core.json_get_str(payload.clone(), "error") {
+            .Some(c) if !c.is_empty() => c,
+            _ => if !errtype.is_empty() { errtype } else { "HTTP_$status" },
+        }
+        let msg = kiro_core.json_get_str(payload.clone(), "error_description")
+            ?? (kiro_core.json_get_str(payload, "message") ?? text)
+        return .Err("$code: $msg")
+    }
+    .Ok(payload)
+}
+
+priv fn device_json_nonzero_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match kiro_core.json_get_f64(v, key) {
+        .Some(n) if n != 0.0 => .Some(n),
+        _ => .None,
+    }
+}
+
+priv fn device_flow_id() -> Result<str, str> needs { kiro_crypto.Native } {
+    let bytes = try { kiro_crypto.random_bytes(12u64)? } catch { e => return .Err(e.message) }
+    .Ok(kiro_crypto.base64url_encode_nopad(bytes.view_of()))
+}
+
+// ----- Starting Device Flows ----------------------------------------------------------------
+
+/// Starts a Kiro Social (`Google` / `Github`) or AWS Builder ID (`BuilderId`) device login flow.
+pub fn DeviceLoginStore.start(
+    s: DeviceLoginStore,
+    http_pool: kiro_pool.HttpPool,
+    provider: str,
+) -> Result<std.json.Value, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let canon = match resolve_device_provider(provider) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    if canon == "BuilderId" {
+        return start_oidc_device_flow(
+            s,
+            http_pool,
+            "BuilderId",
+            DEVICE_BUILDER_ID_START_URL,
+            DEVICE_BUILDER_ID_REGION,
+            false,
+        )
+    }
+    if canon == "IdentityCenter" {
+        return .Err("Identity Center requires a start URL and region")
+    }
+    start_social_device_flow(s, http_pool, canon)
+}
+
+/// Starts an IAM Identity Center device login flow using the supplied `startUrl` and `region`.
+pub fn DeviceLoginStore.start_identity_center(
+    s: DeviceLoginStore,
+    http_pool: kiro_pool.HttpPool,
+    cfg: IdentityCenterConfig,
+) -> Result<std.json.Value, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    match start_oidc_device_flow(
+        s,
+        http_pool,
+        "IdentityCenter",
+        cfg.start_url,
+        cfg.aws_region,
+        true,
+    ) {
+        .Ok(v) => .Ok(v),
+        .Err(reason) => .Err(device_identity_center_error(reason)),
+    }
+}
+
+priv fn start_social_device_flow(
+    s: DeviceLoginStore,
+    http_pool: kiro_pool.HttpPool,
+    provider: str,
+) -> Result<std.json.Value, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let body = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut body, "clientId", kiro_core.json_str(DEVICE_CLIENT_ID))
+    kiro_core.json_obj_set(mut body, "loginProvider", kiro_core.json_str(provider.clone()))
+    let url = "$DEVICE_SOCIAL_AUTH_HOST/oauth/device/authorization"
+    let (status, _, resp_text) = match device_post_json(http_pool, url, body, []) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if status >= 400u16 {
+        let parsed_err: Option<std.json.Value> = try { .Some(std.json.Value.parse(resp_text.clone())?) } catch { _ => .None }
+        let msg = match parsed_err {
+            .Some(v) => kiro_core.json_get_str(v, "message") ?? resp_text,
+            .None => resp_text,
+        }
+        return .Err("HTTP $status: $msg")
+    }
+    let data: std.json.Value = try {
+        std.json.Value.parse(resp_text)?
+    } catch {
+        _ => return .Err("Invalid JSON from Kiro social device authorization endpoint")
+    }
+    let device_code = kiro_core.json_get_str(data.clone(), "deviceCode") ?? ""
+    let user_code = kiro_core.json_get_str(data.clone(), "userCode") ?? ""
+    let verification_uri = kiro_core.json_get_str(data.clone(), "verificationUri") ?? ""
+    let verification_uri_complete = kiro_core.json_get_str(data.clone(), "verificationUriComplete")
+    let expires_ms = device_json_nonzero_f64(data.clone(), "expiresInMilliseconds") ?? 300_000.0
+    let interval_ms = device_json_nonzero_f64(data, "intervalInMilliseconds") ?? 5_000.0
+    let interval_secs_f = interval_ms / 1000.0
+    let interval: u64 = if interval_secs_f < 1.0 { 1u64 } else { interval_secs_f.to_u64() }
+
+    let id = match device_flow_id() {
+        .Ok(fid) => fid,
+        .Err(e) => return .Err(e),
+    }
+    let now = kiro_core.now_f64()
+    let flow = DeviceFlow {
+        id,
+        provider: provider.clone(),
+        device_code,
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        expires_at: now + (expires_ms / 1000.0),
+        interval,
+        status: "pending",
+        detail: .None,
+        token: .None,
+        registration: .None,
+        profiles: [],
+        next_poll_at: 0.0,
+        polling: false,
+    }
+    let view = flow.view()
+    s.insert(move flow, now)
+    .Ok(view)
+}
+
+priv fn start_oidc_device_flow(
+    s: DeviceLoginStore,
+    http_pool: kiro_pool.HttpPool,
+    provider: str,
+    start_url: str,
+    aws_region: str,
+    is_identity_center: bool,
+) -> Result<std.json.Value, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let oidc_base = "https://oidc.$aws_region.amazonaws.com"
+    let scopes: Vec<std.json.Value> = [
+        kiro_core.json_str("codewhisperer:completions"),
+        kiro_core.json_str("codewhisperer:analysis"),
+        kiro_core.json_str("codewhisperer:conversations"),
+    ]
+    let reg_body = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut reg_body, "clientName", kiro_core.json_str(DEVICE_CLIENT_ID))
+    kiro_core.json_obj_set(mut reg_body, "clientType", kiro_core.json_str("public"))
+    kiro_core.json_obj_set(mut reg_body, "scopes", kiro_core.json_list(move scopes))
+    if is_identity_center {
+        let grant_types: Vec<std.json.Value> = [
+            kiro_core.json_str("urn:ietf:params:oauth:grant-type:device_code"),
+            kiro_core.json_str("refresh_token"),
+        ]
+        kiro_core.json_obj_set(mut reg_body, "issuerUrl", kiro_core.json_str(start_url.clone()))
+        kiro_core.json_obj_set(mut reg_body, "grantTypes", kiro_core.json_list(move grant_types))
+    }
+
+    let reg_json = match device_oidc_call(http_pool, aws_region.clone(), "/client/register", reg_body) {
+        .Ok(j) => j,
+        .Err(e) => return .Err(e),
+    }
+    let client_id = kiro_core.json_get_str(reg_json.clone(), "clientId") ?? ""
+    let client_secret = kiro_core.json_get_str(reg_json, "clientSecret") ?? ""
+    if client_id.is_empty() || client_secret.is_empty() {
+        return .Err("AWS SSO OIDC returned an incomplete client registration")
+    }
+
+    let auth_body = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut auth_body, "clientId", kiro_core.json_str(client_id.clone()))
+    kiro_core.json_obj_set(mut auth_body, "clientSecret", kiro_core.json_str(client_secret.clone()))
+    kiro_core.json_obj_set(mut auth_body, "startUrl", kiro_core.json_str(start_url.clone()))
+
+    let auth_json = match device_oidc_call(http_pool, aws_region.clone(), "/device_authorization", auth_body) {
+        .Ok(j) => j,
+        .Err(e) => return .Err(e),
+    }
+    let device_code = kiro_core.json_get_str(auth_json.clone(), "deviceCode") ?? ""
+    let user_code = kiro_core.json_get_str(auth_json.clone(), "userCode") ?? ""
+    let verification_uri = kiro_core.json_get_str(auth_json.clone(), "verificationUri") ?? ""
+    let verification_uri_complete = kiro_core.json_get_str(auth_json.clone(), "verificationUriComplete")
+    let expires_in = device_json_nonzero_f64(auth_json.clone(), "expiresIn") ?? 600.0
+    let interval_f = device_json_nonzero_f64(auth_json, "interval") ?? 5.0
+    let interval: u64 = if interval_f < 1.0 { 1u64 } else { interval_f.to_u64() }
+
+    let id = match device_flow_id() {
+        .Ok(fid) => fid,
+        .Err(e) => return .Err(e),
+    }
+    let now = kiro_core.now_f64()
+    let flow = DeviceFlow {
+        id,
+        provider: provider.clone(),
+        device_code,
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        expires_at: now + expires_in,
+        interval,
+        status: "pending",
+        detail: .None,
+        token: .None,
+        registration: .Some(OidcRegistration {
+            client_id,
+            client_secret,
+            aws_region: aws_region.clone(),
+            start_url: start_url.clone(),
+            oidc_base_url: oidc_base,
+        }),
+        profiles: [],
+        next_poll_at: now + interval.to_f64(),
+        polling: false,
+    }
+    let view = flow.view()
+    s.insert(move flow, now)
+    .Ok(view)
+}
+
+// ----- Identity Center Profile Discovery ----------------------------------------------------
+
+priv fn valid_profile_arn(arn: str) -> bool {
+    if kiro_core.strip_prefix(arn.clone(), "arn:").is_none() {
+        return false
+    }
+    if kiro_pool.region_from_arn(arn.clone()).is_none() {
+        return false
+    }
+    let parts = kiro_core.str_split_byte(arn, ':')
+    parts.len() > 2u64 && parts[2u64] == "codewhisperer"
+}
+
+priv fn discover_profiles_at(
+    http_pool: kiro_pool.HttpPool,
+    endpoint: str,
+    access_token: str,
+) -> Result<Vec<DeviceProfile>, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let profiles = Vec.new<DeviceProfile>()
+    let next_token: Option<str> = .None
+    let seen_tokens = std.Map.new<str, bool>()
+    let page: u64 = 0u64
+    while page < DEVICE_MAX_PROFILE_PAGES {
+        page += 1u64
+        let body = kiro_core.json_empty_obj()
+        if next_token is .Some(nt) && !nt.is_empty() {
+            kiro_core.json_obj_set(mut body, "nextToken", kiro_core.json_str(nt))
+        }
+        let headers = kiro_core.management_headers(
+            access_token.clone(),
+            .Some("AmazonCodeWhispererService.ListAvailableProfiles"),
+            kiro_core.CODEWHISPERER_API,
+        )
+        let (status, _, text) = match device_post_json(http_pool, endpoint.clone(), body, headers) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("Could not contact the Identity Center profile service"),
+        }
+        if status < 200u16 || status >= 300u16 {
+            return .Err("Identity Center profile discovery returned HTTP $status")
+        }
+        let parsed: std.json.Value = try {
+            std.json.Value.parse(text)?
+        } catch {
+            _ => return .Err("Identity Center returned an invalid profile list")
+        }
+        if kiro_core.json_get(parsed.clone(), "profiles") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let item = items.get(i).clone()
+                let arn = kiro_core.json_get_str(item.clone(), "arn") ?? ""
+                if !valid_profile_arn(arn.clone()) {
+                    return .Err("Identity Center returned an invalid profile ARN")
+                }
+                let name = kiro_core.json_get_str(item, "profileName") ?? ""
+                profiles.push(DeviceProfile { arn, profile_name: name })
+            }
+        }
+        match kiro_core.json_get_str(parsed, "nextToken") {
+            .Some(nt) if !nt.is_empty() => {
+                if seen_tokens.index_of_opt(nt.clone()).is_some() {
+                    return .Err("Identity Center returned a repeated profile page")
+                }
+                seen_tokens.insert(nt.clone(), true)
+                next_token = .Some(nt)
+            },
+            _ => return .Ok(profiles),
+        }
+    }
+    .Ok(profiles)
+}
+
+/// Discovers IAM Identity Center CodeWhisperer profiles across US and EU control planes.
+pub fn discover_identity_center_profiles(
+    http_pool: kiro_pool.HttpPool,
+    access_token: str,
+) -> Result<Vec<DeviceProfile>, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let hosts: Vec<str> = [
+        "https://q.us-east-1.amazonaws.com/",
+        "https://q.eu-central-1.amazonaws.com/",
+    ]
+    let found = Vec.new<DeviceProfile>()
+    let seen_arns = std.Map.new<str, bool>()
+    let succeeded = false
+
+    for host in hosts {
+        if discover_profiles_at(http_pool, host, access_token.clone()) is .Ok(page_profiles) {
+            succeeded = true
+            for p in page_profiles {
+                if seen_arns.index_of_opt(p.arn.clone()).is_none() {
+                    seen_arns.insert(p.arn.clone(), true)
+                    found.push(p.clone())
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        return .Err(if succeeded {
+            "No Kiro profiles are available for this organization. Ask your administrator to assign access."
+        } else {
+            "Could not discover Identity Center profiles. Try signing in again."
+        })
+    }
+    .Ok(found)
+}
+
+// ----- Polling Device Flows -----------------------------------------------------------------
+
+priv fn discover_into_flow(
+    http_pool: kiro_pool.HttpPool,
+    mut flow: DeviceFlow,
+) needs { kiro_crypto.Native, std.sys.Clock } {
+    let access = match flow.token.clone() {
+        .Some(t) => kiro_core.json_get_str(t, "accessToken") ?? "",
+        .None => "",
+    }
+    match discover_identity_center_profiles(http_pool, access) {
+        .Ok(profiles) => {
+            flow.profiles = profiles.clone()
+            if profiles.len() == 1u64 {
+                let arn = profiles[0u64].arn.clone()
+                if flow.token.clone() is .Some(tok) {
+                    kiro_core.json_obj_set(mut tok, "profileArn", kiro_core.json_str(arn))
+                    flow.token = .Some(move tok)
+                }
+                flow.status = "approved"
+            } else {
+                flow.status = "selecting_profile"
+                flow.expires_at = kiro_core.now_f64() + DEVICE_PROFILE_SELECTION_WINDOW_SECS
+            }
+        },
+        .Err(reason) => {
+            flow.status = "failed"
+            flow.detail = .Some(reason)
+            flow.token = .None
+        },
+    }
+}
+
+/// Polls a device login flow, respecting upstream rate limits, in-flight poll serialization,
+/// and persisted-token profile discovery resumption for Identity Center (`src/device_login.rs`).
+pub fn DeviceLoginStore.poll(
+    s: DeviceLoginStore,
+    http_pool: kiro_pool.HttpPool,
+    id: str,
+) -> Result<DeviceFlow, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let now = kiro_core.now_f64()
+
+    let claim: Result<(DeviceFlow, bool), str> = std.sync.Shared.with_mutex<DeviceLoginStoreState, Result<(DeviceFlow, bool), str>>(s.inner, |mut st| {
+        let flow = match st.flows.remove(id) {
+            .Some(f) => f,
+            .None => return .Err("Unknown or expired login flow"),
+        }
+        if flow.polling {
+            let snap = flow.clone()
+            st.flows.insert(id.clone(), move flow)
+            return .Ok((snap, false))
+        }
+        let should_poll = false
+        if flow.status == "pending" && now <= flow.expires_at {
+            if now < flow.next_poll_at {
+                let snap = flow.clone()
+                st.flows.insert(id.clone(), move flow)
+                return .Ok((snap, false))
+            }
+            flow.polling = true
+            should_poll = true
+        }
+        let snap = flow.clone()
+        st.flows.insert(id.clone(), move flow)
+        .Ok((snap, should_poll))
+    })
+
+    let (flow, claimed_poll) = match claim {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if flow.status == "approved" || flow.status == "failed" || flow.status == "expired" {
+        return .Ok(flow)
+    }
+    if now > flow.expires_at {
+        flow.polling = false
+        flow.token = .None
+        flow.status = "expired"
+        flow.detail = .Some("The approval window closed before the login was confirmed")
+        device_store_put_if_present(s, flow.clone())
+        return .Ok(flow)
+    }
+    if flow.status == "selecting_profile" || !claimed_poll {
+        return .Ok(flow)
+    }
+
+    if flow.provider == "IdentityCenter" && flow.token.is_some() {
+        discover_into_flow(http_pool, mut flow)
+    } else if flow.provider == "BuilderId" || flow.provider == "IdentityCenter" {
+        let reg_opt = flow.registration.clone()
+        let aws_region = match reg_opt.clone() {
+            .Some(r) => r.aws_region,
+            .None => DEVICE_BUILDER_ID_REGION,
+        }
+        let client_id = match reg_opt.clone() {
+            .Some(r) => r.client_id,
+            .None => "",
+        }
+        let client_secret = match reg_opt {
+            .Some(r) => r.client_secret,
+            .None => "",
+        }
+        let req_body = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut req_body, "clientId", kiro_core.json_str(client_id))
+        kiro_core.json_obj_set(mut req_body, "clientSecret", kiro_core.json_str(client_secret))
+        kiro_core.json_obj_set(mut req_body, "deviceCode", kiro_core.json_str(flow.device_code.clone()))
+        kiro_core.json_obj_set(mut req_body, "grantType", kiro_core.json_str("urn:ietf:params:oauth:grant-type:device_code"))
+
+        match device_oidc_call(http_pool, aws_region, "/token", req_body) {
+            .Err(reason) => {
+                if kiro_core.str_contains(reason.clone(), "authorization_pending")
+                    || kiro_core.str_contains(reason.clone(), "AuthorizationPending")
+                {
+                    // Still waiting for user approval.
+                } else if kiro_core.str_contains(reason.clone(), "slow_down")
+                    || kiro_core.str_contains(reason.clone(), "SlowDown")
+                {
+                    flow.interval = slowed_poll_interval(flow.interval)
+                } else {
+                    let is_exp = kiro_core.str_contains(reason.clone(), "expired_token")
+                        || kiro_core.str_contains(reason.clone(), "ExpiredToken")
+                    flow.status = if is_exp { "expired" } else { "failed" }
+                    flow.detail = .Some(if flow.provider == "IdentityCenter" {
+                        device_identity_center_error(reason)
+                    } else {
+                        reason
+                    })
+                }
+            },
+            .Ok(p) => {
+                let access = kiro_core.json_get_str(p.clone(), "accessToken") ?? ""
+                if access.is_empty() {
+                    flow.status = "failed"
+                    flow.detail = .Some("AWS SSO OIDC returned no access token")
+                } else {
+                    let tok = kiro_core.json_empty_obj()
+                    kiro_core.json_obj_set(mut tok, "accessToken", kiro_core.json_str(access))
+                    match kiro_core.json_get(p.clone(), "refreshToken") {
+                        .Some(rt) => kiro_core.json_obj_set(mut tok, "refreshToken", rt),
+                        .None => kiro_core.json_obj_set(mut tok, "refreshToken", kiro_core.json_null()),
+                    }
+                    match kiro_core.json_get(p, "expiresIn") {
+                        .Some(exp) => kiro_core.json_obj_set(mut tok, "expiresIn", exp),
+                        .None => kiro_core.json_obj_set(mut tok, "expiresIn", kiro_core.json_null()),
+                    }
+                    kiro_core.json_obj_set(mut tok, "profileArn", kiro_core.json_null())
+                    flow.token = .Some(move tok)
+                    flow.detail = .None
+                    if flow.provider == "IdentityCenter" {
+                        // Persist token and extend window BEFORE discovery so a retry resumes
+                        // discovery instead of re-polling a spent device code.
+                        flow.expires_at = kiro_core.now_f64() + DEVICE_PROFILE_SELECTION_WINDOW_SECS
+                        device_store_put_if_present(s, flow.clone())
+                        discover_into_flow(http_pool, mut flow)
+                    } else {
+                        flow.status = "approved"
+                    }
+                }
+            },
+        }
+    } else {
+        let req_body = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut req_body, "clientId", kiro_core.json_str(DEVICE_CLIENT_ID))
+        kiro_core.json_obj_set(mut req_body, "deviceCode", kiro_core.json_str(flow.device_code.clone()))
+        let url = "$DEVICE_SOCIAL_AUTH_HOST/oauth/device/poll"
+        match device_post_json(http_pool, url, req_body, []) {
+            .Err(e) => {
+                flow.status = "failed"
+                flow.detail = .Some(e)
+            },
+            .Ok((status, _, text)) if status >= 400u16 => {
+                let parsed_err: Option<std.json.Value> = try { .Some(std.json.Value.parse(text.clone())?) } catch { _ => .None }
+                let msg = match parsed_err {
+                    .Some(v) => kiro_core.json_get_str(v, "message") ?? text,
+                    .None => text,
+                }
+                flow.status = "failed"
+                flow.detail = .Some("HTTP $status: $msg")
+            },
+            .Ok((_, _, text)) => {
+                let p_res: Result<std.json.Value, str> = try {
+                    .Ok(std.json.Value.parse(text)?)
+                } catch {
+                    _ => .Err("Invalid JSON from Kiro device poll endpoint")
+                }
+                match p_res {
+                    .Err(e) => {
+                        flow.status = "failed"
+                        flow.detail = .Some(e)
+                    },
+                    .Ok(p) => {
+                        let access = kiro_core.json_get_str(p.clone(), "accessToken") ?? ""
+                        if !access.is_empty() {
+                            let tok = kiro_core.json_empty_obj()
+                            kiro_core.json_obj_set(mut tok, "accessToken", kiro_core.json_str(access))
+                            match kiro_core.json_get(p.clone(), "refreshToken") {
+                                .Some(v) => kiro_core.json_obj_set(mut tok, "refreshToken", v),
+                                .None => kiro_core.json_obj_set(mut tok, "refreshToken", kiro_core.json_null()),
+                            }
+                            match kiro_core.json_get(p.clone(), "profileArn") {
+                                .Some(v) => kiro_core.json_obj_set(mut tok, "profileArn", v),
+                                .None => kiro_core.json_obj_set(mut tok, "profileArn", kiro_core.json_null()),
+                            }
+                            match kiro_core.json_get(p.clone(), "identityProvider") {
+                                .Some(v) => kiro_core.json_obj_set(mut tok, "identityProvider", v),
+                                .None => kiro_core.json_obj_set(mut tok, "identityProvider", kiro_core.json_null()),
+                            }
+                            match kiro_core.json_get(p, "expiresIn") {
+                                .Some(v) => kiro_core.json_obj_set(mut tok, "expiresIn", v),
+                                .None => kiro_core.json_obj_set(mut tok, "expiresIn", kiro_core.json_null()),
+                            }
+                            flow.token = .Some(move tok)
+                            flow.status = "approved"
+                            flow.detail = .None
+                        } else {
+                            let upstream = match kiro_core.json_get_str(p, "status") {
+                                .Some(st_s) if !st_s.is_empty() => st_s,
+                                _ => "authorization_pending",
+                            }
+                            if upstream != "authorization_pending" {
+                                flow.status = if kiro_core.str_contains(upstream.clone(), "expired") {
+                                    "expired"
+                                } else {
+                                    "failed"
+                                }
+                                flow.detail = .Some("Device authorization $upstream")
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    flow.polling = false
+    flow.next_poll_at = kiro_core.now_f64() + flow.interval.to_f64()
+    device_store_put_if_present(s, flow.clone())
+    .Ok(flow)
+}
+
+// ----- Credential Document Assembly ---------------------------------------------------------
+
+/// Builds the internal credential JSON document to persist for an approved device flow,
+/// matching `src/device_login.rs::internal_credentials` byte-for-byte.
+pub fn device_internal_credentials(flow: DeviceFlow) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    if flow.status != "approved" {
+        return .Err("${flow.provider} login is not approved")
+    }
+    let tok = match flow.token {
+        .Some(t) => t,
+        .None => return .Err("${flow.provider} login is not approved"),
+    }
+    let rt = kiro_core.json_get_str(tok.clone(), "refreshToken") ?? ""
+    if rt.is_empty() {
+        return .Err("approved login returned no refresh token")
+    }
+    let expires_in = device_json_nonzero_f64(tok.clone(), "expiresIn") ?? 3600.0
+    let expires = device_iso_utc_z(kiro_core.now_f64() + expires_in)
+
+    let cred = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cred, "refreshToken", kiro_core.json_str(rt))
+    match kiro_core.json_get(tok.clone(), "accessToken") {
+        .Some(at) => kiro_core.json_obj_set(mut cred, "accessToken", at),
+        .None => kiro_core.json_obj_set(mut cred, "accessToken", kiro_core.json_null()),
+    }
+    kiro_core.json_obj_set(mut cred, "expiresAt", kiro_core.json_str(expires))
+    kiro_core.json_obj_set(mut cred, "region", kiro_core.json_str(DEVICE_SOCIAL_REGION))
+
+    if flow.provider == "BuilderId" || flow.provider == "IdentityCenter" {
+        let reg = match flow.registration {
+            .Some(r) => r,
+            .None => return .Err("AWS SSO OIDC login has no client registration"),
+        }
+        kiro_core.json_obj_set(mut cred, "region", kiro_core.json_str(reg.aws_region.clone()))
+        kiro_core.json_obj_set(mut cred, "clientId", kiro_core.json_str(reg.client_id.clone()))
+        kiro_core.json_obj_set(mut cred, "clientSecret", kiro_core.json_str(reg.client_secret.clone()))
+        kiro_core.json_obj_set(mut cred, "startUrl", kiro_core.json_str(reg.start_url.clone()))
+        if flow.provider == "IdentityCenter" {
+            let arn = match kiro_core.json_get_str(tok, "profileArn") {
+                .Some(a) if !a.is_empty() => a,
+                _ => return .Err("Identity Center login requires a profile"),
+            }
+            let api_region = match kiro_pool.region_from_arn(arn.clone()) {
+                .Some(r) => r,
+                .None => return .Err("Identity Center returned an invalid profile ARN"),
+            }
+            kiro_core.json_obj_set(mut cred, "profileArn", kiro_core.json_str(arn))
+            kiro_core.json_obj_set(mut cred, "ssoRegion", kiro_core.json_str(reg.aws_region))
+            kiro_core.json_obj_set(mut cred, "region", kiro_core.json_str(api_region))
+        }
+    } else {
+        if kiro_core.json_get_str(tok.clone(), "profileArn") is .Some(arn) && !arn.is_empty() {
+            kiro_core.json_obj_set(mut cred, "profileArn", kiro_core.json_str(arn))
+        }
+        if kiro_core.json_get_str(tok, "identityProvider") is .Some(idp) && !idp.is_empty() {
+            kiro_core.json_obj_set(mut cred, "identityProvider", kiro_core.json_str(idp))
+        }
+    }
+    .Ok(cred)
+}
+
+// ----- Dashboard Route Handlers -------------------------------------------------------------
+
+/// `POST /api/dashboard/accounts/device-login`
+pub fn handle_device_login_start(
+    app: AppState,
+    device_logins: DeviceLoginStore,
+    req: http.Request,
+) -> http.Response needs { kiro_crypto.Native, std.sys.Clock } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let raw_provider = kiro_core.json_get_str(body.clone(), "provider") ?? "google"
+    let provider = match resolve_device_provider(raw_provider) {
+        .Ok(p) => p,
+        .Err(e) => return detail_response(400u16, e),
+    }
+    let res = if provider == "IdentityCenter" {
+        let cfg = match IdentityCenterConfig.from_payload(body) {
+            .Ok(c) => c,
+            .Err(e) => return detail_response(400u16, e),
+        }
+        device_logins.start_identity_center(app.http_pool, cfg)
+    } else {
+        device_logins.start(app.http_pool, provider)
+    }
+    match res {
+        .Ok(view) => json_response(200u16, view),
+        .Err(e) => detail_response(502u16, "Kiro rejected the login request: $e"),
+    }
+}
+
+/// `GET /api/dashboard/accounts/device-login/{id}`
+pub fn handle_device_login_status(
+    app: AppState,
+    device_logins: DeviceLoginStore,
+    flow_id: str,
+) -> http.Response needs { kiro_crypto.Native, std.sys.Clock } {
+    let id = percent_decode(flow_id)
+    match device_logins.poll(app.http_pool, id) {
+        .Ok(flow) => json_response(200u16, flow.view()),
+        .Err(e) => detail_response(404u16, e),
+    }
+}
+
+/// `POST /api/dashboard/accounts/device-login/{id}/register`
+pub fn handle_device_login_register(
+    app: AppState,
+    device_logins: DeviceLoginStore,
+    req: http.Request,
+    flow_id: str,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let id = percent_decode(flow_id)
+    let flow = match device_logins.poll(app.http_pool, id.clone()) {
+        .Ok(f) => f,
+        .Err(e) => return detail_response(404u16, e),
+    }
+    if flow.status == "selecting_profile" {
+        let body = match parse_json_body(req) {
+            .Ok(v) => v,
+            .Err(resp) => return resp,
+        }
+        let arn = match kiro_core.json_get_str(body, "profileArn") {
+            .Some(a) if !kiro_core.str_trim(a).is_empty() => a,
+            _ => return detail_response(400u16, "Select an Identity Center profile"),
+        }
+        flow = match device_logins.select_profile(id.clone(), arn) {
+            .Ok(updated) => updated,
+            .Err(e) => return detail_response(400u16, e),
+        }
+    }
+    if flow.status != "approved" || flow.token.is_none() {
+        return detail_response(409u16, "Login is ${flow.status}, not approved yet")
+    }
+    let cred = match device_internal_credentials(flow.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return detail_response(400u16, e),
+    }
+    let account_id = "device-${kiro_core.to_ascii_lower(flow.provider)}-${flow.id}"
+    let resp = persist_and_register_login(app, account_id, flow.provider.clone(), cred, .None)
+    device_logins.discard(id)
+    resp
+}
+
+/// `DELETE /api/dashboard/accounts/device-login/{id}`
+pub fn handle_device_login_cancel(
+    device_logins: DeviceLoginStore,
+    flow_id: str,
+) -> http.Response {
+    device_logins.discard(percent_decode(flow_id))
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(true))
+    json_response(200u16, obj)
+}
+
+// ----- Unit Tests ---------------------------------------------------------------------------
+
+test "device_login_validation_and_credentials" {
+    provide { kiro_crypto.Native, std.sys.Host } {
+        assert(resolve_device_provider("google") == .Ok("Google"))
+        assert(resolve_device_provider("github") == .Ok("Github"))
+        assert(resolve_device_provider("builder_id") == .Ok("BuilderId"))
+        assert(resolve_device_provider("idc") == .Ok("IdentityCenter"))
+        assert(resolve_device_provider("unknown").is_err())
+
+        let valid_idc = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut valid_idc, "startUrl", kiro_core.json_str("https://d-1234567890.awsapps.com/start"))
+        kiro_core.json_obj_set(mut valid_idc, "region", kiro_core.json_str("eu-west-1"))
+        let cfg = match IdentityCenterConfig.from_payload(valid_idc) {
+            .Ok(c) => c,
+            .Err(_) => IdentityCenterConfig { start_url: "", aws_region: "" },
+        }
+        assert(cfg.start_url == "https://d-1234567890.awsapps.com/start")
+        assert(cfg.aws_region == "eu-west-1")
+
+        // Missing region MUST be rejected (never defaulted to us-east-1).
+        let missing_reg = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut missing_reg, "startUrl", kiro_core.json_str("https://d-1234567890.awsapps.com/start"))
+        assert(IdentityCenterConfig.from_payload(missing_reg).is_err())
+
+        let bad_http = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut bad_http, "startUrl", kiro_core.json_str("http://example.awsapps.com/start"))
+        kiro_core.json_obj_set(mut bad_http, "region", kiro_core.json_str("us-east-1"))
+        assert(IdentityCenterConfig.from_payload(bad_http).is_err())
+
+        let bad_query = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut bad_query, "startUrl", kiro_core.json_str("https://example.awsapps.com/start?foo=bar"))
+        kiro_core.json_obj_set(mut bad_query, "region", kiro_core.json_str("us-east-1"))
+        assert(IdentityCenterConfig.from_payload(bad_query).is_err())
+
+        assert(slowed_poll_interval(5u64) == 10u64)
+        assert(slowed_poll_interval(58u64) == 60u64)
+
+        let store = DeviceLoginStore.new()
+        let tok = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut tok, "refreshToken", kiro_core.json_str("rt-test-1234567890"))
+        kiro_core.json_obj_set(mut tok, "accessToken", kiro_core.json_str("at-test"))
+        let flow = DeviceFlow {
+            id: "f1",
+            provider: "IdentityCenter",
+            device_code: "dc",
+            user_code: "ABCD-EFGH",
+            verification_uri: "https://device.sso.us-east-1.amazonaws.com/",
+            verification_uri_complete: .Some("https://device.sso.us-east-1.amazonaws.com/?user_code=ABCD-EFGH"),
+            expires_at: 9_999_999_999.0,
+            interval: 5u64,
+            status: "selecting_profile",
+            detail: .None,
+            token: .Some(tok),
+            registration: .Some(OidcRegistration {
+                client_id: "cid",
+                client_secret: "csec",
+                aws_region: "us-east-1",
+                start_url: "https://d-1234567890.awsapps.com/start",
+                oidc_base_url: "https://oidc.us-east-1.amazonaws.com",
+            }),
+            profiles: [
+                DeviceProfile { arn: "arn:aws:codewhisperer:eu-central-1:123456789012:profile/P1", profile_name: "EU" },
+                DeviceProfile { arn: "arn:aws:codewhisperer:us-east-1:123456789012:profile/P2", profile_name: "US" },
+            ],
+            next_poll_at: 0.0,
+            polling: false,
+        }
+        let view_json = flow.view().encode()
+        assert(kiro_core.str_contains(view_json.clone(), "\"detail\":null"))
+        assert(kiro_core.str_contains(view_json.clone(), "\"expiresInSeconds\":"))
+        assert(kiro_core.str_contains(view_json, "\"profiles\":["))
+
+        store.insert(move flow, 100.0)
+        assert(store.select_profile("f1", "arn:aws:codewhisperer:us-east-1:0:profile/MISSING").is_err())
+        let selected = match store.select_profile("f1", "arn:aws:codewhisperer:eu-central-1:123456789012:profile/P1") {
+            .Ok(f) => f,
+            .Err(_) => { store.release(); assert false; return },
+        }
+        store.release()
+        assert(selected.status == "approved")
+        let cred = match device_internal_credentials(selected) {
+            .Ok(c) => c,
+            .Err(_) => kiro_core.json_null(),
+        }
+        assert(kiro_core.json_get_str(cred.clone(), "ssoRegion") == .Some("us-east-1"))
+        assert(kiro_core.json_get_str(cred.clone(), "region") == .Some("eu-central-1"))
+        assert(kiro_core.json_get_str(cred.clone(), "profileArn") == .Some("arn:aws:codewhisperer:eu-central-1:123456789012:profile/P1"))
+        assert(kiro_core.json_get(cred, "authMethod").is_none())
+    }
+}

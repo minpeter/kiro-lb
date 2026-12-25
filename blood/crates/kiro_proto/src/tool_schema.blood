@@ -1,0 +1,3709 @@
+/// Four-layer tool-schema compiler, canonicalizer, prompt constraint renderer,
+/// diagnostics, and Layer 4 runtime argument decoder & validator.
+///
+/// Layers:
+/// 1. Semantic source contract (JSON Schema from Anthropic / OpenAI / Responses)
+/// 2. Versioned `TargetProfile` (Kiro, OpenAI non-strict & strict, DeepSeek strict,
+///    Anthropic strict, Cohere V2 strict)
+/// 3. Wire schema compiler (`compile_tool_schema` / `compile_request_tools`) and
+///    prompt constraint / long-description renderer (`relocate_long_tool_descriptions`,
+///    `render_tool_constraint_notes`) with #144 tool-name escaping and zero silent loss
+/// 4. Runtime argument decoder (`CompileResult.decode_arguments`) and source-contract
+///    validator (`validate_arguments_against_source` / `decode_and_validate_arguments`)
+namespace kiro_proto
+
+pub const MAX_SCHEMA_DEPTH: u64 = 32u64
+pub const MAX_TOOL_NAME_LEN: u64 = 64u64
+priv const TS_MAX_REGEX_STATES: u64 = 2048u64
+priv const TS_MAX_REGEX_REPEAT: u64 = 256u64
+
+// =======================================================================================
+// Layer 1 & 2 Types: Fidelity, Enforcement, Decoder, Diagnostic, TargetProfile
+// =======================================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Fidelity {
+    Exact,
+    Reversible,
+    Lossy,
+    Unsupported,
+}
+
+pub fn Fidelity.as_str(f: Fidelity) -> str {
+    match f {
+        .Exact => "exact",
+        .Reversible => "reversible",
+        .Lossy => "lossy",
+        .Unsupported => "unsupported",
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Enforcement {
+    Grammar,
+    Runtime,
+    Descriptive,
+    None,
+}
+
+pub fn Enforcement.as_str(e: Enforcement) -> str {
+    match e {
+        .Grammar => "grammar",
+        .Runtime => "runtime",
+        .Descriptive => "descriptive",
+        .None => "none",
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Decoder {
+    Identity,
+    NullSentinelToMissing,
+    None,
+}
+
+pub fn Decoder.as_str(d: Decoder) -> str {
+    match d {
+        .Identity => "identity",
+        .NullSentinelToMissing => "null-sentinel-to-missing",
+        .None => "none",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Diagnostic {
+    pub path: str,
+    pub code: str,
+    pub fidelity: Fidelity,
+    pub enforcement: Enforcement,
+    pub distinction_lost: bool,
+    pub message: str,
+    pub action: str,
+}
+
+pub fn Diagnostic.is_blocking(d: Diagnostic) -> bool {
+    d.fidelity == Fidelity.Unsupported
+        || (d.fidelity == Fidelity.Lossy && d.distinction_lost)
+}
+
+pub fn Diagnostic.to_json(d: Diagnostic) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "path", kiro_core.json_str(d.path))
+    kiro_core.json_obj_set(mut obj, "code", kiro_core.json_str(d.code))
+    kiro_core.json_obj_set(mut obj, "fidelity", kiro_core.json_str(d.fidelity.as_str()))
+    kiro_core.json_obj_set(mut obj, "enforcement", kiro_core.json_str(d.enforcement.as_str()))
+    kiro_core.json_obj_set(mut obj, "distinction_lost", kiro_core.json_bool(d.distinction_lost))
+    kiro_core.json_obj_set(mut obj, "message", kiro_core.json_str(d.message))
+    kiro_core.json_obj_set(mut obj, "action", kiro_core.json_str(d.action))
+    canonicalize_json(obj)
+}
+
+@derive(std.Eq, std.Show)
+pub struct TargetProfile {
+    pub target_id: str,
+    pub verified_at: str,
+    pub all_properties_required: bool,
+    pub requires_closed_objects: bool,
+    pub supports_strict_grammar: bool,
+    pub drop_empty_required: bool,
+    pub allow_empty_object_placeholder: bool,
+    pub supports_one_of: bool,
+    pub lower_one_of_to_any_of: bool,
+    pub supports_all_of: bool,
+    pub supports_not: bool,
+    pub allow_recursion: bool,
+    pub min_required_per_object: u64,
+    pub supported_formats: Option<Vec<str>>,
+    pub dropped_keywords: Vec<str>,
+    pub max_min_items: Option<u64>,
+    pub max_strict_tools: Option<u64>,
+    pub max_aggregate_optional_fields: Option<u64>,
+    pub max_aggregate_union_fields: Option<u64>,
+    pub max_aggregate_fields: Option<u64>,
+    pub max_tool_name_len: u64,
+}
+
+priv fn ts_openai_strict_formats() -> Vec<str> {
+    let out = Vec.with_capacity<str>(9u64)
+    out.push("date-time")
+    out.push("time")
+    out.push("date")
+    out.push("duration")
+    out.push("email")
+    out.push("hostname")
+    out.push("ipv4")
+    out.push("ipv6")
+    out.push("uuid")
+    out
+}
+
+priv fn ts_anthropic_strict_formats() -> Vec<str> {
+    let out = Vec.with_capacity<str>(10u64)
+    out.push("date-time")
+    out.push("time")
+    out.push("date")
+    out.push("duration")
+    out.push("email")
+    out.push("hostname")
+    out.push("uri")
+    out.push("ipv4")
+    out.push("ipv6")
+    out.push("uuid")
+    out
+}
+
+priv fn ts_deepseek_strict_formats() -> Vec<str> {
+    let out = Vec.with_capacity<str>(5u64)
+    out.push("email")
+    out.push("hostname")
+    out.push("ipv4")
+    out.push("ipv6")
+    out.push("uuid")
+    out
+}
+
+priv fn ts_cohere_strict_formats() -> Vec<str> {
+    let out = Vec.with_capacity<str>(4u64)
+    out.push("date-time")
+    out.push("email")
+    out.push("ipv4")
+    out.push("uuid")
+    out
+}
+
+priv fn ts_deepseek_dropped_keywords() -> Vec<str> {
+    let out = Vec.with_capacity<str>(4u64)
+    out.push("minLength")
+    out.push("maxLength")
+    out.push("minItems")
+    out.push("maxItems")
+    out
+}
+
+priv fn ts_anthropic_dropped_keywords() -> Vec<str> {
+    let out = Vec.with_capacity<str>(8u64)
+    out.push("minimum")
+    out.push("maximum")
+    out.push("exclusiveMinimum")
+    out.push("exclusiveMaximum")
+    out.push("multipleOf")
+    out.push("minLength")
+    out.push("maxLength")
+    out.push("maxItems")
+    out
+}
+
+/// Kiro `GenerateAssistantResponse` `toolSpecification.inputSchema.json`.
+pub fn TargetProfile.kiro_tool_spec() -> TargetProfile {
+    TargetProfile {
+        target_id: "kiro.generate_assistant_response.tool_specification",
+        verified_at: "2026-12-22",
+        all_properties_required: false,
+        requires_closed_objects: false,
+        supports_strict_grammar: false,
+        drop_empty_required: true,
+        allow_empty_object_placeholder: true,
+        supports_one_of: true,
+        lower_one_of_to_any_of: false,
+        supports_all_of: true,
+        supports_not: true,
+        allow_recursion: true,
+        min_required_per_object: 0u64,
+        supported_formats: .None,
+        dropped_keywords: Vec.new<str>(),
+        max_min_items: .None,
+        max_strict_tools: .None,
+        max_aggregate_optional_fields: .None,
+        max_aggregate_union_fields: .None,
+        max_aggregate_fields: .None,
+        max_tool_name_len: 64u64,
+    }
+}
+
+/// Standard non-strict OpenAI-compatible chat function tool.
+pub fn TargetProfile.openai_chat_function() -> TargetProfile {
+    TargetProfile {
+        target_id: "openai.chat.function",
+        verified_at: "2026-12-18",
+        all_properties_required: false,
+        requires_closed_objects: false,
+        supports_strict_grammar: false,
+        drop_empty_required: false,
+        allow_empty_object_placeholder: false,
+        supports_one_of: true,
+        lower_one_of_to_any_of: false,
+        supports_all_of: true,
+        supports_not: true,
+        allow_recursion: true,
+        min_required_per_object: 0u64,
+        supported_formats: .None,
+        dropped_keywords: Vec.new<str>(),
+        max_min_items: .None,
+        max_strict_tools: .None,
+        max_aggregate_optional_fields: .None,
+        max_aggregate_union_fields: .None,
+        max_aggregate_fields: .None,
+        max_tool_name_len: 64u64,
+    }
+}
+
+/// OpenAI Chat/Responses strict function tool (`strict: true`).
+pub fn TargetProfile.openai_chat_function_strict() -> TargetProfile {
+    TargetProfile {
+        target_id: "openai.chat.function.strict",
+        verified_at: "2026-12-18",
+        all_properties_required: true,
+        requires_closed_objects: true,
+        supports_strict_grammar: true,
+        drop_empty_required: false,
+        allow_empty_object_placeholder: false,
+        supports_one_of: false,
+        lower_one_of_to_any_of: false,
+        supports_all_of: false,
+        supports_not: false,
+        allow_recursion: true,
+        min_required_per_object: 0u64,
+        supported_formats: .Some(ts_openai_strict_formats()),
+        dropped_keywords: Vec.new<str>(),
+        max_min_items: .None,
+        max_strict_tools: .None,
+        max_aggregate_optional_fields: .None,
+        max_aggregate_union_fields: .None,
+        max_aggregate_fields: .None,
+        max_tool_name_len: 64u64,
+    }
+}
+
+/// DeepSeek strict beta chat function tool.
+pub fn TargetProfile.deepseek_chat_function_strict() -> TargetProfile {
+    TargetProfile {
+        target_id: "deepseek.beta.chat.function.strict",
+        verified_at: "2026-12-18",
+        all_properties_required: true,
+        requires_closed_objects: true,
+        supports_strict_grammar: true,
+        drop_empty_required: false,
+        allow_empty_object_placeholder: false,
+        supports_one_of: false,
+        lower_one_of_to_any_of: false,
+        supports_all_of: false,
+        supports_not: false,
+        allow_recursion: true,
+        min_required_per_object: 0u64,
+        supported_formats: .Some(ts_deepseek_strict_formats()),
+        dropped_keywords: ts_deepseek_dropped_keywords(),
+        max_min_items: .None,
+        max_strict_tools: .None,
+        max_aggregate_optional_fields: .None,
+        max_aggregate_union_fields: .None,
+        max_aggregate_fields: .None,
+        max_tool_name_len: 128u64,
+    }
+}
+
+/// Anthropic Messages raw strict tool (`strict: true`).
+pub fn TargetProfile.anthropic_messages_tool_strict() -> TargetProfile {
+    TargetProfile {
+        target_id: "anthropic.messages.tool.strict.raw",
+        verified_at: "2026-12-18",
+        all_properties_required: false,
+        requires_closed_objects: true,
+        supports_strict_grammar: true,
+        drop_empty_required: false,
+        allow_empty_object_placeholder: false,
+        supports_one_of: false,
+        lower_one_of_to_any_of: true,
+        supports_all_of: false,
+        supports_not: false,
+        allow_recursion: false,
+        min_required_per_object: 0u64,
+        supported_formats: .Some(ts_anthropic_strict_formats()),
+        dropped_keywords: ts_anthropic_dropped_keywords(),
+        max_min_items: .Some(1u64),
+        max_strict_tools: .Some(20u64),
+        max_aggregate_optional_fields: .Some(24u64),
+        max_aggregate_union_fields: .Some(16u64),
+        max_aggregate_fields: .None,
+        max_tool_name_len: 64u64,
+    }
+}
+
+/// Cohere V2 `strict_tools=True`.
+pub fn TargetProfile.cohere_v2_strict() -> TargetProfile {
+    TargetProfile {
+        target_id: "cohere.v2.chat.strict_tools",
+        verified_at: "2026-12-18",
+        all_properties_required: false,
+        requires_closed_objects: false,
+        supports_strict_grammar: true,
+        drop_empty_required: false,
+        allow_empty_object_placeholder: false,
+        supports_one_of: false,
+        lower_one_of_to_any_of: false,
+        supports_all_of: false,
+        supports_not: false,
+        allow_recursion: true,
+        min_required_per_object: 1u64,
+        supported_formats: .Some(ts_cohere_strict_formats()),
+        dropped_keywords: ts_anthropic_dropped_keywords(),
+        max_min_items: .None,
+        max_strict_tools: .None,
+        max_aggregate_optional_fields: .None,
+        max_aggregate_union_fields: .None,
+        max_aggregate_fields: .Some(200u64),
+        max_tool_name_len: 64u64,
+    }
+}
+
+pub struct CompileResult {
+    pub target_id: str,
+    pub wire_schema: Option<std.json.Value>,
+    pub decoder: Decoder,
+    pub null_sentinel_paths: Vec<Vec<str>>,
+    pub source_schema: Option<std.json.Value>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+pub fn CompileResult.has_blocking_error(r: CompileResult) -> bool {
+    for i in 0u64..r.diagnostics.len() {
+        if r.diagnostics[i].is_blocking() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn CompileResult.overall_fidelity(r: CompileResult) -> Fidelity {
+    let worst = Fidelity.Exact
+    for i in 0u64..r.diagnostics.len() {
+        let f = r.diagnostics[i].fidelity
+        if worst == Fidelity.Unsupported || f == Fidelity.Unsupported {
+            worst = Fidelity.Unsupported
+        } else if worst == Fidelity.Lossy || f == Fidelity.Lossy {
+            worst = Fidelity.Lossy
+        } else if worst == Fidelity.Reversible || f == Fidelity.Reversible {
+            worst = Fidelity.Reversible
+        }
+    }
+    worst
+}
+
+/// Applies the declared decoder to model-returned arguments.
+/// For `Decoder.NullSentinelToMissing`, performs schema-guided traversal against
+/// the semantic source schema (resolving local `$ref` and selecting active union
+/// branches) so only optional non-nullable properties decode `null` -> missing
+/// while required nullable properties keep explicit `null` and `$defs` optional
+/// fields never corrupt unrelated root properties.
+pub fn CompileResult.decode_arguments(r: CompileResult, args: std.json.Value) -> std.json.Value {
+    if r.decoder != Decoder.NullSentinelToMissing {
+        return args.clone()
+    }
+    let out = args.clone()
+    if r.source_schema is .Some(source) {
+        ts_decode_with_source_schema(source.clone(), source, mut out, 0u64)
+    }
+    out
+}
+
+pub fn CompileResult.to_json(r: CompileResult) -> std.json.Value {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "target_id", kiro_core.json_str(r.target_id))
+    let wire_val = match r.wire_schema {
+        .Some(w) => w.clone(),
+        .None => kiro_core.json_null(),
+    }
+    kiro_core.json_obj_set(mut obj, "wire_schema", move wire_val)
+    kiro_core.json_obj_set(mut obj, "decoder", kiro_core.json_str(r.decoder.as_str()))
+    let paths = Vec.with_capacity<std.json.Value>(r.null_sentinel_paths.len())
+    for i in 0u64..r.null_sentinel_paths.len() {
+        let segs = r.null_sentinel_paths[i].clone()
+        paths.push(json_str_list(segs.view_of()))
+    }
+    kiro_core.json_obj_set(mut obj, "null_sentinel_paths", kiro_core.json_list(move paths))
+    if r.source_schema is .Some(src) {
+        kiro_core.json_obj_set(mut obj, "source_schema", src.clone())
+    }
+    let diags = Vec.with_capacity<std.json.Value>(r.diagnostics.len())
+    for i in 0u64..r.diagnostics.len() {
+        diags.push(r.diagnostics[i].to_json())
+    }
+    kiro_core.json_obj_set(mut obj, "diagnostics", kiro_core.json_list(move diags))
+    canonicalize_json(obj)
+}
+
+pub struct RequestCompileResult {
+    pub target_id: str,
+    pub tools: Vec<(str, CompileResult)>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+pub fn RequestCompileResult.has_blocking_error(r: RequestCompileResult) -> bool {
+    for i in 0u64..r.diagnostics.len() {
+        if r.diagnostics[i].is_blocking() {
+            return true
+        }
+    }
+    for i in 0u64..r.tools.len() {
+        if r.tools[i].1.has_blocking_error() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn RequestCompileResult.all_diagnostics(r: RequestCompileResult) -> Vec<Diagnostic> {
+    let out = Vec.new<Diagnostic>()
+    for i in 0u64..r.tools.len() {
+        let td = r.tools[i].1.diagnostics.clone()
+        for j in 0u64..td.len() {
+            out.push(td[j].clone())
+        }
+    }
+    for i in 0u64..r.diagnostics.len() {
+        out.push(r.diagnostics[i].clone())
+    }
+    out
+}
+
+pub struct RelocatedToolsResult {
+    pub tools: Vec<UnifiedTool>,
+    pub documentation: str,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+// =======================================================================================
+// Canonicalization & Backwards-Compatible Helpers
+// =======================================================================================
+
+/// Recursively sorts all JSON object keys lexicographically for prompt-cache stability.
+pub fn canonicalize_json(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let idxs = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { idxs.push(i) }
+            if n > 1u64 {
+                let i: u64 = 1u64
+                while i < n {
+                    let cur = idxs[i]
+                    let cur_k = keys.get(cur)
+                    let j = i
+                    while j > 0u64 && keys.get(idxs[j - 1u64]) > cur_k {
+                        let prev = idxs[j - 1u64]
+                        idxs.set(j, prev) ?? ()
+                        j -= 1u64
+                    }
+                    idxs.set(j, cur) ?? ()
+                    i += 1u64
+                }
+            }
+            let nk = std.buf.new<str>()
+            let nv = std.buf.new<std.json.Value>()
+            for k in 0u64..n {
+                let idx = idxs[k]
+                let kstr = keys.get(idx).clone()
+                let cval = canonicalize_json(values.get(idx).clone())
+                nk.push(move kstr)
+                nv.push(move cval)
+            }
+            std.json.Value.Object { keys: nk, values: nv }
+        },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                let cval = canonicalize_json(items.get(i).clone())
+                out.push(move cval)
+            }
+            std.json.Value.List { items: out }
+        },
+        other => other.clone(),
+    }
+}
+
+/// Encodes `value` as compact canonical JSON (keys sorted recursively).
+pub fn canonical_json_string(value: std.json.Value) -> str {
+    canonicalize_json(value).encode()
+}
+
+priv fn ts_is_external_uri(s: str) -> bool {
+    let lower = kiro_core.to_ascii_lower(kiro_core.str_trim(s))
+    str_starts_with(lower, "http://")
+        || str_starts_with(lower, "https://")
+        || str_starts_with(lower, "file://")
+        || (!lower.is_empty() && !str_starts_with(lower, "#"))
+}
+
+/// RFC 6901 local JSON Pointer lookup (`#` or `#/a/b~1c/0`).
+priv fn ts_lookup_ref(root: std.json.Value, pointer: str) -> Option<std.json.Value> {
+    let ptr = match kiro_core.strip_prefix(pointer, "#") {
+        .Some(rest) => rest,
+        .None => return .None,
+    }
+    if ptr.is_empty() {
+        return .Some(root.clone())
+    }
+    let body = match kiro_core.strip_prefix(ptr, "/") {
+        .Some(rest) => rest,
+        .None => return .None,
+    }
+    let parts = kiro_core.str_split_byte(body, '/')
+    let cur = root.clone()
+    for i in 0u64..parts.len() {
+        let seg1 = kiro_core.str_replace_all(parts[i], "~1", "/")
+        let seg = kiro_core.str_replace_all(seg1, "~0", "~")
+        match cur {
+            .Object { .. } => {
+                match kiro_core.json_get(cur, seg) {
+                    .Some(next) => { cur = move next },
+                    .None => return .None,
+                }
+            },
+            .List { items } => {
+                match kiro_core.parse_u64(seg) {
+                    .Some(idx) if idx < items.len() => {
+                        let next = items.get(idx).clone()
+                        cur = move next
+                    },
+                    _ => return .None,
+                }
+            },
+            _ => return .None,
+        }
+    }
+    .Some(move cur)
+}
+
+priv fn ts_json_obj_is_empty(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => keys.len() == 0u64,
+        _ => false,
+    }
+}
+
+priv fn ts_json_obj_len(v: std.json.Value) -> u64 {
+    match v {
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()),
+        _ => 0u64,
+    }
+}
+
+priv fn ts_vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ts_normalize_type_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let non_null = Vec.new<str>()
+            for i in 0u64..items.len() {
+                if items.get(i).as_str() is .Some(s) && s != "null" {
+                    non_null.push(s)
+                }
+            }
+            if non_null.len() == 1u64 {
+                kiro_core.json_str(non_null[0u64].clone())
+            } else if non_null.is_empty() {
+                kiro_core.json_str("string")
+            } else {
+                json_str_list(non_null.view_of())
+            }
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn ts_is_stripped_keyword(k: str) -> bool {
+    k == "$$schema"
+        || k == "$$id"
+        || k == "additionalProperties"
+        || k == "nullable"
+        || k == "$$defs"
+        || k == "definitions"
+}
+
+priv fn ts_sanitize_node(
+    root: std.json.Value,
+    node: std.json.Value,
+    depth: u64,
+    seen_refs: std.Set<str>,
+) -> std.json.Value {
+    if depth > MAX_SCHEMA_DEPTH {
+        return kiro_core.json_empty_obj()
+    }
+    if !node.is_object() {
+        return kiro_core.json_empty_obj()
+    }
+
+    // Resolve simple local $ref (merging sibling overrides) when acyclic.
+    let working = node.clone()
+    if kiro_core.json_get_str(working.clone(), "$$ref") is .Some(ref_uri) {
+        if !seen_refs.contains(ref_uri) {
+            if ts_lookup_ref(root.clone(), ref_uri) is .Some(target) && target.is_object() {
+                let next_seen = seen_refs.clone()
+                let _ = next_seen.insert(ref_uri.clone())
+                let resolved = ts_sanitize_node(root.clone(), target, depth + 1u64, next_seen)
+                let keys = json_obj_keys(working.clone())
+                for k in keys {
+                    if k == "$$ref" || ts_is_stripped_keyword(k) { continue }
+                    if kiro_core.json_get(working.clone(), k) is .Some(val) {
+                        kiro_core.json_obj_set(mut resolved, k, move val)
+                    }
+                }
+                return canonicalize_json(resolved)
+            }
+        }
+    }
+
+    let out = kiro_core.json_empty_obj()
+    let keys = json_obj_keys(working.clone())
+    sort_strs(mut keys)
+
+    for k in keys {
+        if ts_is_stripped_keyword(k) || k == "$$ref" {
+            continue
+        }
+        let val = match kiro_core.json_get(working.clone(), k) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if k == "required" {
+            if val.is_array() {
+                let items = json_list_items(val)
+                let seen_req = std.Set.new<str>()
+                let deduped = Vec.new<std.json.Value>()
+                for item in move items {
+                    match item.as_str() {
+                        .Some(s) => {
+                            if seen_req.insert(s.clone()) {
+                                deduped.push(kiro_core.json_str(s))
+                            }
+                        },
+                        .None => deduped.push(move item),
+                    }
+                }
+                if !deduped.is_empty() {
+                    kiro_core.json_obj_set(mut out, "required", kiro_core.json_list(move deduped))
+                }
+            }
+            continue
+        }
+        if k == "type" {
+            let norm = ts_normalize_type_value(val)
+            kiro_core.json_obj_set(mut out, "type", move norm)
+            continue
+        }
+        if k == "properties" && val.is_object() {
+            let prop_out = kiro_core.json_empty_obj()
+            let pkeys = json_obj_keys(val.clone())
+            sort_strs(mut pkeys)
+            for pk in pkeys {
+                if kiro_core.json_get(val.clone(), pk) is .Some(pv) {
+                    let clean_pv = if pv.is_object() {
+                        ts_sanitize_node(root.clone(), pv, depth + 1u64, seen_refs.clone())
+                    } else {
+                        pv
+                    }
+                    kiro_core.json_obj_set(mut prop_out, pk, move clean_pv)
+                }
+            }
+            kiro_core.json_obj_set(mut out, "properties", move prop_out)
+            continue
+        }
+        if k == "items" {
+            if val.is_object() {
+                let clean_item = ts_sanitize_node(root.clone(), val, depth + 1u64, seen_refs.clone())
+                kiro_core.json_obj_set(mut out, "items", move clean_item)
+            } else if val.is_array() {
+                let items = json_list_items(val)
+                let clean_arr = Vec.with_capacity<std.json.Value>(items.len())
+                for item in move items {
+                    if item.is_object() {
+                        clean_arr.push(ts_sanitize_node(root.clone(), item, depth + 1u64, seen_refs.clone()))
+                    } else {
+                        clean_arr.push(move item)
+                    }
+                }
+                kiro_core.json_obj_set(mut out, "items", kiro_core.json_list(move clean_arr))
+            }
+            continue
+        }
+        if (k == "anyOf" || k == "oneOf" || k == "allOf") && val.is_array() {
+            let items = json_list_items(val)
+            let clean_branches = Vec.new<std.json.Value>()
+            for branch in move items {
+                if branch.is_object() {
+                    let clean_b = ts_sanitize_node(root.clone(), branch, depth + 1u64, seen_refs.clone())
+                    clean_branches.push(move clean_b)
+                }
+            }
+            if (k == "anyOf" || k == "oneOf") && clean_branches.len() == 2u64 {
+                let b0_null = kiro_core.json_get_str(clean_branches[0u64].clone(), "type") == .Some("null")
+                let b1_null = kiro_core.json_get_str(clean_branches[1u64].clone(), "type") == .Some("null")
+                if b0_null != b1_null {
+                    let non_null_branch = if b0_null { clean_branches[1u64].clone() } else { clean_branches[0u64].clone() }
+                    let bkeys = json_obj_keys(non_null_branch.clone())
+                    for bk in bkeys {
+                        if !json_obj_has(out.clone(), bk) {
+                            if kiro_core.json_get(non_null_branch.clone(), bk) is .Some(bv) {
+                                kiro_core.json_obj_set(mut out, bk, move bv)
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
+            if !clean_branches.is_empty() {
+                kiro_core.json_obj_set(mut out, k, kiro_core.json_list(move clean_branches))
+            }
+            continue
+        }
+        if k == "default" || k == "const" || k == "enum" || k == "examples" {
+            kiro_core.json_obj_set(mut out, k, canonicalize_json(val))
+            continue
+        }
+        if val.is_object() {
+            let clean_sub = ts_sanitize_node(root.clone(), val, depth + 1u64, seen_refs.clone())
+            kiro_core.json_obj_set(mut out, k, move clean_sub)
+        } else if val.is_array() {
+            let items = json_list_items(val)
+            let clean_arr = Vec.with_capacity<std.json.Value>(items.len())
+            for item in move items {
+                if item.is_object() {
+                    clean_arr.push(ts_sanitize_node(root.clone(), item, depth + 1u64, seen_refs.clone()))
+                } else {
+                    clean_arr.push(move item)
+                }
+            }
+            kiro_core.json_obj_set(mut out, k, kiro_core.json_list(move clean_arr))
+        } else {
+            kiro_core.json_obj_set(mut out, k, move val)
+        }
+    }
+
+    canonicalize_json(out)
+}
+
+/// Backwards-compatible Kiro JSON Schema sanitizer used by existing callers:
+/// resolves simple local `$ref`, strips `$schema`/`$id`/`additionalProperties`/`nullable`/`$defs`/`definitions`,
+/// normalizes nullable types, deduplicates/omits empty `required`, ensures root object/properties,
+/// and canonicalizes key order.
+pub fn sanitize_json_schema(schema: std.json.Value) -> std.json.Value {
+    let seen = std.Set.new<str>()
+    let out = if schema.is_object() {
+        ts_sanitize_node(schema.clone(), schema, 0u64, seen)
+    } else {
+        kiro_core.json_empty_obj()
+    }
+    if !json_obj_has(out.clone(), "type") {
+        kiro_core.json_obj_set(mut out, "type", kiro_core.json_str("object"))
+    }
+    if !json_obj_has(out.clone(), "properties") {
+        kiro_core.json_obj_set(mut out, "properties", kiro_core.json_empty_obj())
+    }
+    canonicalize_json(out)
+}
+
+/// Alias for `sanitize_json_schema` for callers expecting `sanitize_tool_schema`.
+pub fn sanitize_tool_schema(schema: std.json.Value) -> std.json.Value {
+    sanitize_json_schema(schema)
+}
+
+priv fn ts_sanitize_passthrough_node(schema: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > MAX_SCHEMA_DEPTH || !schema.is_object() || ts_json_obj_is_empty(schema.clone()) {
+        return if schema.is_object() { kiro_core.json_empty_obj() } else { schema.clone() }
+    }
+    let keys = json_obj_keys(schema.clone())
+    sort_strs(mut keys)
+    let out = kiro_core.json_empty_obj()
+    for k in keys {
+        let v = match kiro_core.json_get(schema.clone(), k) {
+            .Some(val) => val,
+            .None => continue,
+        }
+        if k == "required" && v.is_array() {
+            let items = json_list_items(v)
+            if items.is_empty() {
+                continue
+            }
+            let seen = std.Set.new<str>()
+            let deduped = Vec.new<std.json.Value>()
+            for item in move items {
+                match item.as_str() {
+                    .Some(s) => {
+                        if seen.insert(s.clone()) {
+                            deduped.push(kiro_core.json_str(s))
+                        }
+                    },
+                    .None => deduped.push(move item),
+                }
+            }
+            if !deduped.is_empty() {
+                kiro_core.json_obj_set(mut out, "required", kiro_core.json_list(move deduped))
+            }
+            continue
+        }
+        if k == "default" || k == "const" || k == "enum" || k == "examples" {
+            kiro_core.json_obj_set(mut out, k, canonicalize_json(v))
+            continue
+        }
+        if k == "properties" && v.is_object() {
+            let pkeys = json_obj_keys(v.clone())
+            sort_strs(mut pkeys)
+            let pout = kiro_core.json_empty_obj()
+            for pk in pkeys {
+                if kiro_core.json_get(v.clone(), pk) is .Some(pv) {
+                    let clean_pv = if pv.is_object() {
+                        ts_sanitize_passthrough_node(pv, depth + 1u64)
+                    } else {
+                        pv
+                    }
+                    kiro_core.json_obj_set(mut pout, pk, move clean_pv)
+                }
+            }
+            kiro_core.json_obj_set(mut out, "properties", move pout)
+            continue
+        }
+        if v.is_object() {
+            kiro_core.json_obj_set(mut out, k, ts_sanitize_passthrough_node(v, depth + 1u64))
+        } else if v.is_array() {
+            let items = json_list_items(v)
+            let arr = Vec.with_capacity<std.json.Value>(items.len())
+            for item in move items {
+                if item.is_object() {
+                    arr.push(ts_sanitize_passthrough_node(item, depth + 1u64))
+                } else {
+                    arr.push(move item)
+                }
+            }
+            kiro_core.json_obj_set(mut out, k, kiro_core.json_list(move arr))
+        } else {
+            kiro_core.json_obj_set(mut out, k, move v)
+        }
+    }
+    canonicalize_json(out)
+}
+
+/// Non-mangling Kiro passthrough sanitizer (matching Rust `convert_core::sanitize_json_schema`):
+/// preserves valid Kiro schemas (`$id`, `additionalProperties`, `$defs`, boolean schemas, etc.)
+/// while sorting keys canonically, deduplicating `required`, and dropping empty `required: []`.
+pub fn sanitize_kiro_schema_passthrough(schema: Option<std.json.Value>) -> std.json.Value {
+    match schema {
+        .Some(v) if v.is_object() && !ts_json_obj_is_empty(v.clone()) => {
+            ts_sanitize_passthrough_node(v, 0u64)
+        },
+        _ => kiro_core.json_empty_obj(),
+    }
+}
+
+/// Checks whether a tool name matches Kiro's portable pattern `^[a-zA-Z0-9_-]{1,64}$`.
+pub fn is_valid_portable_tool_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_TOOL_NAME_LEN {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !kiro_core.is_ascii_alnum(b) && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+/// Sanitizes a tool name for safe embedding inside prompt markdown headings (#144).
+/// Strips every character outside `[a-zA-Z0-9_-]` (preventing newline / `#` / control
+/// char prompt injection), caps length to 64, and falls back to `"unnamed_tool"`.
+pub fn sanitize_tool_name_for_prompt(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(name.len(), MAX_TOOL_NAME_LEN))
+    let count: u64 = 0u64
+    for i in 0u64..name.len() {
+        if count >= MAX_TOOL_NAME_LEN { break }
+        let b = name.byte(i)
+        if kiro_core.is_ascii_alnum(b) || b == '_' || b == '-' {
+            out.push_byte(b)
+            count += 1u64
+        }
+    }
+    let cleaned = std.bytes.Bytes.into_str(move out) ?? ""
+    if cleaned.is_empty() { "unnamed_tool" } else { cleaned }
+}
+
+/// Escapes untrusted single-line text for safe embedding inside prompt constraint notes.
+priv fn ts_sanitize_prompt_line(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            out.push_byte(' ')
+        } else if b >= 0x20u8 && b != 0x7fu8 {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Validates that all tool names are valid (`^[a-zA-Z0-9_-]{1,64}$`) and unique.
+/// Returns `Result.Err(msg)` naming duplicate or invalid tools for local 400 responses.
+pub fn validate_unique_tool_names(names: Vec<str>) -> Result<(), str> {
+    let too_long = Vec.new<str>()
+    let invalid = Vec.new<str>()
+    let seen = std.Set.new<str>()
+    let repeated = Vec.new<str>()
+    let repeated_set = std.Set.new<str>()
+
+    for name in names {
+        let chars = str_char_count(name)
+        if chars > MAX_TOOL_NAME_LEN {
+            let cs = u64_to_str(chars)
+            too_long.push("  - '$name' ($cs characters)")
+        } else if !is_valid_portable_tool_name(name) {
+            let escaped = ts_sanitize_prompt_line(name)
+            invalid.push("  - '$escaped'")
+        }
+        if !seen.insert(name.clone()) {
+            if repeated_set.insert(name.clone()) {
+                repeated.push(name.clone())
+            }
+        }
+    }
+
+    if !too_long.is_empty() {
+        let joined = kiro_core.str_join(too_long.view_of(), "\n")
+        return Result.Err(
+            "Tool name(s) exceed Kiro API limit of 64 characters:\n$joined\n\nSolution: Use shorter tool names (max 64 characters).\nExample: 'get_user_data' instead of 'get_authenticated_user_profile_data_with_extended_information_about_it'",
+        )
+    }
+    if !invalid.is_empty() {
+        let joined = kiro_core.str_join(invalid.view_of(), "\n")
+        return Result.Err("Tool name(s) must match ^[a-zA-Z0-9_-]{1,64}$$:\n$joined")
+    }
+    if !repeated.is_empty() {
+        let joined = kiro_core.str_join(repeated.view_of(), ", ")
+        return Result.Err("Tool names must be unique; declared more than once: $joined")
+    }
+    Result.Ok(())
+}
+
+// =======================================================================================
+// Layer 1 & 2 Compiler Internals (Exact Rust `src/tool_schema.rs` Parity)
+// =======================================================================================
+
+priv fn ts_schema_allows_null(
+    node: std.json.Value,
+    root: std.json.Value,
+    mut seen_refs: std.Set<str>,
+) -> bool {
+    if !node.is_object() {
+        return false
+    }
+    if kiro_core.json_get(node.clone(), "type") is .Some(t) {
+        match t {
+            .Str { value } if value == "null" => return true,
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if items.get(i).as_str() == .Some("null") {
+                        return true
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if kiro_core.json_get_bool(node.clone(), "nullable") == .Some(true) {
+        return true
+    }
+    if kiro_core.json_get(node.clone(), "enum") is .Some(en) && en.is_array() {
+        let items = json_list_items(en)
+        for i in 0u64..items.len() {
+            if items[i].is_null() {
+                return true
+            }
+        }
+    }
+    if kiro_core.json_get(node.clone(), "const") is .Some(c) && c.is_null() {
+        return true
+    }
+    for key in ["anyOf", "oneOf"] {
+        if kiro_core.json_get(node.clone(), key) is .Some(arr) && arr.is_array() {
+            let branches = json_list_items(arr)
+            for i in 0u64..branches.len() {
+                if ts_schema_allows_null(branches[i].clone(), root.clone(), mut seen_refs) {
+                    return true
+                }
+            }
+        }
+    }
+    if kiro_core.json_get_str(node, "$$ref") is .Some(r) {
+        if seen_refs.insert(r.clone()) {
+            let allows = match ts_lookup_ref(root.clone(), r.clone()) {
+                .Some(target) => ts_schema_allows_null(target, root, mut seen_refs),
+                .None => false,
+            }
+            let _ = seen_refs.remove(r)
+            return allows
+        }
+    }
+    false
+}
+
+priv fn ts_make_nullable(schema: std.json.Value) -> std.json.Value {
+    if !schema.is_object() {
+        let branches = Vec.with_capacity<std.json.Value>(2u64)
+        branches.push(schema.clone())
+        branches.push(json_obj1("type", kiro_core.json_str("null")))
+        return json_obj1("anyOf", kiro_core.json_list(move branches))
+    }
+    let complex_or_ref = json_obj_has(schema.clone(), "$$ref")
+        || json_obj_has(schema.clone(), "anyOf")
+        || json_obj_has(schema.clone(), "oneOf")
+        || json_obj_has(schema.clone(), "allOf")
+        || json_obj_has(schema.clone(), "const")
+    if complex_or_ref {
+        let branches = Vec.with_capacity<std.json.Value>(2u64)
+        branches.push(schema.clone())
+        branches.push(json_obj1("type", kiro_core.json_str("null")))
+        return json_obj1("anyOf", kiro_core.json_list(move branches))
+    }
+    let obj = schema.clone()
+    match kiro_core.json_get(obj.clone(), "type") {
+        .Some(t) => {
+            if t.as_str() is .Some(ts) {
+                if ts != "null" {
+                    let tlist = Vec.with_capacity<std.json.Value>(2u64)
+                    tlist.push(kiro_core.json_str(ts))
+                    tlist.push(kiro_core.json_str("null"))
+                    kiro_core.json_obj_set(mut obj, "type", kiro_core.json_list(move tlist))
+                    ts_append_null_to_enum(mut obj)
+                }
+                return obj
+            }
+            if t.is_array() {
+                let arr = json_list_items(t)
+                let has_null = false
+                for i in 0u64..arr.len() {
+                    if arr[i].as_str() == .Some("null") {
+                        has_null = true
+                        break
+                    }
+                }
+                if !has_null {
+                    arr.push(kiro_core.json_str("null"))
+                }
+                kiro_core.json_obj_set(mut obj, "type", kiro_core.json_list(move arr))
+                ts_append_null_to_enum(mut obj)
+                return obj
+            }
+            let branches = Vec.with_capacity<std.json.Value>(2u64)
+            branches.push(move obj)
+            branches.push(json_obj1("type", kiro_core.json_str("null")))
+            json_obj1("anyOf", kiro_core.json_list(move branches))
+        },
+        .None => {
+            let branches = Vec.with_capacity<std.json.Value>(2u64)
+            branches.push(move obj)
+            branches.push(json_obj1("type", kiro_core.json_str("null")))
+            json_obj1("anyOf", kiro_core.json_list(move branches))
+        },
+    }
+}
+
+priv fn ts_append_null_to_enum(mut obj: std.json.Value) {
+    if kiro_core.json_get(obj.clone(), "enum") is .Some(en) && en.is_array() {
+        let items = json_list_items(en)
+        let has_null = false
+        for i in 0u64..items.len() {
+            if items[i].is_null() {
+                has_null = true
+                break
+            }
+        }
+        if !has_null {
+            items.push(kiro_core.json_null())
+            kiro_core.json_obj_set(mut obj, "enum", kiro_core.json_list(move items))
+        }
+    }
+}
+
+priv fn ts_is_object_schema(node: std.json.Value) -> bool {
+    if !node.is_object() {
+        return false
+    }
+    if json_obj_has(node.clone(), "properties") {
+        return true
+    }
+    match kiro_core.json_get(node, "type") {
+        .Some(t) => match t {
+            .Str { value } => value == "object",
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if items.get(i).as_str() == .Some("object") {
+                        return true
+                    }
+                }
+                false
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn ts_contains_cycle(
+    node: std.json.Value,
+    root: std.json.Value,
+    mut seen: std.Set<str>,
+    depth: u64,
+) -> bool {
+    if depth > MAX_SCHEMA_DEPTH {
+        return true
+    }
+    match node {
+        .Object { keys, values } => {
+            if kiro_core.json_get_str(node.clone(), "$$ref") is .Some(r) {
+                if seen.contains(r) {
+                    return true
+                }
+                if ts_lookup_ref(root.clone(), r.clone()) is .Some(target) {
+                    let _ = seen.insert(r.clone())
+                    let cyclic = ts_contains_cycle(target, root.clone(), mut seen, depth + 1u64)
+                    let _ = seen.remove(r)
+                    if cyclic {
+                        return true
+                    }
+                }
+            }
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                if k == "$$defs" || k == "definitions" {
+                    continue
+                }
+                if ts_contains_cycle(values.get(i).clone(), root.clone(), mut seen, depth + 1u64) {
+                    return true
+                }
+            }
+            false
+        },
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if ts_contains_cycle(items.get(i).clone(), root.clone(), mut seen, depth + 1u64) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv struct TsCompileCtx {
+    pub tool_name: str,
+    pub root: std.json.Value,
+    pub profile: TargetProfile,
+    pub diagnostics: Vec<Diagnostic>,
+    pub null_sentinel_paths: Vec<Vec<str>>,
+    pub used_null_sentinel: bool,
+    pub active_refs: std.Set<str>,
+}
+
+priv fn ts_ctx_push(mut ctx: TsCompileCtx, move diag: Diagnostic) {
+    ctx.diagnostics.push(move diag)
+}
+
+priv fn ts_compile_node(
+    mut ctx: TsCompileCtx,
+    node: std.json.Value,
+    path: str,
+    arg_path: Vec<str>,
+    depth: u64,
+    is_root: bool,
+) -> std.json.Value {
+    if depth > MAX_SCHEMA_DEPTH {
+        let max_s = u64_to_str(MAX_SCHEMA_DEPTH)
+        ts_ctx_push(mut ctx, Diagnostic {
+            path: path.clone(),
+            code: "SCHEMA_DEPTH_EXCEEDED",
+            fidelity: Fidelity.Unsupported,
+            enforcement: Enforcement.None,
+            distinction_lost: true,
+            message: "Schema nesting depth exceeds maximum bound of $max_s",
+            action: "reject",
+        })
+        return kiro_core.json_empty_obj()
+    }
+
+    if node.as_bool() is .Some(b) {
+        if !is_root && !ctx.profile.supports_strict_grammar {
+            let lowered = if b {
+                kiro_core.json_empty_obj()
+            } else {
+                json_obj1("not", kiro_core.json_empty_obj())
+            }
+            let bs = if b { "true" } else { "false" }
+            let tid = ctx.profile.target_id.clone()
+            ts_ctx_push(mut ctx, Diagnostic {
+                path: path.clone(),
+                code: "BOOLEAN_SCHEMA_LOWERED",
+                fidelity: Fidelity.Exact,
+                enforcement: Enforcement.Descriptive,
+                distinction_lost: false,
+                message: "Lowered boolean schema `$bs` to equivalent object schema for target '$tid'",
+                action: "lowered_boolean_schema",
+            })
+            return lowered
+        }
+        ts_ctx_push(mut ctx, Diagnostic {
+            path: path.clone(),
+            code: "BARE_BOOLEAN_SCHEMA",
+            fidelity: Fidelity.Unsupported,
+            enforcement: Enforcement.None,
+            distinction_lost: true,
+            message: "Bare boolean JSON Schema (true/false) is not allowed for strict tool schemas",
+            action: "reject",
+        })
+        return kiro_core.json_empty_obj()
+    }
+
+    if !node.is_object() {
+        ts_ctx_push(mut ctx, Diagnostic {
+            path: path.clone(),
+            code: "INVALID_SCHEMA_NODE",
+            fidelity: Fidelity.Unsupported,
+            enforcement: Enforcement.None,
+            distinction_lost: true,
+            message: "Tool schema node must be a JSON object",
+            action: "reject",
+        })
+        return kiro_core.json_empty_obj()
+    }
+
+    if is_root {
+        let tname = ctx.tool_name.clone()
+        if json_obj_has(node.clone(), "anyOf") || json_obj_has(node.clone(), "oneOf") {
+            ts_ctx_push(mut ctx, Diagnostic {
+                path: path.clone(),
+                code: "ROOT_MUST_BE_OBJECT",
+                fidelity: Fidelity.Unsupported,
+                enforcement: Enforcement.None,
+                distinction_lost: true,
+                message: "Tool '$tname' root schema cannot be a top-level union (anyOf/oneOf); root must be an object",
+                action: "reject",
+            })
+        }
+        if kiro_core.json_get(node.clone(), "type") is .Some(t) {
+            if t.as_str() != .Some("object") {
+                let ts_enc = t.encode()
+                ts_ctx_push(mut ctx, Diagnostic {
+                    path: path.clone(),
+                    code: "ROOT_MUST_BE_OBJECT",
+                    fidelity: Fidelity.Unsupported,
+                    enforcement: Enforcement.None,
+                    distinction_lost: true,
+                    message: "Tool '$tname' root schema must have type \"object\", got $ts_enc",
+                    action: "reject",
+                })
+            }
+        }
+    }
+
+    // Security check: reject external $ref URIs (C19, C33).
+    // Note: `$id` is a schema identifier URI, NOT a network fetch target, so `$id` is never blocked (#144).
+    if kiro_core.json_get_str(node.clone(), "$$ref") is .Some(uri) {
+        let tid = ctx.profile.target_id.clone()
+        if ts_is_external_uri(uri) {
+            ts_ctx_push(mut ctx, Diagnostic {
+                path: "${path}.$$ref",
+                code: "EXTERNAL_REF_FORBIDDEN",
+                fidelity: Fidelity.Unsupported,
+                enforcement: Enforcement.None,
+                distinction_lost: true,
+                message: "External URI in $$ref ('$uri') is forbidden; inline schemas locally",
+                action: "reject",
+            })
+        } else if !ctx.profile.allow_recursion {
+            if ctx.active_refs.contains(uri) {
+                ts_ctx_push(mut ctx, Diagnostic {
+                    path: "${path}.$$ref",
+                    code: "RECURSIVE_REF_UNSUPPORTED",
+                    fidelity: Fidelity.Unsupported,
+                    enforcement: Enforcement.None,
+                    distinction_lost: true,
+                    message: "Recursive $$ref '$uri' is not supported by target '$tid'",
+                    action: "reject",
+                })
+            } else if ts_lookup_ref(ctx.root.clone(), uri.clone()) is .Some(target) {
+                let _ = ctx.active_refs.insert(uri.clone())
+                let cycle_seen = ctx.active_refs.clone()
+                if ts_contains_cycle(target, ctx.root.clone(), mut cycle_seen, 0u64) {
+                    ts_ctx_push(mut ctx, Diagnostic {
+                        path: "${path}.$$ref",
+                        code: "RECURSIVE_REF_UNSUPPORTED",
+                        fidelity: Fidelity.Unsupported,
+                        enforcement: Enforcement.None,
+                        distinction_lost: true,
+                        message: "Recursive $$ref '$uri' is not supported by target '$tid'",
+                        action: "reject",
+                    })
+                }
+                let _ = ctx.active_refs.remove(uri)
+            }
+        }
+    }
+
+    // Unsupported composition keywords.
+    let tid = ctx.profile.target_id.clone()
+    if json_obj_has(node.clone(), "allOf") && !ctx.profile.supports_all_of {
+        ts_ctx_push(mut ctx, Diagnostic {
+            path: "${path}.allOf",
+            code: "UNSUPPORTED_KEYWORD",
+            fidelity: Fidelity.Unsupported,
+            enforcement: Enforcement.None,
+            distinction_lost: true,
+            message: "Keyword 'allOf' is unsupported on target '$tid'",
+            action: "reject",
+        })
+    }
+    if json_obj_has(node.clone(), "not") && !ctx.profile.supports_not {
+        ts_ctx_push(mut ctx, Diagnostic {
+            path: "${path}.not",
+            code: "UNSUPPORTED_KEYWORD",
+            fidelity: Fidelity.Unsupported,
+            enforcement: Enforcement.None,
+            distinction_lost: true,
+            message: "Keyword 'not' is unsupported on target '$tid'",
+            action: "reject",
+        })
+    }
+    if json_obj_has(node.clone(), "oneOf")
+        && !ctx.profile.supports_one_of
+        && !ctx.profile.lower_one_of_to_any_of
+    {
+        ts_ctx_push(mut ctx, Diagnostic {
+            path: "${path}.oneOf",
+            code: "UNSUPPORTED_KEYWORD",
+            fidelity: Fidelity.Unsupported,
+            enforcement: Enforcement.None,
+            distinction_lost: true,
+            message: "Keyword 'oneOf' is unsupported on target '$tid'",
+            action: "reject",
+        })
+    }
+
+    // Collect source `required` entries (deduplicated, preserving order).
+    let source_required = Vec.new<str>()
+    let req_seen = std.Set.new<str>()
+    let has_required_key = json_obj_has(node.clone(), "required")
+    if kiro_core.json_get(node.clone(), "required") is .Some(req_val) && req_val.is_array() {
+        let req_items = json_list_items(req_val)
+        for i in 0u64..req_items.len() {
+            if req_items[i].as_str() is .Some(name) {
+                if req_seen.insert(name.clone()) {
+                    source_required.push(name)
+                } else {
+                    ts_ctx_push(mut ctx, Diagnostic {
+                        path: "${path}.required",
+                        code: "DUPLICATE_REQUIRED_REMOVED",
+                        fidelity: Fidelity.Exact,
+                        enforcement: Enforcement.None,
+                        distinction_lost: false,
+                        message: "Removed duplicate entry '$name' from required array",
+                        action: "deduplicated",
+                    })
+                }
+            }
+        }
+    }
+
+    // Check for required keys missing from declared properties.
+    if kiro_core.json_get(node.clone(), "properties") is .Some(props_val) && props_val.is_object() {
+        for i in 0u64..source_required.len() {
+            let req = source_required[i].clone()
+            if !json_obj_has(props_val.clone(), req) {
+                ts_ctx_push(mut ctx, Diagnostic {
+                    path: "${path}.required.$req",
+                    code: "UNKNOWN_REQUIRED_PROPERTY",
+                    fidelity: Fidelity.Lossy,
+                    enforcement: Enforcement.Runtime,
+                    distinction_lost: false,
+                    message: "Required property '$req' is not declared in properties",
+                    action: "warn",
+                })
+            }
+        }
+    }
+
+    let wire_required = source_required.clone()
+    let out = kiro_core.json_empty_obj()
+
+    // Process every key in deterministic sorted order.
+    let keys = json_obj_keys(node.clone())
+    sort_strs(mut keys)
+    for ki in 0u64..keys.len() {
+        let k = keys[ki].clone()
+        let v = match kiro_core.json_get(node.clone(), k) {
+            .Some(val) => val,
+            .None => continue,
+        }
+
+        // Dropped constraint keywords for this target.
+        if ts_vec_contains_str(ctx.profile.dropped_keywords.clone(), k) {
+            ts_ctx_push(mut ctx, Diagnostic {
+                path: "${path}.$k",
+                code: "KEYWORD_DROPPED_FOR_TARGET",
+                fidelity: Fidelity.Lossy,
+                enforcement: Enforcement.Runtime,
+                distinction_lost: false,
+                message: "Keyword '$k' is not enforced by '$tid' and was dropped; enforce in runtime validator",
+                action: "drop_and_validate_at_runtime",
+            })
+            continue
+        }
+
+        if k == "minItems" {
+            if ctx.profile.max_min_items is .Some(max_allowed) {
+                if v.as_u64() is .Some(val) && val > max_allowed {
+                    let vs = u64_to_str(val)
+                    let ms = u64_to_str(max_allowed)
+                    ts_ctx_push(mut ctx, Diagnostic {
+                        path: "${path}.minItems",
+                        code: "KEYWORD_DROPPED_FOR_TARGET",
+                        fidelity: Fidelity.Lossy,
+                        enforcement: Enforcement.Runtime,
+                        distinction_lost: false,
+                        message: "Keyword 'minItems=$vs' exceeds target '$tid' limit ($ms) and was dropped; enforce in runtime validator",
+                        action: "drop_and_validate_at_runtime",
+                    })
+                    continue
+                }
+            }
+        }
+
+        if k == "format" {
+            if ctx.profile.supported_formats is .Some(allowlist) {
+                if v.as_str() is .Some(fmt) && !ts_vec_contains_str(allowlist.clone(), fmt) {
+                    ts_ctx_push(mut ctx, Diagnostic {
+                        path: "${path}.format",
+                        code: "UNSUPPORTED_FORMAT_DROPPED",
+                        fidelity: Fidelity.Lossy,
+                        enforcement: Enforcement.Runtime,
+                        distinction_lost: false,
+                        message: "Format '$fmt' is not in target '$tid' allowlist and was dropped; enforce in runtime validator",
+                        action: "drop_and_validate_at_runtime",
+                    })
+                    continue
+                }
+            }
+        }
+
+        if k == "required" {
+            continue
+        }
+
+        if k == "additionalProperties" {
+            if v.as_bool() == .Some(false) {
+                kiro_core.json_obj_set(mut out, k, kiro_core.json_bool(false))
+            } else if v.as_bool() == .Some(true) || v.is_object() {
+                if ctx.profile.requires_closed_objects {
+                    ts_ctx_push(mut ctx, Diagnostic {
+                        path: "${path}.additionalProperties",
+                        code: "OPEN_OBJECT_UNSUPPORTED",
+                        fidelity: Fidelity.Unsupported,
+                        enforcement: Enforcement.None,
+                        distinction_lost: true,
+                        message: "Intentionally open object (additionalProperties != false) cannot be preserved by strict target '$tid'",
+                        action: "reject",
+                    })
+                } else if v.is_object() {
+                    let compiled_ap = ts_compile_node(
+                        mut ctx,
+                        v,
+                        "${path}.additionalProperties",
+                        arg_path.clone(),
+                        depth + 1u64,
+                        false,
+                    )
+                    kiro_core.json_obj_set(mut out, k, move compiled_ap)
+                } else {
+                    kiro_core.json_obj_set(mut out, k, move v)
+                }
+            } else {
+                kiro_core.json_obj_set(mut out, k, move v)
+            }
+            continue
+        }
+
+        if k == "properties" && v.is_object() {
+            let pkeys = json_obj_keys(v.clone())
+            sort_strs(mut pkeys)
+            let compiled_props = kiro_core.json_empty_obj()
+            for pi in 0u64..pkeys.len() {
+                let pn = pkeys[pi].clone()
+                let pv = match kiro_core.json_get(v.clone(), pn) {
+                    .Some(x) => x,
+                    .None => continue,
+                }
+                let prop_path = "${path}.properties.$pn"
+                let next_arg_path = arg_path.clone()
+                next_arg_path.push(pn.clone())
+                let compiled_prop = ts_compile_node(
+                    mut ctx,
+                    pv.clone(),
+                    prop_path.clone(),
+                    next_arg_path.clone(),
+                    depth + 1u64,
+                    false,
+                )
+                if ctx.profile.all_properties_required && !req_seen.contains(pn) {
+                    let ref_seen = std.Set.new<str>()
+                    if ts_schema_allows_null(pv, ctx.root.clone(), mut ref_seen) {
+                        ts_ctx_push(mut ctx, Diagnostic {
+                            path: prop_path,
+                            code: "OPTIONAL_NULLABLE_STATE_COLLAPSE",
+                            fidelity: Fidelity.Lossy,
+                            enforcement: Enforcement.None,
+                            distinction_lost: true,
+                            message: "Optional nullable property '$pn' collapses missing and explicit null states on all-properties-required target '$tid'",
+                            action: "reject",
+                        })
+                    } else {
+                        compiled_prop = canonicalize_json(ts_make_nullable(compiled_prop))
+                        wire_required.push(pn.clone())
+                        let _ = req_seen.insert(pn.clone())
+                        ctx.used_null_sentinel = true
+                        ctx.null_sentinel_paths.push(move next_arg_path)
+                        ts_ctx_push(mut ctx, Diagnostic {
+                            path: prop_path,
+                            code: "OPTIONAL_ENCODED_AS_NULL_SENTINEL",
+                            fidelity: Fidelity.Reversible,
+                            enforcement: Enforcement.Grammar,
+                            distinction_lost: false,
+                            message: "Optional non-nullable property '$pn' encoded as required nullable for '$tid' with null-sentinel-to-missing decoder",
+                            action: "decode_null_to_missing",
+                        })
+                    }
+                }
+                kiro_core.json_obj_set(mut compiled_props, pn, move compiled_prop)
+            }
+            kiro_core.json_obj_set(mut out, "properties", move compiled_props)
+            continue
+        }
+
+        if k == "items" {
+            if v.is_array() {
+                if ctx.profile.supports_strict_grammar {
+                    ts_ctx_push(mut ctx, Diagnostic {
+                        path: "${path}.items",
+                        code: "TUPLE_ITEMS_UNSUPPORTED",
+                        fidelity: Fidelity.Unsupported,
+                        enforcement: Enforcement.None,
+                        distinction_lost: true,
+                        message: "Tuple array 'items: [...]' is not supported by strict target '$tid'",
+                        action: "reject",
+                    })
+                } else {
+                    let tuple_items = json_list_items(v)
+                    let compiled_tuple = Vec.with_capacity<std.json.Value>(tuple_items.len())
+                    for ti in 0u64..tuple_items.len() {
+                        let idx_s = u64_to_str(ti)
+                        let next_arg_path = arg_path.clone()
+                        next_arg_path.push(idx_s.clone())
+                        compiled_tuple.push(ts_compile_node(
+                            mut ctx,
+                            tuple_items[ti].clone(),
+                            "${path}.items[$idx_s]",
+                            next_arg_path,
+                            depth + 1u64,
+                            false,
+                        ))
+                    }
+                    ts_ctx_push(mut ctx, Diagnostic {
+                        path: "${path}.items",
+                        code: "TUPLE_ITEMS_FORWARDED",
+                        fidelity: Fidelity.Lossy,
+                        enforcement: Enforcement.Descriptive,
+                        distinction_lost: false,
+                        message: "Forwarded Draft-07 tuple 'items: [...]' to non-strict target '$tid'",
+                        action: "forwarded_tuple_items",
+                    })
+                    kiro_core.json_obj_set(mut out, "items", kiro_core.json_list(move compiled_tuple))
+                }
+                continue
+            }
+            let next_arg_path = arg_path.clone()
+            next_arg_path.push("*")
+            let compiled_item = ts_compile_node(
+                mut ctx,
+                v,
+                "${path}.items",
+                next_arg_path,
+                depth + 1u64,
+                false,
+            )
+            kiro_core.json_obj_set(mut out, "items", move compiled_item)
+            continue
+        }
+
+        if k == "oneOf" && ctx.profile.lower_one_of_to_any_of && v.is_array() {
+            let branches = json_list_items(v)
+            let compiled_branches = Vec.with_capacity<std.json.Value>(branches.len())
+            for bi in 0u64..branches.len() {
+                let idx_s = u64_to_str(bi)
+                compiled_branches.push(ts_compile_node(
+                    mut ctx,
+                    branches[bi].clone(),
+                    "${path}.oneOf[$idx_s]",
+                    arg_path.clone(),
+                    depth + 1u64,
+                    false,
+                ))
+            }
+            ts_ctx_push(mut ctx, Diagnostic {
+                path: "${path}.oneOf",
+                code: "ONE_OF_LOWERED_TO_ANY_OF",
+                fidelity: Fidelity.Lossy,
+                enforcement: Enforcement.Runtime,
+                distinction_lost: false,
+                message: "Lowered 'oneOf' to 'anyOf' for target '$tid'; exclusivity must be validated at runtime",
+                action: "lower_and_validate_at_runtime",
+            })
+            if kiro_core.json_get(out.clone(), "anyOf") is .Some(existing) && existing.is_array() {
+                let merged = json_list_items(existing)
+                for cb in move compiled_branches {
+                    merged.push(move cb)
+                }
+                kiro_core.json_obj_set(mut out, "anyOf", kiro_core.json_list(move merged))
+            } else {
+                kiro_core.json_obj_set(mut out, "anyOf", kiro_core.json_list(move compiled_branches))
+            }
+            continue
+        }
+
+        if (k == "anyOf" || k == "oneOf" || k == "allOf") && v.is_array() {
+            let branches = json_list_items(v)
+            let compiled_branches = Vec.with_capacity<std.json.Value>(branches.len())
+            for bi in 0u64..branches.len() {
+                let idx_s = u64_to_str(bi)
+                compiled_branches.push(ts_compile_node(
+                    mut ctx,
+                    branches[bi].clone(),
+                    "${path}.${k}[$idx_s]",
+                    arg_path.clone(),
+                    depth + 1u64,
+                    false,
+                ))
+            }
+            kiro_core.json_obj_set(mut out, k, kiro_core.json_list(move compiled_branches))
+            continue
+        }
+
+        if (k == "$$defs" || k == "definitions") && v.is_object() {
+            let dkeys = json_obj_keys(v.clone())
+            sort_strs(mut dkeys)
+            let compiled_defs = kiro_core.json_empty_obj()
+            for di in 0u64..dkeys.len() {
+                let dn = dkeys[di].clone()
+                if kiro_core.json_get(v.clone(), dn) is .Some(dv) {
+                    let def_arg_path = Vec.with_capacity<str>(2u64)
+                    def_arg_path.push(k.clone())
+                    def_arg_path.push(dn.clone())
+                    let compiled_def = ts_compile_node(
+                        mut ctx,
+                        dv,
+                        "${path}.${k}.$dn",
+                        def_arg_path,
+                        depth + 1u64,
+                        false,
+                    )
+                    kiro_core.json_obj_set(mut compiled_defs, dn, move compiled_def)
+                }
+            }
+            kiro_core.json_obj_set(mut out, k, move compiled_defs)
+            continue
+        }
+
+        // Data-valued JSON Schema keywords must be copied verbatim (canonicalized)
+        // and NEVER recursively compiled as JSON Schemas (#144).
+        if k == "default" || k == "const" || k == "enum" || k == "examples" {
+            kiro_core.json_obj_set(mut out, k, canonicalize_json(v))
+            continue
+        }
+
+        if v.is_object() {
+            let compiled_sub = ts_compile_node(
+                mut ctx,
+                v,
+                "${path}.$k",
+                arg_path.clone(),
+                depth + 1u64,
+                false,
+            )
+            kiro_core.json_obj_set(mut out, k, move compiled_sub)
+        } else if v.is_array() {
+            let items = json_list_items(v)
+            let out_arr = Vec.with_capacity<std.json.Value>(items.len())
+            for ii in 0u64..items.len() {
+                let item = items[ii].clone()
+                if item.is_object() {
+                    let idx_s = u64_to_str(ii)
+                    out_arr.push(ts_compile_node(
+                        mut ctx,
+                        item,
+                        "${path}.${k}[$idx_s]",
+                        arg_path.clone(),
+                        depth + 1u64,
+                        false,
+                    ))
+                } else {
+                    out_arr.push(move item)
+                }
+            }
+            kiro_core.json_obj_set(mut out, k, kiro_core.json_list(move out_arr))
+        } else {
+            kiro_core.json_obj_set(mut out, k, move v)
+        }
+    }
+
+    // Object-level post-processing: closed object enforcement, required array, min-required check.
+    if ts_is_object_schema(node.clone()) {
+        if ctx.profile.requires_closed_objects && !json_obj_has(node.clone(), "additionalProperties") {
+            kiro_core.json_obj_set(mut out, "additionalProperties", kiro_core.json_bool(false))
+            ts_ctx_push(mut ctx, Diagnostic {
+                path: "${path}.additionalProperties",
+                code: "IMPLICIT_ADDITIONAL_PROPERTIES_CLOSED",
+                fidelity: Fidelity.Lossy,
+                enforcement: Enforcement.Grammar,
+                distinction_lost: false,
+                message: "Injected additionalProperties: false for strict target '$tid'",
+                action: "closed_object",
+            })
+        }
+        if ctx.profile.all_properties_required && !json_obj_has(out.clone(), "properties") {
+            kiro_core.json_obj_set(mut out, "properties", kiro_core.json_empty_obj())
+        }
+        if ctx.profile.min_required_per_object > 0u64
+            && wire_required.len() < ctx.profile.min_required_per_object
+        {
+            let min_s = u64_to_str(ctx.profile.min_required_per_object)
+            let got_s = u64_to_str(wire_required.len())
+            ts_ctx_push(mut ctx, Diagnostic {
+                path: "${path}.required",
+                code: "MIN_REQUIRED_NOT_MET",
+                fidelity: Fidelity.Unsupported,
+                enforcement: Enforcement.None,
+                distinction_lost: true,
+                message: "Target '$tid' requires at least $min_s required property per object (found $got_s)",
+                action: "reject",
+            })
+        }
+    }
+
+    // Emit `required` according to target policy.
+    if wire_required.is_empty() {
+        if has_required_key && ctx.profile.drop_empty_required {
+            ts_ctx_push(mut ctx, Diagnostic {
+                path: "${path}.required",
+                code: "EMPTY_REQUIRED_OMITTED",
+                fidelity: Fidelity.Exact,
+                enforcement: Enforcement.None,
+                distinction_lost: false,
+                message: "Omitted empty required: [] array for target '$tid'",
+                action: "omitted_empty_required",
+            })
+        } else if has_required_key
+            || (ts_is_object_schema(node) && ctx.profile.all_properties_required)
+        {
+            kiro_core.json_obj_set(mut out, "required", kiro_core.json_empty_list())
+        }
+    } else {
+        kiro_core.json_obj_set(mut out, "required", json_str_list(wire_required.view_of()))
+    }
+
+    canonicalize_json(out)
+}
+
+/// Compile one tool's semantic input schema for a pinned `TargetProfile`.
+pub fn compile_tool_schema(
+    tool_name: str,
+    schema: Option<std.json.Value>,
+    source_strict: Option<bool>,
+    profile: TargetProfile,
+) -> CompileResult {
+    let diagnostics = Vec.new<Diagnostic>()
+    let tid = profile.target_id.clone()
+    if source_strict == .Some(true) && !profile.supports_strict_grammar {
+        diagnostics.push(Diagnostic {
+            path: "tools.${tool_name}.strict",
+            code: "STRICT_MODE_NOT_ENFORCED",
+            fidelity: Fidelity.Lossy,
+            enforcement: Enforcement.None,
+            distinction_lost: false,
+            message: "Tool '$tool_name' requested strict=true, but target '$tid' does not enforce constrained grammar decoding and does not validate tool arguments at runtime; client must validate arguments",
+            action: "client_must_validate_at_runtime",
+        })
+    }
+
+    let effective: std.json.Value = match schema {
+        .None => {
+            if profile.allow_empty_object_placeholder {
+                return CompileResult {
+                    target_id: tid,
+                    wire_schema: .Some(kiro_core.json_empty_obj()),
+                    decoder: Decoder.Identity,
+                    null_sentinel_paths: Vec.new<Vec<str>>(),
+                    source_schema: .None,
+                    diagnostics,
+                }
+            }
+            let d = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut d, "type", kiro_core.json_str("object"))
+            kiro_core.json_obj_set(mut d, "properties", kiro_core.json_empty_obj())
+            kiro_core.json_obj_set(mut d, "required", kiro_core.json_empty_list())
+            kiro_core.json_obj_set(mut d, "additionalProperties", kiro_core.json_bool(false))
+            d
+        },
+        .Some(v) if v.is_null() => {
+            if profile.allow_empty_object_placeholder {
+                return CompileResult {
+                    target_id: tid,
+                    wire_schema: .Some(kiro_core.json_empty_obj()),
+                    decoder: Decoder.Identity,
+                    null_sentinel_paths: Vec.new<Vec<str>>(),
+                    source_schema: .None,
+                    diagnostics,
+                }
+            }
+            let d = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut d, "type", kiro_core.json_str("object"))
+            kiro_core.json_obj_set(mut d, "properties", kiro_core.json_empty_obj())
+            kiro_core.json_obj_set(mut d, "required", kiro_core.json_empty_list())
+            kiro_core.json_obj_set(mut d, "additionalProperties", kiro_core.json_bool(false))
+            d
+        },
+        .Some(v) => {
+            if v.is_object() && ts_json_obj_is_empty(v.clone()) && profile.allow_empty_object_placeholder {
+                return CompileResult {
+                    target_id: tid,
+                    wire_schema: .Some(kiro_core.json_empty_obj()),
+                    decoder: Decoder.Identity,
+                    null_sentinel_paths: Vec.new<Vec<str>>(),
+                    source_schema: .Some(kiro_core.json_empty_obj()),
+                    diagnostics,
+                }
+            }
+            v.clone()
+        },
+    }
+
+    let ctx = TsCompileCtx {
+        tool_name: tool_name.clone(),
+        root: effective.clone(),
+        profile: profile.clone(),
+        diagnostics,
+        null_sentinel_paths: Vec.new<Vec<str>>(),
+        used_null_sentinel: false,
+        active_refs: std.Set.new<str>(),
+    }
+    let compiled = ts_compile_node(
+        mut ctx,
+        effective.clone(),
+        "tools.${tool_name}.input_schema",
+        Vec.new<str>(),
+        0u64,
+        true,
+    )
+
+    let blocking = false
+    for i in 0u64..ctx.diagnostics.len() {
+        if ctx.diagnostics[i].is_blocking() {
+            blocking = true
+            break
+        }
+    }
+
+    if blocking {
+        CompileResult {
+            target_id: tid,
+            wire_schema: .None,
+            decoder: Decoder.None,
+            null_sentinel_paths: Vec.new<Vec<str>>(),
+            source_schema: .Some(effective),
+            diagnostics: ctx.diagnostics,
+        }
+    } else {
+        CompileResult {
+            target_id: tid,
+            wire_schema: .Some(compiled),
+            decoder: if ctx.used_null_sentinel {
+                Decoder.NullSentinelToMissing
+            } else {
+                Decoder.Identity
+            },
+            null_sentinel_paths: ctx.null_sentinel_paths,
+            source_schema: .Some(effective),
+            diagnostics: ctx.diagnostics,
+        }
+    }
+}
+
+priv struct TsSchemaCounts {
+    pub total_fields: u64,
+    pub optional_fields: u64,
+    pub union_fields: u64,
+}
+
+priv fn ts_is_union_schema(node: std.json.Value) -> bool {
+    if !node.is_object() {
+        return false
+    }
+    if json_obj_has(node.clone(), "anyOf") || json_obj_has(node.clone(), "oneOf") {
+        return true
+    }
+    match kiro_core.json_get(node, "type") {
+        .Some(t) => match t {
+            .List { items } => items.len() > 1u64,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn ts_count_schema_metrics(
+    node: std.json.Value,
+    depth: u64,
+    mut out: TsSchemaCounts,
+) {
+    if depth > MAX_SCHEMA_DEPTH || !node.is_object() {
+        return
+    }
+    let required = std.Set.new<str>()
+    if kiro_core.json_get(node.clone(), "required") is .Some(req) && req.is_array() {
+        let items = json_list_items(req)
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(s) {
+                let _ = required.insert(s)
+            }
+        }
+    }
+    if kiro_core.json_get(node.clone(), "properties") is .Some(props) && props.is_object() {
+        let pkeys = json_obj_keys(props.clone())
+        for i in 0u64..pkeys.len() {
+            let name = pkeys[i].clone()
+            if kiro_core.json_get(props.clone(), name) is .Some(prop) {
+                out.total_fields += 1u64
+                if !required.contains(name) {
+                    out.optional_fields += 1u64
+                }
+                if ts_is_union_schema(prop.clone()) {
+                    out.union_fields += 1u64
+                }
+                ts_count_schema_metrics(prop, depth + 1u64, mut out)
+            }
+        }
+    }
+    if kiro_core.json_get(node.clone(), "items") is .Some(items) {
+        ts_count_schema_metrics(items, depth + 1u64, mut out)
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if kiro_core.json_get(node.clone(), key) is .Some(arr) && arr.is_array() {
+            let branches = json_list_items(arr)
+            for i in 0u64..branches.len() {
+                ts_count_schema_metrics(branches[i].clone(), depth + 1u64, mut out)
+            }
+        }
+    }
+}
+
+/// Compile an entire request's tool catalog against a `TargetProfile`, including
+/// request-wide aggregate limits (Conformance Group B: C24, C25).
+pub fn compile_request_tools(
+    tools: [UnifiedTool],
+    profile: TargetProfile,
+) -> RequestCompileResult {
+    let compiled = Vec.with_capacity<(str, CompileResult)>(tools.len())
+    let req_diags = Vec.new<Diagnostic>()
+    let counts = TsSchemaCounts { total_fields: 0u64, optional_fields: 0u64, union_fields: 0u64 }
+    let strict_count: u64 = 0u64
+    let tid = profile.target_id.clone()
+
+    for ti in 0u64..tools.len() {
+        let tool = tools[ti].clone()
+        if str_char_count(tool.name) > profile.max_tool_name_len {
+            let max_s = u64_to_str(profile.max_tool_name_len)
+            let tname = tool.name.clone()
+            req_diags.push(Diagnostic {
+                path: "tools.${tname}.name",
+                code: "TOOL_NAME_TOO_LONG",
+                fidelity: Fidelity.Unsupported,
+                enforcement: Enforcement.None,
+                distinction_lost: true,
+                message: "Tool name '$tname' exceeds target '$tid' max length ($max_s)",
+                action: "reject",
+            })
+        }
+        let res = compile_tool_schema(
+            tool.name.clone(),
+            tool.input_schema.clone(),
+            tool.strict,
+            profile.clone(),
+        )
+        if tool.strict == .Some(true) || profile.supports_strict_grammar {
+            strict_count += 1u64
+            let metric_schema: Option<std.json.Value> = match res.wire_schema {
+                .Some(w) => .Some(w.clone()),
+                .None => tool.input_schema.clone(),
+            }
+            if metric_schema is .Some(ms) {
+                ts_count_schema_metrics(ms, 0u64, mut counts)
+            }
+        }
+        compiled.push((tool.name.clone(), move res))
+    }
+
+    if profile.max_strict_tools is .Some(limit) && strict_count > limit {
+        let cs = u64_to_str(strict_count)
+        let ls = u64_to_str(limit)
+        req_diags.push(Diagnostic {
+            path: "tools",
+            code: "AGGREGATE_STRICT_TOOLS_LIMIT_EXCEEDED",
+            fidelity: Fidelity.Unsupported,
+            enforcement: Enforcement.None,
+            distinction_lost: true,
+            message: "Request has $cs strict tools, exceeding target '$tid' limit of $ls",
+            action: "reject",
+        })
+    }
+    if profile.max_aggregate_optional_fields is .Some(limit) && counts.optional_fields > limit {
+        let cs = u64_to_str(counts.optional_fields)
+        let ls = u64_to_str(limit)
+        req_diags.push(Diagnostic {
+            path: "tools",
+            code: "AGGREGATE_OPTIONAL_LIMIT_EXCEEDED",
+            fidelity: Fidelity.Unsupported,
+            enforcement: Enforcement.None,
+            distinction_lost: true,
+            message: "Request has $cs aggregate optional fields, exceeding target '$tid' limit of $ls",
+            action: "reject",
+        })
+    }
+    if profile.max_aggregate_union_fields is .Some(limit) && counts.union_fields > limit {
+        let cs = u64_to_str(counts.union_fields)
+        let ls = u64_to_str(limit)
+        req_diags.push(Diagnostic {
+            path: "tools",
+            code: "AGGREGATE_UNION_LIMIT_EXCEEDED",
+            fidelity: Fidelity.Unsupported,
+            enforcement: Enforcement.None,
+            distinction_lost: true,
+            message: "Request has $cs aggregate union-typed fields, exceeding target '$tid' limit of $ls",
+            action: "reject",
+        })
+    }
+    if profile.max_aggregate_fields is .Some(limit) && counts.total_fields > limit {
+        let cs = u64_to_str(counts.total_fields)
+        let ls = u64_to_str(limit)
+        req_diags.push(Diagnostic {
+            path: "tools",
+            code: "AGGREGATE_FIELD_LIMIT_EXCEEDED",
+            fidelity: Fidelity.Unsupported,
+            enforcement: Enforcement.None,
+            distinction_lost: true,
+            message: "Request has $cs aggregate fields across all tools, exceeding target '$tid' limit of $ls",
+            action: "reject",
+        })
+    }
+
+    RequestCompileResult {
+        target_id: tid,
+        tools: compiled,
+        diagnostics: req_diags,
+    }
+}
+
+/// Convert a `UnifiedTool` into an OpenAI Chat Completions wire tool object
+/// compiled for `profile`, returning both the wire tool and `CompileResult`.
+pub fn unified_tool_to_openai_wire(
+    tool: UnifiedTool,
+    profile: TargetProfile,
+) -> (Option<std.json.Value>, CompileResult) {
+    let compiled = compile_tool_schema(
+        tool.name.clone(),
+        tool.input_schema.clone(),
+        tool.strict,
+        profile.clone(),
+    )
+    let wire_schema = match compiled.wire_schema {
+        .Some(ws) => ws.clone(),
+        .None => return (.None, move compiled),
+    }
+    let func = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut func, "name", kiro_core.json_str(tool.name.clone()))
+    if tool.description is .Some(d) {
+        if !kiro_core.str_trim(d).is_empty() {
+            kiro_core.json_obj_set(mut func, "description", kiro_core.json_str(d.clone()))
+        }
+    }
+    kiro_core.json_obj_set(mut func, "parameters", move wire_schema)
+    if profile.supports_strict_grammar {
+        kiro_core.json_obj_set(mut func, "strict", kiro_core.json_bool(true))
+    } else if tool.strict is .Some(strict) {
+        kiro_core.json_obj_set(mut func, "strict", kiro_core.json_bool(strict))
+    }
+    let wire = canonicalize_json(json_obj2(
+        "type", kiro_core.json_str("function"),
+        "function", move func,
+    ))
+    (.Some(move wire), move compiled)
+}
+
+// =======================================================================================
+// Layer 3: Prompt Constraint Rendering & Long-Description Relocation (#144 Escaping)
+// =======================================================================================
+
+/// Relocates tool descriptions exceeding `max_length` Unicode scalars into a deterministic
+/// system-prompt markdown section, escaping tool names with `sanitize_tool_name_for_prompt`
+/// (#144) so hostile names cannot inject markdown headings or directives, and emitting
+/// `DESCRIPTION_RELOCATED_TO_SYSTEM_PROMPT` diagnostics (zero silent loss).
+pub fn relocate_long_tool_descriptions(
+    tools: Vec<UnifiedTool>,
+    max_length: u64 = 10_000u64,
+) -> RelocatedToolsResult {
+    if tools.is_empty() || max_length == 0u64 {
+        return RelocatedToolsResult {
+            tools: tools.clone(),
+            documentation: "",
+            diagnostics: Vec.new<Diagnostic>(),
+        }
+    }
+    let docs = Vec.new<str>()
+    let processed = Vec.with_capacity<UnifiedTool>(tools.len())
+    let diags = Vec.new<Diagnostic>()
+
+    for i in 0u64..tools.len() {
+        let tool = tools[i].clone()
+        let desc = match tool.description {
+            .Some(d) => d.clone(),
+            .None => "",
+        }
+        let char_count = str_char_count(desc)
+        if char_count <= max_length {
+            processed.push(move tool)
+        } else {
+            let safe_name = sanitize_tool_name_for_prompt(tool.name)
+            docs.push("## Tool: $safe_name\n\n$desc")
+            let cs = u64_to_str(char_count)
+            let ls = u64_to_str(max_length)
+            diags.push(Diagnostic {
+                path: "tools.${safe_name}.description",
+                code: "DESCRIPTION_RELOCATED_TO_SYSTEM_PROMPT",
+                fidelity: Fidelity.Lossy,
+                enforcement: Enforcement.Descriptive,
+                distinction_lost: false,
+                message: "Tool '$safe_name' description ($cs chars) exceeded limit ($ls) and was relocated to the system prompt",
+                action: "relocated_to_system_prompt",
+            })
+            processed.push(UnifiedTool {
+                name: tool.name.clone(),
+                description: .Some("[Full documentation in system prompt under '## Tool: $safe_name']"),
+                input_schema: tool.input_schema.clone(),
+                strict: tool.strict,
+            })
+        }
+    }
+
+    let documentation = if docs.is_empty() {
+        ""
+    } else {
+        let body = kiro_core.str_join(docs.view_of(), "\n\n---\n\n")
+        "\n\n---\n# Tool Documentation\nThe following tools have detailed documentation that couldn't fit in the tool definition.\n\n$body"
+    }
+
+    RelocatedToolsResult {
+        tools: processed,
+        documentation,
+        diagnostics: diags,
+    }
+}
+
+priv fn ts_is_prompt_relevant_diag(d: Diagnostic) -> bool {
+    if d.is_blocking() {
+        return false
+    }
+    d.code == "KEYWORD_DROPPED_FOR_TARGET"
+        || d.code == "UNSUPPORTED_FORMAT_DROPPED"
+        || d.code == "ONE_OF_LOWERED_TO_ANY_OF"
+        || d.code == "STRICT_MODE_NOT_ENFORCED"
+        || d.code == "TUPLE_ITEMS_FORWARDED"
+        || d.code == "UNKNOWN_REQUIRED_PROPERTY"
+}
+
+/// Renders non-blocking dropped/lossy schema diagnostics for one tool into a deterministic
+/// prompt constraint note using #144 tool-name escaping and control-char sanitization.
+/// Returns `""` when no prompt-relevant constraint diagnostics are present.
+pub fn render_tool_constraint_notes(tool_name: str, diagnostics: [Diagnostic]) -> str {
+    let safe_name = sanitize_tool_name_for_prompt(tool_name)
+    let lines = Vec.new<str>()
+    for i in 0u64..diagnostics.len() {
+        let d = diagnostics[i].clone()
+        if !ts_is_prompt_relevant_diag(d.clone()) {
+            continue
+        }
+        let path_escaped = if !tool_name.is_empty() {
+            kiro_core.str_replace_all(d.path, tool_name, safe_name)
+        } else {
+            d.path
+        }
+        let msg_escaped = if !tool_name.is_empty() {
+            kiro_core.str_replace_all(d.message, tool_name, safe_name)
+        } else {
+            d.message
+        }
+        let clean_path = ts_sanitize_prompt_line(path_escaped)
+        let clean_msg = ts_sanitize_prompt_line(msg_escaped)
+        lines.push("- [$clean_path] (${d.code}): $clean_msg")
+    }
+    if lines.is_empty() {
+        return ""
+    }
+    let body = kiro_core.str_join(lines.view_of(), "\n")
+    "## Tool Constraints: $safe_name\n$body"
+}
+
+/// Renders deterministic prompt constraint notes across all tools in a `RequestCompileResult`.
+/// Returns `""` when no tool carries prompt-relevant lossy diagnostics.
+pub fn render_request_constraint_notes(compiled: RequestCompileResult) -> str {
+    let sections = Vec.new<str>()
+    for i in 0u64..compiled.tools.len() {
+        let name = compiled.tools[i].0.clone()
+        let diags = compiled.tools[i].1.diagnostics.clone()
+        let note = render_tool_constraint_notes(name, diags.view_of())
+        if !note.is_empty() {
+            sections.push(move note)
+        }
+    }
+    if sections.is_empty() {
+        return ""
+    }
+    let joined = kiro_core.str_join(sections.view_of(), "\n\n")
+    "\n\n---\n# Tool Schema Constraints\n$joined"
+}
+
+// =======================================================================================
+// Layer 4: Schema-Guided Argument Decoder & Source-Contract Validator
+// =======================================================================================
+
+priv fn ts_decode_with_source_schema(
+    root: std.json.Value,
+    schema: std.json.Value,
+    mut value: std.json.Value,
+    depth: u64,
+) {
+    if depth > MAX_SCHEMA_DEPTH || !schema.is_object() {
+        return
+    }
+
+    // Follow local `$ref` first, then continue with Draft 2020-12 sibling keywords.
+    if kiro_core.json_get_str(schema.clone(), "$$ref") is .Some(r) {
+        if !ts_is_external_uri(r) {
+            if ts_lookup_ref(root.clone(), r) is .Some(target) {
+                ts_decode_with_source_schema(root.clone(), target, mut value, depth + 1u64)
+            }
+        }
+    }
+
+    // Apply `allOf` subschemas sequentially.
+    if kiro_core.json_get(schema.clone(), "allOf") is .Some(all_val) && all_val.is_array() {
+        let branches = json_list_items(all_val)
+        for i in 0u64..branches.len() {
+            ts_decode_with_source_schema(root.clone(), branches[i].clone(), mut value, depth + 1u64)
+        }
+    }
+
+    // For `oneOf` / `anyOf`, decode against the active branch whose decoded value validates.
+    for key in ["oneOf", "anyOf"] {
+        if kiro_core.json_get(schema.clone(), key) is .Some(arr_val) && arr_val.is_array() {
+            let branches = json_list_items(arr_val)
+            let matched_candidate: Option<std.json.Value> = .None
+            let match_count: u64 = 0u64
+            for i in 0u64..branches.len() {
+                let candidate = value.clone()
+                ts_decode_with_source_schema(root.clone(), branches[i].clone(), mut candidate, depth + 1u64)
+                let errs = Vec.new<str>()
+                ts_validate_node(root.clone(), branches[i].clone(), candidate.clone(), "$$", depth + 1u64, mut errs)
+                if errs.is_empty() {
+                    match_count += 1u64
+                    if matched_candidate is .None {
+                        matched_candidate = .Some(move candidate)
+                    }
+                    if key == "anyOf" {
+                        break
+                    }
+                }
+            }
+            if matched_candidate is .Some(cand) {
+                if key == "anyOf" || match_count == 1u64 {
+                    value = cand.clone()
+                }
+            }
+        }
+    }
+
+    // Array element decoding (`prefixItems` + `items`, tuple `items` + `additionalItems`, or single `items`).
+    if value.is_array() {
+        let items = json_list_items(value.clone())
+        let modified = false
+        if kiro_core.json_get(schema.clone(), "prefixItems") is .Some(pref_val) && pref_val.is_array() {
+            let prefix = json_list_items(pref_val)
+            let rest_opt: Option<std.json.Value> = match kiro_core.json_get(schema.clone(), "items") {
+                .Some(rs) if rs.is_object() => .Some(rs),
+                _ => .None,
+            }
+            let out_items = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                let elem = items[i].clone()
+                if i < prefix.len() {
+                    ts_decode_with_source_schema(root.clone(), prefix[i].clone(), mut elem, depth + 1u64)
+                    modified = true
+                } else if rest_opt is .Some(rs) {
+                    ts_decode_with_source_schema(root.clone(), rs.clone(), mut elem, depth + 1u64)
+                    modified = true
+                }
+                out_items.push(move elem)
+            }
+            if modified {
+                value = kiro_core.json_list(move out_items)
+            }
+        } else if kiro_core.json_get(schema.clone(), "items") is .Some(item_schema) {
+            if item_schema.is_array() {
+                let tuple = json_list_items(item_schema)
+                let addl_opt: Option<std.json.Value> = match kiro_core.json_get(schema.clone(), "additionalItems") {
+                    .Some(a) if a.is_object() => .Some(a),
+                    _ => .None,
+                }
+                let out_items = Vec.with_capacity<std.json.Value>(items.len())
+                for i in 0u64..items.len() {
+                    let elem = items[i].clone()
+                    if i < tuple.len() {
+                        ts_decode_with_source_schema(root.clone(), tuple[i].clone(), mut elem, depth + 1u64)
+                        modified = true
+                    } else if addl_opt is .Some(addl) {
+                        ts_decode_with_source_schema(root.clone(), addl.clone(), mut elem, depth + 1u64)
+                        modified = true
+                    }
+                    out_items.push(move elem)
+                }
+                if modified {
+                    value = kiro_core.json_list(move out_items)
+                }
+            } else if item_schema.is_object() {
+                let out_items = Vec.with_capacity<std.json.Value>(items.len())
+                for i in 0u64..items.len() {
+                    let elem = items[i].clone()
+                    ts_decode_with_source_schema(root.clone(), item_schema.clone(), mut elem, depth + 1u64)
+                    out_items.push(move elem)
+                }
+                value = kiro_core.json_list(move out_items)
+            }
+        }
+    }
+
+    // Object property decoding: strip `null` ONLY on optional non-nullable properties.
+    if value.is_object() {
+        let required = std.Set.new<str>()
+        if kiro_core.json_get(schema.clone(), "required") is .Some(req_val) && req_val.is_array() {
+            let req_items = json_list_items(req_val)
+            for i in 0u64..req_items.len() {
+                if req_items[i].as_str() is .Some(s) {
+                    let _ = required.insert(s)
+                }
+            }
+        }
+        let props_opt: Option<std.json.Value> = match kiro_core.json_get(schema.clone(), "properties") {
+            .Some(p) if p.is_object() => .Some(p),
+            _ => .None,
+        }
+        let ap_opt: Option<std.json.Value> = match kiro_core.json_get(schema.clone(), "additionalProperties") {
+            .Some(ap) if ap.is_object() => .Some(ap),
+            _ => .None,
+        }
+        let keys = json_obj_keys(value.clone())
+        for i in 0u64..keys.len() {
+            let k = keys[i].clone()
+            let prop_schema_opt: Option<std.json.Value> = match props_opt {
+                .Some(p) => kiro_core.json_get(p.clone(), k),
+                .None => .None,
+            }
+            if prop_schema_opt is .Some(prop_schema) {
+                let is_optional = !required.contains(k)
+                let cur_val = kiro_core.json_get(value.clone(), k) ?? kiro_core.json_null()
+                if is_optional && cur_val.is_null() {
+                    let ref_seen = std.Set.new<str>()
+                    if !ts_schema_allows_null(prop_schema.clone(), root.clone(), mut ref_seen) {
+                        kiro_core.json_obj_remove(mut value, k)
+                        continue
+                    }
+                }
+                let child = cur_val
+                ts_decode_with_source_schema(root.clone(), prop_schema, mut child, depth + 1u64)
+                kiro_core.json_obj_set(mut value, k, move child)
+            } else if ap_opt is .Some(ap) {
+                if kiro_core.json_get(value.clone(), k) is .Some(child_val) {
+                    let child = child_val
+                    ts_decode_with_source_schema(root.clone(), ap.clone(), mut child, depth + 1u64)
+                    kiro_core.json_obj_set(mut value, k, move child)
+                }
+            }
+        }
+    }
+}
+
+/// Layer 4 runtime validator: validates decoded tool arguments against the
+/// semantic source JSON Schema contract before execution.
+pub fn validate_arguments_against_source(
+    source_schema: std.json.Value,
+    args: std.json.Value,
+) -> Result<(), Vec<str>> {
+    let errors = Vec.new<str>()
+    if !args.is_object() {
+        errors.push("$$: tool arguments must be a JSON object")
+        return Result.Err(move errors)
+    }
+    ts_validate_node(source_schema.clone(), source_schema, args, "$$", 0u64, mut errors)
+    if errors.is_empty() {
+        Result.Ok(())
+    } else {
+        Result.Err(move errors)
+    }
+}
+
+/// Convenience Layer 4 hook: decodes wire arguments via `compiled.decode_arguments`
+/// and validates them against `compiled.source_schema` (when present).
+pub fn decode_and_validate_arguments(
+    compiled: CompileResult,
+    args: std.json.Value,
+) -> Result<std.json.Value, Vec<str>> {
+    let decoded = compiled.decode_arguments(args)
+    if compiled.source_schema is .Some(source) {
+        match validate_arguments_against_source(source, decoded.clone()) {
+            .Ok(()) => Result.Ok(move decoded),
+            .Err(errs) => Result.Err(move errs),
+        }
+    } else {
+        Result.Ok(move decoded)
+    }
+}
+
+priv fn ts_validate_node(
+    root: std.json.Value,
+    schema: std.json.Value,
+    value: std.json.Value,
+    path: str,
+    depth: u64,
+    mut errors: Vec<str>,
+) {
+    if depth > MAX_SCHEMA_DEPTH {
+        errors.push("${path}: schema validation exceeded max depth")
+        return
+    }
+    if schema.as_bool() is .Some(b) {
+        if !b {
+            errors.push("${path}: value is disallowed by boolean schema false")
+        }
+        return
+    }
+    if !schema.is_object() {
+        return
+    }
+
+    if kiro_core.json_get_str(schema.clone(), "$$ref") is .Some(r) {
+        if ts_is_external_uri(r) {
+            errors.push("${path}: external $$ref '$r' is forbidden")
+            return
+        }
+        match ts_lookup_ref(root.clone(), r.clone()) {
+            .Some(target) => {
+                ts_validate_node(root.clone(), target, value.clone(), path.clone(), depth + 1u64, mut errors)
+            },
+            .None => {
+                errors.push("${path}: unresolved internal $$ref '$r'")
+                return
+            },
+        }
+        // Draft 2020-12: continue evaluating sibling keywords alongside `$ref`.
+    }
+
+    if kiro_core.json_get(schema.clone(), "const") is .Some(c) {
+        if !json_eq(value.clone(), c.clone()) {
+            let cs = c.encode()
+            let vs = value.encode()
+            errors.push("${path}: expected const $cs, got $vs")
+        }
+    }
+
+    if kiro_core.json_get(schema.clone(), "enum") is .Some(en_val) && en_val.is_array() {
+        let items = json_list_items(en_val.clone())
+        let matched = false
+        for i in 0u64..items.len() {
+            if json_eq(items[i].clone(), value.clone()) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            let vs = value.encode()
+            let es = en_val.encode()
+            errors.push("${path}: value $vs is not in enum $es")
+        }
+    }
+
+    if kiro_core.json_get(schema.clone(), "type") is .Some(t) {
+        let allowed = Vec.new<str>()
+        match t {
+            .Str { value: ts } => allowed.push(ts.clone()),
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if items.get(i).as_str() is .Some(ts) {
+                        allowed.push(ts)
+                    }
+                }
+            },
+            _ => {},
+        }
+        if !allowed.is_empty() && !ts_matches_any_type(value.clone(), allowed.view_of()) {
+            let want = kiro_core.str_join(allowed.view_of(), ", ")
+            let got = ts_value_type_name(value)
+            errors.push("${path}: expected type [$want], got $got")
+            return
+        }
+    }
+
+    // String constraints (UTF-8 Unicode scalar lengths, bounded NFA regex, UTF-8-safe formats).
+    if value.as_str() is .Some(s) {
+        let char_len = str_char_count(s)
+        if kiro_core.json_get_u64(schema.clone(), "minLength") is .Some(min_l) {
+            if char_len < min_l {
+                let cs = u64_to_str(char_len)
+                let ms = u64_to_str(min_l)
+                errors.push("${path}: string length $cs is less than minLength $ms")
+            }
+        }
+        if kiro_core.json_get_u64(schema.clone(), "maxLength") is .Some(max_l) {
+            if char_len > max_l {
+                let cs = u64_to_str(char_len)
+                let ms = u64_to_str(max_l)
+                errors.push("${path}: string length $cs exceeds maxLength $ms")
+            }
+        }
+        if kiro_core.json_get_str(schema.clone(), "pattern") is .Some(pat) {
+            match ts_regex_is_match(pat.clone(), s.clone()) {
+                .Ok(true) => {},
+                .Ok(false) => errors.push("${path}: string does not match pattern '$pat'"),
+                .Err(_) => errors.push("${path}: invalid regex pattern '$pat'"),
+            }
+        }
+        if kiro_core.json_get_str(schema.clone(), "format") is .Some(fmt) {
+            if !ts_validate_format(fmt.clone(), s.clone()) {
+                errors.push("${path}: string '$s' does not match format '$fmt'")
+            }
+        }
+    }
+
+    // Numeric constraints.
+    if value.as_f64() is .Some(n) {
+        if kiro_core.json_get_f64(schema.clone(), "minimum") is .Some(min_v) {
+            if n < min_v {
+                errors.push("${path}: value $n is less than minimum $min_v")
+            }
+        }
+        if kiro_core.json_get_f64(schema.clone(), "maximum") is .Some(max_v) {
+            if n > max_v {
+                errors.push("${path}: value $n exceeds maximum $max_v")
+            }
+        }
+        if kiro_core.json_get_f64(schema.clone(), "exclusiveMinimum") is .Some(emin) {
+            if n <= emin {
+                errors.push("${path}: value $n must be greater than exclusiveMinimum $emin")
+            }
+        }
+        if kiro_core.json_get_f64(schema.clone(), "exclusiveMaximum") is .Some(emax) {
+            if n >= emax {
+                errors.push("${path}: value $n must be less than exclusiveMaximum $emax")
+            }
+        }
+        if kiro_core.json_get_f64(schema.clone(), "multipleOf") is .Some(mult) {
+            if std.f64.is_finite(mult) && mult > 0.0 && !ts_is_multiple_of(n, mult) {
+                errors.push("${path}: value $n is not a multiple of $mult")
+            }
+        }
+    }
+
+    // Array constraints.
+    if value.is_array() {
+        let arr = json_list_items(value.clone())
+        if kiro_core.json_get_u64(schema.clone(), "minItems") is .Some(min_i) {
+            if arr.len() < min_i {
+                let ls = u64_to_str(arr.len())
+                let ms = u64_to_str(min_i)
+                errors.push("${path}: array has $ls items, fewer than minItems $ms")
+            }
+        }
+        if kiro_core.json_get_u64(schema.clone(), "maxItems") is .Some(max_i) {
+            if arr.len() > max_i {
+                let ls = u64_to_str(arr.len())
+                let ms = u64_to_str(max_i)
+                errors.push("${path}: array has $ls items, more than maxItems $ms")
+            }
+        }
+        if kiro_core.json_get_bool(schema.clone(), "uniqueItems") == .Some(true) {
+            if !ts_array_items_unique(arr.view_of()) {
+                errors.push("${path}: array contains duplicate items (uniqueItems: true)")
+            }
+        }
+        if kiro_core.json_get(schema.clone(), "prefixItems") is .Some(pref_val) && pref_val.is_array() {
+            let prefix = json_list_items(pref_val)
+            let rest_opt = kiro_core.json_get(schema.clone(), "items")
+            for i in 0u64..arr.len() {
+                let idx_s = u64_to_str(i)
+                if i < prefix.len() {
+                    ts_validate_node(root.clone(), prefix[i].clone(), arr[i].clone(), "${path}[$idx_s]", depth + 1u64, mut errors)
+                } else if rest_opt is .Some(rs) {
+                    ts_validate_node(root.clone(), rs.clone(), arr[i].clone(), "${path}[$idx_s]", depth + 1u64, mut errors)
+                }
+            }
+        } else if kiro_core.json_get(schema.clone(), "items") is .Some(item_schema) {
+            if item_schema.is_array() {
+                let tuple = json_list_items(item_schema)
+                let addl_opt = kiro_core.json_get(schema.clone(), "additionalItems")
+                for i in 0u64..arr.len() {
+                    let idx_s = u64_to_str(i)
+                    if i < tuple.len() {
+                        ts_validate_node(root.clone(), tuple[i].clone(), arr[i].clone(), "${path}[$idx_s]", depth + 1u64, mut errors)
+                    } else if addl_opt is .Some(addl) {
+                        ts_validate_node(root.clone(), addl.clone(), arr[i].clone(), "${path}[$idx_s]", depth + 1u64, mut errors)
+                    }
+                }
+            } else {
+                for i in 0u64..arr.len() {
+                    let idx_s = u64_to_str(i)
+                    ts_validate_node(root.clone(), item_schema.clone(), arr[i].clone(), "${path}[$idx_s]", depth + 1u64, mut errors)
+                }
+            }
+        }
+    }
+
+    // Object constraints.
+    if value.is_object() {
+        let obj_len = ts_json_obj_len(value.clone())
+        if kiro_core.json_get_u64(schema.clone(), "minProperties") is .Some(min_p) {
+            if obj_len < min_p {
+                let ls = u64_to_str(obj_len)
+                let ms = u64_to_str(min_p)
+                errors.push("${path}: object has $ls properties, fewer than minProperties $ms")
+            }
+        }
+        if kiro_core.json_get_u64(schema.clone(), "maxProperties") is .Some(max_p) {
+            if obj_len > max_p {
+                let ls = u64_to_str(obj_len)
+                let ms = u64_to_str(max_p)
+                errors.push("${path}: object has $ls properties, more than maxProperties $ms")
+            }
+        }
+        if kiro_core.json_get(schema.clone(), "required") is .Some(req_val) && req_val.is_array() {
+            let req_items = json_list_items(req_val)
+            for i in 0u64..req_items.len() {
+                if req_items[i].as_str() is .Some(r) {
+                    if !json_obj_has(value.clone(), r) {
+                        errors.push("${path}.${r}: missing required property")
+                    }
+                }
+            }
+        }
+        let props_opt: Option<std.json.Value> = match kiro_core.json_get(schema.clone(), "properties") {
+            .Some(p) if p.is_object() => .Some(p),
+            _ => .None,
+        }
+        let ap_opt = kiro_core.json_get(schema.clone(), "additionalProperties")
+        let okeys = json_obj_keys(value.clone())
+        for i in 0u64..okeys.len() {
+            let k = okeys[i].clone()
+            let v = match kiro_core.json_get(value.clone(), k) {
+                .Some(x) => x,
+                .None => continue,
+            }
+            let prop_schema_opt: Option<std.json.Value> = match props_opt {
+                .Some(p) => kiro_core.json_get(p.clone(), k),
+                .None => .None,
+            }
+            if prop_schema_opt is .Some(ps) {
+                ts_validate_node(root.clone(), ps, v, "${path}.$k", depth + 1u64, mut errors)
+            } else if ap_opt is .Some(ap) {
+                if ap.as_bool() == .Some(false) {
+                    errors.push("${path}.${k}: additional property not allowed (additionalProperties: false)")
+                } else if ap.is_object() {
+                    ts_validate_node(root.clone(), ap.clone(), v, "${path}.$k", depth + 1u64, mut errors)
+                }
+            }
+        }
+    }
+
+    // Combinators: anyOf, oneOf, allOf, not.
+    if kiro_core.json_get(schema.clone(), "anyOf") is .Some(arr_val) && arr_val.is_array() {
+        let branches = json_list_items(arr_val)
+        let ok = false
+        for i in 0u64..branches.len() {
+            let sub = Vec.new<str>()
+            ts_validate_node(root.clone(), branches[i].clone(), value.clone(), path.clone(), depth + 1u64, mut sub)
+            if sub.is_empty() {
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            errors.push("${path}: value did not match any branch of anyOf")
+        }
+    }
+
+    if kiro_core.json_get(schema.clone(), "oneOf") is .Some(arr_val) && arr_val.is_array() {
+        let branches = json_list_items(arr_val)
+        let matches: u64 = 0u64
+        for i in 0u64..branches.len() {
+            let sub = Vec.new<str>()
+            ts_validate_node(root.clone(), branches[i].clone(), value.clone(), path.clone(), depth + 1u64, mut sub)
+            if sub.is_empty() {
+                matches += 1u64
+            }
+        }
+        if matches != 1u64 {
+            let ms = u64_to_str(matches)
+            errors.push("${path}: value matched $ms branches of oneOf (expected exactly 1)")
+        }
+    }
+
+    if kiro_core.json_get(schema.clone(), "allOf") is .Some(arr_val) && arr_val.is_array() {
+        let branches = json_list_items(arr_val)
+        for i in 0u64..branches.len() {
+            ts_validate_node(root.clone(), branches[i].clone(), value.clone(), path.clone(), depth + 1u64, mut errors)
+        }
+    }
+
+    if kiro_core.json_get(schema, "not") is .Some(not_schema) {
+        let sub = Vec.new<str>()
+        ts_validate_node(root, not_schema, value, path.clone(), depth + 1u64, mut sub)
+        if sub.is_empty() {
+            errors.push("${path}: value must not match negated 'not' schema")
+        }
+    }
+}
+
+priv fn ts_is_multiple_of(num: f64, mult: f64) -> bool {
+    if !std.f64.is_finite(num) || !std.f64.is_finite(mult) || mult <= 0.0 {
+        return false
+    }
+    let ratio = num / mult
+    let rounded = std.f64.round(ratio)
+    if !std.f64.is_finite(rounded) {
+        return false
+    }
+    let eps = std.f64.max(1e-9, 1e-9 * std.f64.abs(ratio))
+    std.f64.abs(ratio - rounded) <= eps
+}
+
+priv fn ts_array_items_unique(arr: [std.json.Value]) -> bool {
+    let n = arr.len()
+    for i in 0u64..n {
+        let j = i + 1u64
+        while j < n {
+            if json_eq(arr[i].clone(), arr[j].clone()) {
+                return false
+            }
+            j += 1u64
+        }
+    }
+    true
+}
+
+priv fn ts_matches_any_type(value: std.json.Value, allowed: [str]) -> bool {
+    for i in 0u64..allowed.len() {
+        let t = allowed[i]
+        if t == "null" && value.is_null() { return true }
+        if t == "boolean" && value.is_bool() { return true }
+        if t == "string" && value.is_str() { return true }
+        if t == "array" && value.is_array() { return true }
+        if t == "object" && value.is_object() { return true }
+        if t == "number" && value.is_number() { return true }
+        if t == "integer" {
+            if value.as_i64() is .Some(_) || value.as_u64() is .Some(_) {
+                return true
+            }
+            if value.as_f64() is .Some(f) && std.f64.is_finite(f) && std.f64.fract(f) == 0.0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ts_value_type_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+// =======================================================================================
+// Layer 4 Format Validators (UTF-8 Safe, #144 Hardened)
+// =======================================================================================
+
+priv fn ts_all_digits_range(s: str, lo: u64, hi: u64) -> bool {
+    if hi > s.len() || lo >= hi {
+        return false
+    }
+    for i in lo..hi {
+        if !kiro_core.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ts_parse_2digits(s: str, at: u64) -> u64 {
+    let a = (s.byte(at) - '0').to_u64()
+    let b = (s.byte(at + 1u64) - '0').to_u64()
+    a * 10u64 + b
+}
+
+priv fn ts_has_whitespace(s: str) -> bool {
+    for c in std.text.chars(s) {
+        if std.text.is_whitespace(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ts_validate_rfc3339_time(s: str) -> bool {
+    if !std.text.is_ascii(s) || s.len() < 9u64 {
+        return false
+    }
+    if s.byte(2u64) != ':' || s.byte(5u64) != ':' {
+        return false
+    }
+    if !ts_all_digits_range(s, 0u64, 2u64)
+        || !ts_all_digits_range(s, 3u64, 5u64)
+        || !ts_all_digits_range(s, 6u64, 8u64)
+    {
+        return false
+    }
+    let hh = ts_parse_2digits(s, 0u64)
+    let mm = ts_parse_2digits(s, 3u64)
+    let ss = ts_parse_2digits(s, 6u64)
+    if hh > 23u64 || mm > 59u64 || ss > 60u64 {
+        return false
+    }
+    let rest = s[8u64..s.len()].clone()
+    if kiro_core.strip_prefix(rest.clone(), ".") is .Some(after_dot) {
+        let frac_len: u64 = 0u64
+        while frac_len < after_dot.len() && kiro_core.is_ascii_digit(after_dot.byte(frac_len)) {
+            frac_len += 1u64
+        }
+        if frac_len == 0u64 {
+            return false
+        }
+        rest = after_dot[frac_len..after_dot.len()].clone()
+    }
+    if rest == "Z" || rest == "z" {
+        return true
+    }
+    if rest.len() == 6u64 {
+        let sign = rest.byte(0u64)
+        let sign_ok = sign == '+' || sign == '-'
+        let digits_ok = rest.byte(3u64) == ':'
+            && ts_all_digits_range(rest, 1u64, 3u64)
+            && ts_all_digits_range(rest, 4u64, 6u64)
+        if sign_ok && digits_ok {
+            let oh = ts_parse_2digits(rest, 1u64)
+            let om = ts_parse_2digits(rest, 4u64)
+            return oh <= 23u64 && om <= 59u64
+        }
+    }
+    false
+}
+
+priv fn ts_validate_uuid(s: str) -> bool {
+    if !std.text.is_ascii(s) {
+        return false
+    }
+    let body = s.clone()
+    let lower = kiro_core.to_ascii_lower(body.clone())
+    if kiro_core.strip_prefix(lower, "urn:uuid:") is .Some(_) {
+        body = body[9u64..body.len()].clone()
+    } else if body.len() >= 2u64 && body.byte(0u64) == '{' && body.byte(body.len() - 1u64) == '}' {
+        body = body[1u64..(body.len() - 1u64)].clone()
+    }
+    if body.len() == 32u64 {
+        for i in 0u64..32u64 {
+            if !kiro_core.is_ascii_hexdigit(body.byte(i)) {
+                return false
+            }
+        }
+        return true
+    }
+    if body.len() == 36u64 {
+        for i in 0u64..36u64 {
+            let b = body.byte(i)
+            if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+                if b != '-' { return false }
+            } else if !kiro_core.is_ascii_hexdigit(b) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn ts_validate_format(fmt: str, s: str) -> bool {
+    if fmt == "date" {
+        if !std.text.is_ascii(s) || s.len() != 10u64 {
+            return false
+        }
+        if s.byte(4u64) != '-' || s.byte(7u64) != '-' {
+            return false
+        }
+        if !ts_all_digits_range(s, 0u64, 4u64)
+            || !ts_all_digits_range(s, 5u64, 7u64)
+            || !ts_all_digits_range(s, 8u64, 10u64)
+        {
+            return false
+        }
+        let mm = ts_parse_2digits(s, 5u64)
+        let dd = ts_parse_2digits(s, 8u64)
+        return mm >= 1u64 && mm <= 12u64 && dd >= 1u64 && dd <= 31u64
+    }
+    if fmt == "time" {
+        return ts_validate_rfc3339_time(s)
+    }
+    if fmt == "date-time" {
+        if !std.text.is_ascii(s) || s.len() < 20u64 {
+            return false
+        }
+        let sep = s.byte(10u64)
+        if sep != 'T' && sep != 't' {
+            return false
+        }
+        let date_part = s[0u64..10u64].clone()
+        let time_part = s[11u64..s.len()].clone()
+        return ts_validate_format("date", date_part) && ts_validate_rfc3339_time(time_part)
+    }
+    if fmt == "duration" {
+        if !std.text.is_ascii(s) || s.len() < 2u64 || s.byte(0u64) != 'P' {
+            return false
+        }
+        for i in 1u64..s.len() {
+            let c = s.byte(i)
+            let ok = kiro_core.is_ascii_digit(c)
+                || c == 'Y'
+                || c == 'M'
+                || c == 'W'
+                || c == 'D'
+                || c == 'T'
+                || c == 'H'
+                || c == 'S'
+                || c == '.'
+            if !ok {
+                return false
+            }
+        }
+        return true
+    }
+    if fmt == "email" {
+        let (local, domain) = match kiro_core.str_split_once_byte(s, '@') {
+            .Some(pair) => pair,
+            .None => return false,
+        }
+        return !local.is_empty()
+            && !ts_has_whitespace(local)
+            && !ts_has_whitespace(domain)
+            && kiro_core.str_contains(domain, ".")
+            && !str_starts_with(domain, ".")
+            && !str_ends_with(domain, ".")
+    }
+    if fmt == "hostname" {
+        if !std.text.is_ascii(s) || s.is_empty() || s.len() > 253u64 {
+            return false
+        }
+        let labels = kiro_core.str_split_byte(s, '.')
+        for i in 0u64..labels.len() {
+            let label = labels[i].clone()
+            if label.is_empty() || label.len() > 63u64 {
+                return false
+            }
+            if label.byte(0u64) == '-' || label.byte(label.len() - 1u64) == '-' {
+                return false
+            }
+            for j in 0u64..label.len() {
+                let c = label.byte(j)
+                if !kiro_core.is_ascii_alnum(c) && c != '-' {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if fmt == "uri" {
+        let (scheme, rest) = match kiro_core.str_split_once_byte(s, ':') {
+            .Some(pair) => pair,
+            .None => return false,
+        }
+        if rest.is_empty() || ts_has_whitespace(s) || !std.text.is_ascii(scheme) || scheme.is_empty() {
+            return false
+        }
+        let first = scheme.byte(0u64)
+        if !kiro_core.is_ascii_lower(first) && !kiro_core.is_ascii_upper(first) {
+            return false
+        }
+        for i in 0u64..scheme.len() {
+            let c = scheme.byte(i)
+            if !kiro_core.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' {
+                return false
+            }
+        }
+        return true
+    }
+    if fmt == "uuid" {
+        return ts_validate_uuid(s)
+    }
+    if fmt == "ipv4" {
+        return try { let _ = std.sys.Ipv4Addr.parse(s)?; true } catch { std.Malformed { .. } => false }
+    }
+    if fmt == "ipv6" {
+        return try { let _ = std.sys.Ipv6Addr.parse(s)?; true } catch { std.Malformed { .. } => false }
+    }
+    true
+}
+
+// =======================================================================================
+// Bounded O(N*M) Thompson NFA Regex Engine for Layer 4 `pattern` Validation
+// =======================================================================================
+
+@derive(Copy, std.Eq, std.Show)
+priv struct TsCharRange {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+priv enum TsRxMatcher {
+    Any,
+    Lit(u32),
+    Class { negated: bool, ranges: Vec<TsCharRange> },
+}
+
+priv enum TsRxNode {
+    Empty,
+    Atom(u64),
+    AnchorStart,
+    AnchorEnd,
+    Concat(Vec<u64>),
+    Alt(Vec<u64>),
+    Repeat { child: u64, min: u64, max: Option<u64> },
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum TsRxInst {
+    Match,
+    Char(u64),
+    AnchorStart,
+    AnchorEnd,
+    Jump(u64),
+    Split(u64, u64),
+}
+
+priv struct TsRxParser {
+    pub chars: Vec<u32>,
+    pub pos: u64,
+    pub nodes: Vec<TsRxNode>,
+    pub matchers: Vec<TsRxMatcher>,
+}
+
+priv fn ts_str_to_scalars(s: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = s.byte(i).to_u32()
+        if b0 < 0x80u32 {
+            out.push(b0)
+            i += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let b1 = s.byte(i + 1u64).to_u32()
+            out.push(((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32))
+            i += 2u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let b1 = s.byte(i + 1u64).to_u32()
+            let b2 = s.byte(i + 2u64).to_u32()
+            out.push(((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32))
+            i += 3u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            let b1 = s.byte(i + 1u64).to_u32()
+            let b2 = s.byte(i + 2u64).to_u32()
+            let b3 = s.byte(i + 3u64).to_u32()
+            out.push(((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32))
+            i += 4u64
+        } else {
+            out.push(0xFFFDu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn ts_rx_push_node(mut p: TsRxParser, move node: TsRxNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn ts_rx_push_atom(mut p: TsRxParser, move matcher: TsRxMatcher) -> u64 {
+    let mid = p.matchers.len()
+    p.matchers.push(move matcher)
+    ts_rx_push_node(mut p, TsRxNode.Atom(mid))
+}
+
+priv fn ts_rx_push_digit_ranges(mut ranges: Vec<TsCharRange>) {
+    ranges.push(TsCharRange { lo: '0', hi: '9' })
+}
+
+priv fn ts_rx_push_word_ranges(mut ranges: Vec<TsCharRange>) {
+    ranges.push(TsCharRange { lo: '0', hi: '9' })
+    ranges.push(TsCharRange { lo: 'A', hi: 'Z' })
+    ranges.push(TsCharRange { lo: 'a', hi: 'z' })
+    ranges.push(TsCharRange { lo: '_', hi: '_' })
+}
+
+priv fn ts_rx_push_space_ranges(mut ranges: Vec<TsCharRange>) {
+    ranges.push(TsCharRange { lo: ' ', hi: ' ' })
+    ranges.push(TsCharRange { lo: 0x09u32, hi: 0x0du32 })
+}
+
+priv fn ts_rx_parse_escape_outside(mut p: TsRxParser) -> Result<TsRxMatcher, str> {
+    if p.pos >= p.chars.len() {
+        return Result.Err("trailing backslash")
+    }
+    let ch = p.chars[p.pos]
+    p.pos += 1u64
+    if ch == 'd' {
+        let r = Vec.new<TsCharRange>()
+        ts_rx_push_digit_ranges(mut r)
+        return Result.Ok(TsRxMatcher.Class { negated: false, ranges: r })
+    }
+    if ch == 'D' {
+        let r = Vec.new<TsCharRange>()
+        ts_rx_push_digit_ranges(mut r)
+        return Result.Ok(TsRxMatcher.Class { negated: true, ranges: r })
+    }
+    if ch == 'w' {
+        let r = Vec.new<TsCharRange>()
+        ts_rx_push_word_ranges(mut r)
+        return Result.Ok(TsRxMatcher.Class { negated: false, ranges: r })
+    }
+    if ch == 'W' {
+        let r = Vec.new<TsCharRange>()
+        ts_rx_push_word_ranges(mut r)
+        return Result.Ok(TsRxMatcher.Class { negated: true, ranges: r })
+    }
+    if ch == 's' {
+        let r = Vec.new<TsCharRange>()
+        ts_rx_push_space_ranges(mut r)
+        return Result.Ok(TsRxMatcher.Class { negated: false, ranges: r })
+    }
+    if ch == 'S' {
+        let r = Vec.new<TsCharRange>()
+        ts_rx_push_space_ranges(mut r)
+        return Result.Ok(TsRxMatcher.Class { negated: true, ranges: r })
+    }
+    if ch == 'n' { return Result.Ok(TsRxMatcher.Lit('\n')) }
+    if ch == 'r' { return Result.Ok(TsRxMatcher.Lit('\r')) }
+    if ch == 't' { return Result.Ok(TsRxMatcher.Lit('\t')) }
+    Result.Ok(TsRxMatcher.Lit(ch))
+}
+
+priv fn ts_rx_parse_class_char(mut p: TsRxParser) -> Result<(u32, bool), str> {
+    if p.pos >= p.chars.len() {
+        return Result.Err("unclosed character class")
+    }
+    let ch = p.chars[p.pos]
+    p.pos += 1u64
+    if ch == '\\' {
+        if p.pos >= p.chars.len() {
+            return Result.Err("trailing backslash in character class")
+        }
+        let esc = p.chars[p.pos]
+        p.pos += 1u64
+        if esc == 'n' { return Result.Ok(('\n', false)) }
+        if esc == 'r' { return Result.Ok(('\r', false)) }
+        if esc == 't' { return Result.Ok(('\t', false)) }
+        if esc == 'd' || esc == 'w' || esc == 's' {
+            return Result.Ok((esc, true))
+        }
+        return Result.Ok((esc, false))
+    }
+    Result.Ok((ch, false))
+}
+
+priv fn ts_rx_parse_class(mut p: TsRxParser) -> Result<TsRxMatcher, str> {
+    let negated = false
+    if p.pos < p.chars.len() && p.chars[p.pos] == '^' {
+        negated = true
+        p.pos += 1u64
+    }
+    let ranges = Vec.new<TsCharRange>()
+    let first = true
+    while p.pos < p.chars.len() {
+        if !first && p.chars[p.pos] == ']' {
+            p.pos += 1u64
+            return Result.Ok(TsRxMatcher.Class { negated, ranges })
+        }
+        first = false
+        let (ch, is_shorthand) = match ts_rx_parse_class_char(mut p) {
+            .Ok(pair) => pair,
+            .Err(e) => return Result.Err(e),
+        }
+        if is_shorthand {
+            if ch == 'd' { ts_rx_push_digit_ranges(mut ranges) }
+            else if ch == 'w' { ts_rx_push_word_ranges(mut ranges) }
+            else if ch == 's' { ts_rx_push_space_ranges(mut ranges) }
+            continue
+        }
+        if p.pos + 1u64 < p.chars.len() && p.chars[p.pos] == '-' && p.chars[p.pos + 1u64] != ']' {
+            p.pos += 1u64
+            let (hi, hi_short) = match ts_rx_parse_class_char(mut p) {
+                .Ok(pair) => pair,
+                .Err(e) => return Result.Err(e),
+            }
+            if hi_short || ch > hi {
+                return Result.Err("invalid character class range")
+            }
+            ranges.push(TsCharRange { lo: ch, hi })
+        } else {
+            ranges.push(TsCharRange { lo: ch, hi: ch })
+        }
+    }
+    Result.Err("unclosed character class")
+}
+
+priv fn ts_rx_parse_uint(mut p: TsRxParser) -> Option<u64> {
+    let start = p.pos
+    let acc: u64 = 0u64
+    while p.pos < p.chars.len() {
+        let ch = p.chars[p.pos]
+        if ch < '0' || ch > '9' {
+            break
+        }
+        let d = (ch - '0').to_u64()
+        if acc > 10_000u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        p.pos += 1u64
+    }
+    if p.pos == start { .None } else { .Some(acc) }
+}
+
+priv fn ts_rx_parse_brace_quantifier(mut p: TsRxParser) -> Result<(u64, Option<u64>), str> {
+    // Assumes `p.chars[p.pos] == '{'`.
+    p.pos += 1u64
+    let min_val = match ts_rx_parse_uint(mut p) {
+        .Some(v) => v,
+        .None => return Result.Err("invalid repetition min"),
+    }
+    if min_val > TS_MAX_REGEX_REPEAT {
+        return Result.Err("repetition count exceeds limit")
+    }
+    if p.pos >= p.chars.len() {
+        return Result.Err("unclosed repetition quantifier")
+    }
+    if p.chars[p.pos] == '}' {
+        p.pos += 1u64
+        return Result.Ok((min_val, .Some(min_val)))
+    }
+    if p.chars[p.pos] != ',' {
+        return Result.Err("invalid repetition syntax")
+    }
+    p.pos += 1u64
+    if p.pos < p.chars.len() && p.chars[p.pos] == '}' {
+        p.pos += 1u64
+        return Result.Ok((min_val, .None))
+    }
+    let max_val = match ts_rx_parse_uint(mut p) {
+        .Some(v) => v,
+        .None => return Result.Err("invalid repetition max"),
+    }
+    if max_val < min_val || max_val > TS_MAX_REGEX_REPEAT {
+        return Result.Err("invalid repetition bounds")
+    }
+    if p.pos >= p.chars.len() || p.chars[p.pos] != '}' {
+        return Result.Err("unclosed repetition quantifier")
+    }
+    p.pos += 1u64
+    Result.Ok((min_val, .Some(max_val)))
+}
+
+priv fn ts_rx_parse_atom(mut p: TsRxParser, depth: u64) -> Result<u64, str> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Result.Err("regex nesting too deep")
+    }
+    if p.pos >= p.chars.len() {
+        return Result.Err("unexpected end of regex")
+    }
+    let ch = p.chars[p.pos]
+    if ch == '(' {
+        p.pos += 1u64
+        // Support non-capturing `(?:...)`
+        if p.pos + 1u64 < p.chars.len() && p.chars[p.pos] == '?' && p.chars[p.pos + 1u64] == ':' {
+            p.pos += 2u64
+        }
+        let inner = match ts_rx_parse_alt(mut p, depth + 1u64) {
+            .Ok(id) => id,
+            .Err(e) => return Result.Err(e),
+        }
+        if p.pos >= p.chars.len() || p.chars[p.pos] != ')' {
+            return Result.Err("unclosed group")
+        }
+        p.pos += 1u64
+        return Result.Ok(inner)
+    }
+    if ch == '[' {
+        p.pos += 1u64
+        let cls = match ts_rx_parse_class(mut p) {
+            .Ok(m) => m,
+            .Err(e) => return Result.Err(e),
+        }
+        return Result.Ok(ts_rx_push_atom(mut p, move cls))
+    }
+    if ch == '^' {
+        p.pos += 1u64
+        return Result.Ok(ts_rx_push_node(mut p, TsRxNode.AnchorStart))
+    }
+    if ch == '$' {
+        p.pos += 1u64
+        return Result.Ok(ts_rx_push_node(mut p, TsRxNode.AnchorEnd))
+    }
+    if ch == '.' {
+        p.pos += 1u64
+        return Result.Ok(ts_rx_push_atom(mut p, TsRxMatcher.Any))
+    }
+    if ch == '\\' {
+        p.pos += 1u64
+        let m = match ts_rx_parse_escape_outside(mut p) {
+            .Ok(x) => x,
+            .Err(e) => return Result.Err(e),
+        }
+        return Result.Ok(ts_rx_push_atom(mut p, move m))
+    }
+    if ch == '*' || ch == '+' || ch == '?' || ch == ')' || ch == '|' {
+        return Result.Err("unexpected metacharacter")
+    }
+    p.pos += 1u64
+    Result.Ok(ts_rx_push_atom(mut p, TsRxMatcher.Lit(ch)))
+}
+
+priv fn ts_rx_parse_concat(mut p: TsRxParser, depth: u64) -> Result<u64, str> {
+    let items = Vec.new<u64>()
+    while p.pos < p.chars.len() {
+        let ch = p.chars[p.pos]
+        if ch == '|' || ch == ')' {
+            break
+        }
+        let atom = match ts_rx_parse_atom(mut p, depth) {
+            .Ok(id) => id,
+            .Err(e) => return Result.Err(e),
+        }
+        // Optional single quantifier (`*`, `+`, `?`, `{m,n}`) + optional lazy `?`
+        if p.pos < p.chars.len() {
+            let q = p.chars[p.pos]
+            if q == '*' {
+                p.pos += 1u64
+                if p.pos < p.chars.len() && p.chars[p.pos] == '?' { p.pos += 1u64 }
+                atom = ts_rx_push_node(mut p, TsRxNode.Repeat { child: atom, min: 0u64, max: .None })
+            } else if q == '+' {
+                p.pos += 1u64
+                if p.pos < p.chars.len() && p.chars[p.pos] == '?' { p.pos += 1u64 }
+                atom = ts_rx_push_node(mut p, TsRxNode.Repeat { child: atom, min: 1u64, max: .None })
+            } else if q == '?' {
+                p.pos += 1u64
+                if p.pos < p.chars.len() && p.chars[p.pos] == '?' { p.pos += 1u64 }
+                atom = ts_rx_push_node(mut p, TsRxNode.Repeat { child: atom, min: 0u64, max: .Some(1u64) })
+            } else if q == '{' {
+                let (min_v, max_v) = match ts_rx_parse_brace_quantifier(mut p) {
+                    .Ok(bounds) => bounds,
+                    .Err(e) => return Result.Err(e),
+                }
+                if p.pos < p.chars.len() && p.chars[p.pos] == '?' { p.pos += 1u64 }
+                atom = ts_rx_push_node(mut p, TsRxNode.Repeat { child: atom, min: min_v, max: max_v })
+            }
+        }
+        items.push(atom)
+    }
+    if items.is_empty() {
+        Result.Ok(ts_rx_push_node(mut p, TsRxNode.Empty))
+    } else if items.len() == 1u64 {
+        Result.Ok(items[0u64])
+    } else {
+        Result.Ok(ts_rx_push_node(mut p, TsRxNode.Concat(move items)))
+    }
+}
+
+priv fn ts_rx_parse_alt(mut p: TsRxParser, depth: u64) -> Result<u64, str> {
+    let first = match ts_rx_parse_concat(mut p, depth) {
+        .Ok(id) => id,
+        .Err(e) => return Result.Err(e),
+    }
+    let branches = Vec.new<u64>()
+    branches.push(first)
+    while p.pos < p.chars.len() && p.chars[p.pos] == '|' {
+        p.pos += 1u64
+        let next_b = match ts_rx_parse_concat(mut p, depth) {
+            .Ok(id) => id,
+            .Err(e) => return Result.Err(e),
+        }
+        branches.push(next_b)
+    }
+    if branches.len() == 1u64 {
+        Result.Ok(branches[0u64])
+    } else {
+        Result.Ok(ts_rx_push_node(mut p, TsRxNode.Alt(move branches)))
+    }
+}
+
+priv fn ts_rx_emit(
+    nodes: [TsRxNode],
+    id: u64,
+    mut prog: Vec<TsRxInst>,
+) -> Result<(), str> {
+    if prog.len() > TS_MAX_REGEX_STATES {
+        return Result.Err("regex compiled size exceeded limit")
+    }
+    match nodes[id] {
+        .Empty => Result.Ok(()),
+        .Atom(mid) => {
+            prog.push(TsRxInst.Char(mid))
+            Result.Ok(())
+        },
+        .AnchorStart => {
+            prog.push(TsRxInst.AnchorStart)
+            Result.Ok(())
+        },
+        .AnchorEnd => {
+            prog.push(TsRxInst.AnchorEnd)
+            Result.Ok(())
+        },
+        .Concat(items) => {
+            for i in 0u64..items.len() {
+                match ts_rx_emit(nodes, items[i], mut prog) {
+                    .Ok(()) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+            }
+            Result.Ok(())
+        },
+        .Alt(branches) => {
+            if branches.is_empty() {
+                return Result.Ok(())
+            }
+            if branches.len() == 1u64 {
+                return ts_rx_emit(nodes, branches[0u64], mut prog)
+            }
+            let jmp_sites = Vec.with_capacity<u64>(branches.len())
+            for i in 0u64..branches.len() {
+                let is_last = i + 1u64 == branches.len()
+                if is_last {
+                    match ts_rx_emit(nodes, branches[i], mut prog) {
+                        .Ok(()) => {},
+                        .Err(e) => return Result.Err(e),
+                    }
+                } else {
+                    let sp_idx = prog.len()
+                    prog.push(TsRxInst.Split(0u64, 0u64))
+                    let lhs_start = prog.len()
+                    match ts_rx_emit(nodes, branches[i], mut prog) {
+                        .Ok(()) => {},
+                        .Err(e) => return Result.Err(e),
+                    }
+                    let jmp_idx = prog.len()
+                    prog.push(TsRxInst.Jump(0u64))
+                    jmp_sites.push(jmp_idx)
+                    let rhs_start = prog.len()
+                    prog.set(sp_idx, TsRxInst.Split(lhs_start, rhs_start)) ?? ()
+                }
+            }
+            let end_pc = prog.len()
+            for j in 0u64..jmp_sites.len() {
+                prog.set(jmp_sites[j], TsRxInst.Jump(end_pc)) ?? ()
+            }
+            Result.Ok(())
+        },
+        .Repeat { child, min, max } => {
+            for _ in 0u64..min {
+                match ts_rx_emit(nodes, child, mut prog) {
+                    .Ok(()) => {},
+                    .Err(e) => return Result.Err(e),
+                }
+            }
+            match max {
+                .Some(mx) => {
+                    let rem = mx - min
+                    for _ in 0u64..rem {
+                        let sp_idx = prog.len()
+                        prog.push(TsRxInst.Split(0u64, 0u64))
+                        let body_start = prog.len()
+                        match ts_rx_emit(nodes, child, mut prog) {
+                            .Ok(()) => {},
+                            .Err(e) => return Result.Err(e),
+                        }
+                        let after = prog.len()
+                        prog.set(sp_idx, TsRxInst.Split(body_start, after)) ?? ()
+                    }
+                    Result.Ok(())
+                },
+                .None => {
+                    let sp_idx = prog.len()
+                    prog.push(TsRxInst.Split(0u64, 0u64))
+                    let body_start = prog.len()
+                    match ts_rx_emit(nodes, child, mut prog) {
+                        .Ok(()) => {},
+                        .Err(e) => return Result.Err(e),
+                    }
+                    prog.push(TsRxInst.Jump(sp_idx))
+                    let after = prog.len()
+                    prog.set(sp_idx, TsRxInst.Split(body_start, after)) ?? ()
+                    Result.Ok(())
+                },
+            }
+        },
+    }
+}
+
+priv fn ts_rx_match_char(m: TsRxMatcher, ch: u32) -> bool {
+    match m {
+        .Any => ch != '\n',
+        .Lit(expected) => ch == expected,
+        .Class { negated, ranges } => {
+            let hit = false
+            for i in 0u64..ranges.len() {
+                let r = ranges[i]
+                if ch >= r.lo && ch <= r.hi {
+                    hit = true
+                    break
+                }
+            }
+            if negated { !hit } else { hit }
+        },
+    }
+}
+
+priv fn ts_rx_add_state(
+    prog: [TsRxInst],
+    start_pc: u64,
+    pos: u64,
+    text_len: u64,
+    mut list: Vec<u64>,
+    mut visited: Vec<u64>,
+    gen: u64,
+) {
+    let stack = Vec.new<u64>()
+    stack.push(start_pc)
+    while !stack.is_empty() {
+        let last_i = stack.len() - 1u64
+        let pc = stack[last_i]
+        stack.truncate(last_i)
+        if pc >= prog.len() || visited[pc] == gen {
+            continue
+        }
+        visited.set(pc, gen) ?? ()
+        match prog[pc] {
+            .Jump(target) => stack.push(target),
+            .Split(a, b) => {
+                stack.push(b)
+                stack.push(a)
+            },
+            .AnchorStart => {
+                if pos == 0u64 {
+                    stack.push(pc + 1u64)
+                }
+            },
+            .AnchorEnd => {
+                if pos == text_len {
+                    stack.push(pc + 1u64)
+                }
+            },
+            _ => list.push(pc),
+        }
+    }
+}
+
+priv fn ts_regex_is_match(pattern: str, text: str) -> Result<bool, str> {
+    let parser = TsRxParser {
+        chars: ts_str_to_scalars(pattern),
+        pos: 0u64,
+        nodes: Vec.new<TsRxNode>(),
+        matchers: Vec.new<TsRxMatcher>(),
+    }
+    let root_id = match ts_rx_parse_alt(mut parser, 0u64) {
+        .Ok(id) => id,
+        .Err(e) => return Result.Err(e),
+    }
+    if parser.pos != parser.chars.len() {
+        return Result.Err("unmatched closing parenthesis")
+    }
+    let prog = Vec.new<TsRxInst>()
+    match ts_rx_emit(parser.nodes.view_of(), root_id, mut prog) {
+        .Ok(()) => {},
+        .Err(e) => return Result.Err(e),
+    }
+    prog.push(TsRxInst.Match)
+
+    let chars = ts_str_to_scalars(text)
+    let n = chars.len()
+    let gen: u64 = 1u64
+    let cur = Vec.new<u64>()
+    let next = Vec.new<u64>()
+    let visited = Vec.with_capacity<u64>(prog.len())
+    for _ in 0u64..prog.len() {
+        visited.push(0u64)
+    }
+
+    let prog_view = prog.view_of()
+    let matchers_view = parser.matchers.view_of()
+    for pos in 0u64..(n + 1u64) {
+        ts_rx_add_state(prog_view, 0u64, pos, n, mut cur, mut visited, gen)
+        for si in 0u64..cur.len() {
+            if prog_view[cur[si]] is .Match {
+                return Result.Ok(true)
+            }
+        }
+        if pos == n {
+            break
+        }
+        gen += 1u64
+        next.clear()
+        let ch = chars[pos]
+        for si in 0u64..cur.len() {
+            let pc = cur[si]
+            if prog_view[pc] is .Char(mid) {
+                if ts_rx_match_char(matchers_view[mid], ch) {
+                    ts_rx_add_state(prog_view, pc + 1u64, pos + 1u64, n, mut next, mut visited, gen)
+                }
+            }
+        }
+        cur = move next
+        next = Vec.new<u64>()
+    }
+    Result.Ok(false)
+}

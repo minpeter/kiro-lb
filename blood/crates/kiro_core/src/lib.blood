@@ -1,0 +1,489 @@
+/// Shared core domain primitives for kiro-lb: time, ASCII text, JSON helpers,
+/// configuration, error classification, Kiro CLI 3.6.2 identity, model resolution,
+/// token counting, payload guard, prompt filtering, native thinking, and calibration.
+namespace kiro_core
+
+/// Current UTC wall-clock time in whole seconds since Unix epoch.
+pub fn now_i64() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+/// Current UTC wall-clock time in milliseconds since Unix epoch.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+/// Current UTC wall-clock time in fractional seconds since Unix epoch.
+pub fn now_f64() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+}
+
+/// Monotonic elapsed nanoseconds.
+pub fn mono_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+/// Lowercases ASCII bytes of `s`.
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+/// Uppercases ASCII bytes of `s`.
+pub fn to_ascii_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+/// ASCII case-insensitive equality.
+pub fn eq_ascii_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let n = a.len()
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca >= 'A' && ca <= 'Z' { ca = ca + 32u8 }
+        if cb >= 'A' && cb <= 'Z' { cb = cb + 32u8 }
+        if ca != cb { return false }
+    }
+    true
+}
+
+/// Strips `prefix` from `s` if present.
+pub fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    if s.len() < prefix.len() { return .None }
+    for i in 0u64..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return .None }
+    }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+/// Strips `suffix` from `s` if present.
+pub fn strip_suffix(s: str, suffix: str) -> Option<str> {
+    if s.len() < suffix.len() { return .None }
+    let start = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if s.byte(start + i) != suffix.byte(i) { return .None }
+    }
+    .Some(s[0u64..start].clone())
+}
+
+/// Finds first byte offset of `needle` inside `hay` starting at `from`, or `.None`.
+pub fn find_substr(hay: str, needle: str, from: u64 = 0u64) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 { return if from <= hn { .Some(from) } else { .None } }
+    if from + nn > hn { return .None }
+    let last = hn - nn
+    let first = needle.byte(0u64)
+    let i = from
+    while i <= last {
+        if hay.byte(i) == first {
+            let matched = true
+            for j in 1u64..nn {
+                if hay.byte(i + j) != needle.byte(j) {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Checks if `hay` contains `needle`.
+pub fn str_contains(hay: str, needle: str) -> bool {
+    find_substr(hay, needle, 0u64) is .Some(_)
+}
+
+/// Checks if `hay` contains `needle` ASCII case-insensitively.
+pub fn str_contains_ci(hay: str, needle: str) -> bool {
+    str_contains(to_ascii_lower(hay), to_ascii_lower(needle))
+}
+
+/// Trims leading and trailing ASCII whitespace.
+pub fn str_trim(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    while lo < n && is_ascii_ws(s.byte(lo)) { lo += 1u64 }
+    let hi: u64 = n
+    while hi > lo && is_ascii_ws(s.byte(hi - 1u64)) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+/// Splits `s` on single ASCII byte delimiter `sep`.
+pub fn str_split_byte(s: str, sep: u8) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+/// Splits `s` once on single ASCII byte delimiter `sep`.
+pub fn str_split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == sep {
+            return .Some((s[0u64..i].clone(), s[(i + 1u64)..n].clone()))
+        }
+    }
+    .None
+}
+
+/// Replaces all non-overlapping occurrences of `from` with `to` in `s`.
+pub fn str_replace_all(s: str, from: str, to: str) -> str {
+    if from.is_empty() { return s.clone() }
+    let out = std.text.with_capacity(s.len())
+    let pos: u64 = 0u64
+    loop {
+        match find_substr(s, from, pos) {
+            .Some(idx) => {
+                out.push(s[pos..idx])
+                out.push(to)
+                pos = idx + from.len()
+            },
+            .None => {
+                out.push(s[pos..s.len()])
+                break
+            },
+        }
+    }
+    out
+}
+
+/// Joins string slices with `sep`.
+pub fn str_join(items: [str], sep: str) -> str {
+    let out = std.text.with_capacity(64u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(items[i])
+    }
+    out
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+pub fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_lower(b) || is_ascii_upper(b)
+}
+
+pub fn is_ascii_hexdigit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Parses an integer `i64` from trimmed decimal text (allows leading zeros and optional `+`/`-`).
+pub fn parse_i64(s: str) -> Option<i64> {
+    let t = str_trim(s)
+    if t.is_empty() { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    let first = t.byte(0u64)
+    if first == '-' {
+        neg = true
+        i = 1u64
+    } else if first == '+' {
+        i = 1u64
+    }
+    if i >= t.len() { return .None }
+    let acc: u64 = 0u64
+    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (limit - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if acc == 9_223_372_036_854_775_808u64 {
+            .Some(-9_223_372_036_854_775_807i64 - 1i64)
+        } else {
+            .Some(0i64 - acc.to_i64())
+        }
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+/// Parses an unsigned integer `u64` from trimmed decimal text (allows leading zeros and optional `+`).
+pub fn parse_u64(s: str) -> Option<u64> {
+    let t = str_trim(s)
+    if t.is_empty() { return .None }
+    let i: u64 = if t.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    if i >= t.len() { return .None }
+    let acc: u64 = 0u64
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (max_u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Parses an `f64` from trimmed decimal text (normalizes leading zeros and optional `+` before JSON decode).
+pub fn parse_f64(s: str) -> Option<f64> {
+    let t = str_trim(s)
+    if t.is_empty() { return .None }
+    let neg = false
+    let start: u64 = 0u64
+    let first = t.byte(0u64)
+    if first == '-' {
+        neg = true
+        start = 1u64
+    } else if first == '+' {
+        start = 1u64
+    }
+    if start >= t.len() { return .None }
+    let i = start
+    while i + 1u64 < t.len() && t.byte(i) == '0' && is_ascii_digit(t.byte(i + 1u64)) {
+        i += 1u64
+    }
+    let body = t[i..t.len()].clone()
+    let norm = if neg { "-$body" } else { body }
+    try { .Some(std.json.decode<f64>(norm)?) } catch { _ => .None }
+}
+
+// ----- JSON Value convenience helpers ---------------------------------------------------
+
+pub fn json_null() -> std.json.Value { std.json.Value.Null }
+pub fn json_bool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+pub fn json_str(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+pub fn json_i64(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+pub fn json_u64(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+pub fn json_f64(n: f64) -> std.json.Value { std.json.Value.from_f64(n) }
+
+pub fn json_empty_obj() -> std.json.Value {
+    std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+pub fn json_empty_list() -> std.json.Value {
+    std.json.Value.List { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for item in move items {
+        b.push(move item)
+    }
+    std.json.Value.List { items: b }
+}
+
+/// Sets or updates `(key, value)` on a JSON object in place.
+pub fn json_obj_set(mut obj: std.json.Value, key: str, move val: std.json.Value) {
+    let next = match obj {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let nk = std.buf.new<str>()
+            let nv = std.buf.new<std.json.Value>()
+            let found = false
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                if k == key {
+                    nk.push(move k)
+                    nv.push(val.clone())
+                    found = true
+                } else {
+                    nk.push(move k)
+                    nv.push(values.get(i).clone())
+                }
+            }
+            if !found {
+                nk.push(key.clone())
+                nv.push(move val)
+            }
+            std.json.Value.Object { keys: nk, values: nv }
+        },
+        _ => {
+            let nk = std.buf.new<str>()
+            let nv = std.buf.new<std.json.Value>()
+            nk.push(key.clone())
+            nv.push(move val)
+            std.json.Value.Object { keys: nk, values: nv }
+        },
+    }
+    obj = move next
+}
+
+/// Removes all entries matching `key` from a JSON object.
+pub fn json_obj_remove(mut obj: std.json.Value, key: str) {
+    let next: Option<std.json.Value> = match obj {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let nk = std.buf.new<str>()
+            let nv = std.buf.new<std.json.Value>()
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                if k != key {
+                    nk.push(move k)
+                    nv.push(values.get(i).clone())
+                }
+            }
+            .Some(std.json.Value.Object { keys: nk, values: nv })
+        },
+        _ => .None,
+    }
+    if move next is .Some(v) {
+        obj = move v
+    }
+}
+
+/// Looks up a field in a JSON object (last key wins, matching RFC 8259 / serde_json).
+pub fn json_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let i = std.num.min<u64>(keys.len(), values.len())
+            while i > 0u64 {
+                i -= 1u64
+                if keys.get(i) == key {
+                    return .Some(values.get(i).clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn json_get_str(obj: std.json.Value, key: str) -> Option<str> {
+    match json_get(obj, key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn json_get_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match json_get(obj, key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn json_get_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match json_get(obj, key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn json_get_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    match json_get(obj, key) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+pub fn json_get_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match json_get(obj, key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn json_pointer_unescape(seg: str) -> str {
+    let n = seg.len()
+    let has_tilde = false
+    for i in 0u64..n {
+        if seg.byte(i) == '~' {
+            has_tilde = true
+            break
+        }
+    }
+    if !has_tilde { return seg.clone() }
+    let out = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < n {
+        let b = seg.byte(i)
+        if b == '~' && i + 1u64 < n {
+            let nxt = seg.byte(i + 1u64)
+            if nxt == '1' {
+                out.push('/')
+                i += 2u64
+                continue
+            }
+            if nxt == '0' {
+                out.push('~')
+                i += 2u64
+                continue
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    str.from_utf8_lossy(out.view_of())
+}
+
+/// Looks up a `/`-separated RFC 6901 JSON pointer path (e.g. `"/paths/~1v1~1models"`).
+pub fn json_pointer(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.is_empty() { return .Some(root.clone()) }
+    let trimmed = strip_prefix(path, "/") ?? path
+    let parts = str_split_byte(trimmed, '/')
+    let cur = root.clone()
+    for part in parts {
+        let key = json_pointer_unescape(part)
+        match cur {
+            .Object { .. } => {
+                match json_get(cur, key) {
+                    .Some(next) => { cur = move next },
+                    .None => return .None,
+                }
+            },
+            .List { items } => {
+                match parse_u64(key) {
+                    .Some(idx) if idx < items.len() => {
+                        let next = items.get(idx).clone()
+                        cur = move next
+                    },
+                    _ => return .None,
+                }
+            },
+            _ => return .None,
+        }
+    }
+    .Some(move cur)
+}

@@ -1,0 +1,329 @@
+/// Exact OpenAI tiktoken (`cl100k_base` & `o200k_base`) token counting with
+/// Unicode 16.0.0 `GeneralCategory::OtherLetter` script-aware CJK correction,
+/// matching `src/tokenizer.rs` (`tiktoken-rs` 0.12.1).
+///
+/// Encoding and CJK correction are picked per model family:
+/// - `gpt-`, `o1`, `o3` -> `(O200k, 1.0)`
+/// - `deepseek`, `kimi`, `qwen`, `minimax`, `glm` -> `(O200k, 1.15)`
+/// - `claude` / empty / unknown -> `(Cl100k, 1.15)`
+/// The CJK correction is strictly a property of the script and is 1.0 for Latin text.
+namespace kiro_core
+
+pub const CLAUDE_CORRECTION_FACTOR: f64 = 1.15
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TokenEncoding {
+    Cl100k,
+    O200k,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TokenProfile {
+    pub encoding: TokenEncoding,
+    pub cjk_correction: f64,
+}
+
+pub fn resolve_token_profile(model: str) -> TokenProfile {
+    let trimmed = str_trim(model)
+    if trimmed.is_empty() {
+        return TokenProfile {
+            encoding: TokenEncoding.Cl100k,
+            cjk_correction: CLAUDE_CORRECTION_FACTOR,
+        }
+    }
+    let n = to_ascii_lower(trimmed)
+    if strip_prefix(n, "gpt-") is .Some(_)
+        || strip_prefix(n, "o1") is .Some(_)
+        || strip_prefix(n, "o3") is .Some(_)
+    {
+        return TokenProfile {
+            encoding: TokenEncoding.O200k,
+            cjk_correction: 1.0,
+        }
+    }
+    if strip_prefix(n, "deepseek") is .Some(_)
+        || strip_prefix(n, "kimi") is .Some(_)
+        || strip_prefix(n, "qwen") is .Some(_)
+        || strip_prefix(n, "minimax") is .Some(_)
+        || strip_prefix(n, "glm") is .Some(_)
+    {
+        return TokenProfile {
+            encoding: TokenEncoding.O200k,
+            cjk_correction: 1.15,
+        }
+    }
+    TokenProfile {
+        encoding: TokenEncoding.Cl100k,
+        cjk_correction: CLAUDE_CORRECTION_FACTOR,
+    }
+}
+
+pub fn encoding_for_model(model: str) -> TokenEncoding {
+    resolve_token_profile(model).encoding
+}
+
+pub fn warm_up_tokenizer() -> bool needs { kiro_tiktoken.Native } {
+    kiro_tiktoken.warm_up()
+}
+
+/// Counts exact raw BPE tokens for an explicit encoding (no CJK correction).
+pub fn count_tokens_raw(text: str, enc: TokenEncoding) -> u64 needs { kiro_tiktoken.Native } {
+    if text.is_empty() { return 0u64 }
+    let enc_id = if enc == TokenEncoding.O200k {
+        kiro_tiktoken.ENC_O200K
+    } else {
+        kiro_tiktoken.ENC_CL100K
+    }
+    kiro_tiktoken.count_raw(enc_id, text)
+}
+
+/// Counts exact BPE tokens matching `src/tokenizer.rs::count_tokens(text, correct, model)`.
+pub fn count_tokens(text: str, correct: bool, model: str = "") -> u64 needs { kiro_tiktoken.Native } {
+    if text.is_empty() { return 0u64 }
+    let profile = resolve_token_profile(model)
+    let enc_id = if profile.encoding == TokenEncoding.O200k {
+        kiro_tiktoken.ENC_O200K
+    } else {
+        kiro_tiktoken.ENC_CL100K
+    }
+    if correct && profile.cjk_correction != 1.0 {
+        kiro_tiktoken.count_corrected(enc_id, text, profile.cjk_correction)
+    } else {
+        kiro_tiktoken.count_raw(enc_id, text)
+    }
+}
+
+priv fn is_falsy_json(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        .Str { value } => value.is_empty(),
+        .List { items } => items.len() == 0u64,
+        _ => false,
+    }
+}
+
+priv fn content_tokens(
+    content: std.json.Value,
+    correct: bool,
+    model: str,
+) -> u64 needs { kiro_tiktoken.Native } {
+    match content {
+        .Str { value } => count_tokens(value, correct, model),
+        .List { items } => {
+            let total: u64 = 0u64
+            for i in 0u64..items.len() {
+                let item = items.get(i).clone()
+                match item {
+                    .Object { .. } => {
+                        let ty = json_get_str(item.clone(), "type") ?? ""
+                        if ty == "text" {
+                            let txt = json_get_str(item, "text") ?? ""
+                            total += count_tokens(txt, correct, model.clone())
+                        } else if ty == "image_url" || ty == "image" {
+                            total += 100u64
+                        } else if ty == "tool_use" {
+                            let id = json_get_str(item.clone(), "id") ?? ""
+                            let name = json_get_str(item.clone(), "name") ?? ""
+                            let inp = json_get(item, "input") ?? json_empty_obj()
+                            total += count_tokens(id, correct, model.clone())
+                            total += count_tokens(name, correct, model.clone())
+                            total += count_tokens(inp.encode(), correct, model.clone())
+                        } else if ty == "tool_result" {
+                            let tid = json_get_str(item.clone(), "tool_use_id") ?? ""
+                            total += count_tokens(tid, correct, model.clone())
+                            if json_get(item.clone(), "is_error") is .Some(ev) && !ev.is_null() {
+                                let flag_str = if ev.as_bool() == .Some(true) { "True" } else { "False" }
+                                total += count_tokens(flag_str, correct, model.clone())
+                            }
+                            match json_get(item, "content") {
+                                .Some(.Str { value }) => {
+                                    total += count_tokens(value, correct, model.clone())
+                                },
+                                .Some(.List { items: blocks }) => {
+                                    for j in 0u64..blocks.len() {
+                                        let b = blocks.get(j).clone()
+                                        let bty = json_get_str(b.clone(), "type") ?? ""
+                                        if bty == "text" {
+                                            let bt = json_get_str(b, "text") ?? ""
+                                            total += count_tokens(bt, false, "")
+                                        } else if bty == "image_url" || bty == "image" {
+                                            total += 100u64
+                                        } else if !b.is_object() {
+                                            total += count_tokens(b.encode(), correct, model.clone())
+                                        }
+                                    }
+                                },
+                                .Some(.Null) | .None => {},
+                                .Some(other) => {
+                                    total += count_tokens(other.encode(), correct, model.clone())
+                                },
+                            }
+                        } else {
+                            total += count_tokens(item.encode(), false, "")
+                        }
+                    },
+                    .Str { value } => {
+                        total += count_tokens(value, correct, model.clone())
+                    },
+                    other => {
+                        total += count_tokens(other.encode(), correct, model.clone())
+                    },
+                }
+            }
+            total
+        },
+        .Null => 0u64,
+        other => count_tokens(other.encode(), correct, model),
+    }
+}
+
+/// Exact mirror of `src/tokenizer.rs::count_message_tokens`.
+pub fn count_message_tokens(
+    messages: std.json.Value,
+    correct: bool,
+    model: str,
+) -> u64 needs { kiro_tiktoken.Native } {
+    let items = match messages {
+        .List { items } => items,
+        _ => return 0u64,
+    }
+    if items.len() == 0u64 { return 0u64 }
+    let total: u64 = 0u64
+    for i in 0u64..items.len() {
+        let m = items.get(i).clone()
+        total += 4u64
+        let role = json_get_str(m.clone(), "role") ?? ""
+        total += count_tokens(role, correct, model.clone())
+        if json_get(m.clone(), "content") is .Some(c) && !is_falsy_json(c.clone()) {
+            total += content_tokens(c, correct, model.clone())
+        }
+        if json_get(m.clone(), "tool_calls") is .Some(.List { items: calls }) {
+            for j in 0u64..calls.len() {
+                let tc = calls.get(j).clone()
+                total += 4u64
+                if json_get(tc, "function") is .Some(f) {
+                    let fname = json_get_str(f.clone(), "name") ?? ""
+                    let fargs = json_get_str(f, "arguments") ?? ""
+                    total += count_tokens(fname, correct, model.clone())
+                    total += count_tokens(fargs, correct, model.clone())
+                }
+            }
+        }
+        if json_get_str(m, "tool_call_id") is .Some(id) && !id.is_empty() {
+            total += count_tokens(id, correct, model.clone())
+        }
+    }
+    total + 3u64
+}
+
+/// Exact mirror of `src/tokenizer.rs::count_tools_tokens`.
+pub fn count_tools_tokens(
+    tools: std.json.Value,
+    correct: bool,
+    model: str,
+) -> u64 needs { kiro_tiktoken.Native } {
+    let items = match tools {
+        .List { items } => items,
+        _ => return 0u64,
+    }
+    let total: u64 = 0u64
+    for i in 0u64..items.len() {
+        let tool = items.get(i).clone()
+        total += 4u64
+        let payload = if json_get_str(tool.clone(), "type") == .Some("function") {
+            match json_get(tool.clone(), "function") {
+                .Some(f) if f.is_object() => f,
+                _ => tool,
+            }
+        } else {
+            tool
+        }
+        let name = json_get_str(payload.clone(), "name") ?? ""
+        let desc = json_get_str(payload.clone(), "description") ?? ""
+        total += count_tokens(name, correct, model.clone())
+        total += count_tokens(desc, correct, model.clone())
+        let params: Option<std.json.Value> = match json_get(payload.clone(), "input_schema") {
+            .Some(v) if !v.is_null() => .Some(v),
+            _ => match json_get(payload, "parameters") {
+                .Some(v) if !v.is_null() => .Some(v),
+                _ => .None,
+            },
+        }
+        if params is .Some(p) {
+            total += count_tokens(p.encode(), correct, model.clone())
+        }
+    }
+    total
+}
+
+/// Exact mirror of `src/tokenizer.rs::count_system_tokens`.
+pub fn count_system_tokens(
+    system: std.json.Value,
+    correct: bool,
+    model: str,
+) -> u64 needs { kiro_tiktoken.Native } {
+    match system {
+        .Null => 0u64,
+        .Str { value } => count_tokens(value, correct, model),
+        .List { items: blocks } => {
+            let total: u64 = 0u64
+            for i in 0u64..blocks.len() {
+                let b = blocks.get(i).clone()
+                match b {
+                    .Object { .. } => {
+                        let txt = json_get_str(b.clone(), "text") ?? ""
+                        total += count_tokens(txt, correct, model.clone())
+                        if json_get(b, "cache_control") is .Some(cc) && !cc.is_null() {
+                            total += count_tokens(cc.encode(), false, "")
+                        }
+                    },
+                    other => {
+                        total += count_tokens(other.encode(), correct, model.clone())
+                    },
+                }
+            }
+            total
+        },
+        other => count_tokens(other.encode(), correct, model),
+    }
+}
+
+/// Exact mirror of `src/tokenizer.rs::estimate_request_tokens`.
+pub fn estimate_request_tokens(
+    messages: std.json.Value,
+    tools: std.json.Value,
+    system: std.json.Value,
+    correct: bool,
+    model: str,
+) -> u64 needs { kiro_tiktoken.Native } {
+    count_message_tokens(messages, correct, model.clone())
+        + count_tools_tokens(tools, correct, model.clone())
+        + count_system_tokens(system, correct, model)
+}
+
+test "tokenizer profile resolution and Rust parity" {
+    provide { kiro_tiktoken.Native } {
+        let p_claude = resolve_token_profile("claude-opus-5")
+        assert p_claude.encoding == TokenEncoding.Cl100k
+        assert p_claude.cjk_correction == CLAUDE_CORRECTION_FACTOR
+
+        let p_gpt = resolve_token_profile("gpt-4o")
+        assert p_gpt.encoding == TokenEncoding.O200k
+        assert p_gpt.cjk_correction == 1.0
+
+        let p_ds = resolve_token_profile("deepseek-r1")
+        assert p_ds.encoding == TokenEncoding.O200k
+        assert p_ds.cjk_correction == 1.15
+
+        // Latin text is strictly unaffected by CJK correction
+        let en = count_tokens("hello world, this is text", true, "claude-opus-5")
+        assert en == count_tokens("hello world, this is text", false, "claude-opus-5")
+        assert en == 6u64
+
+        // Korean text receives CJK correction when correct=true
+        let ko = "안녕하세요 반갑습니다 안녕하세요 반갑습니다 안녕하세요 반갑습니다"
+        assert count_tokens(ko, true, "") > count_tokens(ko, false, "")
+        // GPT profile has cjk_correction=1.0
+        assert count_tokens(ko, true, "gpt-4o") == count_tokens(ko, false, "gpt-4o")
+    }
+}

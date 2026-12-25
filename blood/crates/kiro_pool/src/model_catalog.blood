@@ -1,0 +1,500 @@
+/// Account model catalog and quota usage (`src/model_catalog.rs`).
+///
+/// Calls the Kiro management host (`https://management.{region}.kiro.dev/`) through audited
+/// OpenSSL `HttpPool` with Kiro CLI 3.6.2 headers (`management_headers`).
+namespace kiro_pool
+
+pub const MAX_MODEL_PAGES: u64 = 20u64
+
+@derive(std.Eq, std.Show)
+pub enum ManagementError {
+    Auth { error: AuthError },
+    Http { status: u16, body: str },
+    Other { message: str },
+}
+
+pub fn ManagementError.describe(e: ManagementError) -> str {
+    match e {
+        .Auth { error } => error.describe(),
+        .Http { status, body: _ } => "management host answered $status",
+        .Other { message } => message.clone(),
+    }
+}
+
+priv fn cat_region(auth: KiroAuth) -> Result<str, str> {
+    let arn = auth.profile_arn() ?? ""
+    let parts = kiro_core.str_split_byte(arn, ':')
+    if parts.len() > 2u64 && parts[2u64] == "codewhisperer" {
+        return match region_from_arn(arn) {
+            .Some(r) => .Ok(r),
+            .None => .Err("invalid profile ARN region: expected a lowercase AWS region such as us-east-1 or us-gov-west-1"),
+        }
+    }
+    let reg = auth.api_region()
+    if !kiro_core.validate_region(reg) {
+        return .Err("invalid region: $reg")
+    }
+    .Ok(reg)
+}
+
+priv fn cat_build_query_url(base: str, path: str, params: [(str, str)]) -> str {
+    let out = std.text.with_capacity(base.len() + path.len() + 128u64)
+    out.push(base)
+    if !path.is_empty() {
+        if !out.is_empty() && out.byte(out.len() - 1u64) != '/' && path.byte(0u64) != '/' {
+            out.push("/")
+        }
+        out.push(path)
+    }
+    if !params.is_empty() {
+        let has_q = kiro_core.str_contains(out, "?")
+        for i in 0u64..params.len() {
+            out.push(if i == 0u64 && !has_q { "?" } else { "&" })
+            out.push(url_encode_component(params[i].0))
+            out.push("=")
+            out.push(url_encode_component(params[i].1))
+        }
+    }
+    out
+}
+
+priv fn cat_management_post_json(
+    auth: KiroAuth,
+    http_pool: HttpPool,
+    target: str,
+    next_token: Option<str>,
+    api_label: str,
+    mgmt_override: Option<str>,
+    store: Option<Store>,
+    refresh_threshold_secs: i64,
+) -> Result<std.json.Value, ManagementError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let reg = match cat_region(auth) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ManagementError.Other { message: e }),
+    }
+    let no_proxy: Option<ProxyChain> = .None
+    let token_res = auth.access_token(http_pool, store, refresh_threshold_secs, no_proxy)
+    if move no_proxy is .Some(p) { p.release() }
+    let token = match token_res {
+        .Ok(t) => t,
+        .Err(e) => return .Err(ManagementError.Auth { error: e }),
+    }
+    let arn: Option<str> = match auth.request_profile_arn() {
+        .Some(a) => .Some(a),
+        .None => auth.profile_arn(),
+    }
+    let base: str = match mgmt_override {
+        .Some(u) if !u.is_empty() => u,
+        _ => "https://management.$reg.kiro.dev/",
+    }
+    let params = Vec.new<(str, str)>()
+    params.push(("origin", kiro_core.KIRO_ORIGIN.clone()))
+    let body = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut body, "origin", kiro_core.json_str(kiro_core.KIRO_ORIGIN))
+    if arn is .Some(a) && !a.is_empty() {
+        kiro_core.json_obj_set(mut body, "profileArn", kiro_core.json_str(a.clone()))
+        params.push(("profileArn", a))
+    }
+    if next_token is .Some(nt) && !nt.is_empty() {
+        kiro_core.json_obj_set(mut body, "nextToken", kiro_core.json_str(nt))
+    }
+    let url = cat_build_query_url(base, "", params.view_of())
+    let payload_str = body.encode()
+    let body_bytes = Vec.with_capacity<u8>(payload_str.len())
+    for i in 0u64..payload_str.len() { body_bytes.push(payload_str.byte(i)) }
+    let req = HttpRequest {
+        method: "POST",
+        url,
+        headers: kiro_core.management_headers(token, .Some(target.clone()), api_label),
+        body: move body_bytes,
+        connect_timeout_ms: 20_000i32,
+        read_timeout_ms: 20_000i32,
+        proxy_url: .None,
+    }
+    let (head, resp_bytes) = match send_request_buffered(http_pool, req, 4_194_304u64) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ManagementError.Other { message: e }),
+    }
+    if head.status < 200u16 || head.status >= 300u16 {
+        let body_str = if resp_bytes.len() <= 16_384u64 {
+            std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move resp_bytes))
+        } else {
+            ""
+        }
+        return .Err(ManagementError.Http { status: head.status, body: body_str })
+    }
+    let text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move resp_bytes))
+    try {
+        .Ok(std.json.Value.parse(text)?)
+    } catch {
+        _ => .Err(ManagementError.Other { message: "invalid JSON response" })
+    }
+}
+
+priv fn cat_management_get(
+    auth: KiroAuth,
+    http_pool: HttpPool,
+    path: str,
+    extra_query: [(str, str)],
+    api_label: str,
+    mgmt_override: Option<str>,
+    store: Option<Store>,
+    refresh_threshold_secs: i64,
+) -> Result<std.json.Value, ManagementError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let reg = match cat_region(auth) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ManagementError.Other { message: e }),
+    }
+    let no_proxy: Option<ProxyChain> = .None
+    let token_res = auth.access_token(http_pool, store, refresh_threshold_secs, no_proxy)
+    if move no_proxy is .Some(p) { p.release() }
+    let token = match token_res {
+        .Ok(t) => t,
+        .Err(e) => return .Err(ManagementError.Auth { error: e }),
+    }
+    let arn: Option<str> = match auth.request_profile_arn() {
+        .Some(a) => .Some(a),
+        .None => auth.profile_arn(),
+    }
+    let base: str = match mgmt_override {
+        .Some(u) if !u.is_empty() => u,
+        _ => "https://management.$reg.kiro.dev/",
+    }
+    let params = Vec.new<(str, str)>()
+    params.push(("origin", kiro_core.KIRO_ORIGIN.clone()))
+    if arn is .Some(a) && !a.is_empty() {
+        params.push(("profileArn", a))
+    }
+    for i in 0u64..extra_query.len() {
+        params.push((extra_query[i].0.clone(), extra_query[i].1.clone()))
+    }
+    let url = cat_build_query_url(base, path, params.view_of())
+    let req = HttpRequest {
+        method: "GET",
+        url,
+        headers: kiro_core.management_headers(token, .None, api_label),
+        body: [],
+        connect_timeout_ms: 20_000i32,
+        read_timeout_ms: 20_000i32,
+        proxy_url: .None,
+    }
+    let (head, resp_bytes) = match send_request_buffered(http_pool, req, 4_194_304u64) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ManagementError.Other { message: e }),
+    }
+    if head.status < 200u16 || head.status >= 300u16 {
+        let body_str = if resp_bytes.len() <= 16_384u64 {
+            std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move resp_bytes))
+        } else {
+            ""
+        }
+        return .Err(ManagementError.Http { status: head.status, body: body_str })
+    }
+    let text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move resp_bytes))
+    try {
+        .Ok(std.json.Value.parse(text)?)
+    } catch {
+        _ => .Err(ManagementError.Other { message: "invalid JSON response" })
+    }
+}
+
+priv fn cat_fetch_models(
+    auth: KiroAuth,
+    http_pool: HttpPool,
+    strict: bool,
+    mgmt_override: Option<str>,
+    store: Option<Store>,
+    refresh_threshold_secs: i64,
+) -> Option<Vec<std.json.Value>> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    let models = Vec.new<std.json.Value>()
+    let seen_ids = std.Map.new<str, bool>()
+    let seen_tokens = std.Map.new<str, bool>()
+    let next_token: Option<str> = .None
+
+    for page in 0u64..MAX_MODEL_PAGES {
+        let v = match cat_management_post_json(
+            auth,
+            http_pool,
+            "KiroControlPlaneBearerService.ListAvailableModels",
+            next_token.clone(),
+            kiro_core.CONTROL_PLANE_API,
+            mgmt_override.clone(),
+            store,
+            refresh_threshold_secs,
+        ) {
+            .Ok(val) => val,
+            .Err(_) => return .None,
+        }
+        let entries = match kiro_core.json_get(v.clone(), "models") {
+            .Some(.List { items }) => items,
+            _ => return .None,
+        }
+        if strict {
+            for i in 0u64..entries.len() {
+                let m = entries.get(i)
+                match kiro_core.json_get_str(m.clone(), "modelId") {
+                    .Some(id) if !id.is_empty() => {},
+                    _ => return .None,
+                }
+            }
+        }
+        for i in 0u64..entries.len() {
+            let m = entries.get(i)
+            if kiro_core.json_get_str(m.clone(), "modelId") is .Some(id) && !id.is_empty() {
+                if seen_ids.index_of_opt(id) is .None {
+                    seen_ids.insert(id, true)
+                    models.push(m.clone())
+                }
+            }
+        }
+        let token_val = kiro_core.json_get(v, "nextToken")
+        match token_val {
+            .None => return .Some(move models),
+            .Some(tv) if tv.is_null() => return .Some(move models),
+            .Some(tv) => match tv.as_str() {
+                .Some(s) if s.is_empty() => return .Some(move models),
+                .Some(s) => {
+                    if seen_tokens.index_of_opt(s) is .Some(_) || page + 1u64 >= MAX_MODEL_PAGES {
+                        return .None
+                    }
+                    seen_tokens.insert(s.clone(), true)
+                    next_token = .Some(s)
+                },
+                .None => return .None,
+            },
+        }
+    }
+    .None
+}
+
+/// Lists non-empty available models from the management host (paginated up to `MAX_MODEL_PAGES`).
+pub fn fetch_available_models(
+    auth: KiroAuth,
+    http_pool: HttpPool,
+    mgmt_override: Option<str> = .None,
+    store: Option<Store> = .None,
+    refresh_threshold_secs: i64 = 600i64,
+) -> Option<Vec<std.json.Value>> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    match cat_fetch_models(auth, http_pool, false, mgmt_override, store, refresh_threshold_secs) {
+        .Some(models) if !models.is_empty() => .Some(move models),
+        _ => .None,
+    }
+}
+
+/// Strict authoritative catalog read (accepts a valid empty list, rejects malformed entries).
+pub fn fetch_available_models_authoritative(
+    auth: KiroAuth,
+    http_pool: HttpPool,
+    mgmt_override: Option<str> = .None,
+    store: Option<Store> = .None,
+    refresh_threshold_secs: i64 = 600i64,
+) -> Option<Vec<std.json.Value>> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    cat_fetch_models(auth, http_pool, true, mgmt_override, store, refresh_threshold_secs)
+}
+
+priv fn cat_number(v: Option<std.json.Value>) -> Option<f64> {
+    match v {
+        .Some(val) => match val.as_f64() {
+            .Some(f) if std.f64.is_finite(f) => .Some(f),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn cat_precise(obj: std.json.Value, key: str) -> Option<f64> {
+    match cat_number(kiro_core.json_get(obj.clone(), "${key}WithPrecision")) {
+        .Some(v) => .Some(v),
+        .None => cat_number(kiro_core.json_get(obj, key)),
+    }
+}
+
+priv fn cat_allowance_live(obj: std.json.Value, status_key: str, expiry_key: str, now: f64) -> bool {
+    let active = match kiro_core.json_get_str(obj.clone(), status_key) {
+        .Some(s) => kiro_core.eq_ascii_ignore_case(s, "ACTIVE"),
+        .None => true,
+    }
+    let unexpired = match kiro_core.json_get(obj, expiry_key) {
+        .None => true,
+        .Some(v) if v.is_null() => true,
+        .Some(v) => match cat_number(.Some(v)) {
+            .Some(t) => t <= 0.0 || t > now,
+            .None => false,
+        },
+    }
+    active && unexpired
+}
+
+/// Computes `(extra_used, extra_limit)` from active unexpired bonuses, add-ons, overageCredits,
+/// and freeTrialInfo granted on top of the base plan allowance.
+pub fn extra_allowance(breakdown: std.json.Value, now: f64) -> (f64, f64) {
+    let used: f64 = 0.0
+    let limit: f64 = 0.0
+    // Bonuses
+    if kiro_core.json_get(breakdown.clone(), "bonuses") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let bonus = items.get(i)
+            if cat_allowance_live(bonus.clone(), "status", "expiresAt", now) {
+                if cat_precise(bonus.clone(), "usageLimit") is .Some(l) && l > 0.0 {
+                    let u = cat_precise(bonus, "currentUsage") ?? 0.0
+                    limit += l
+                    used += std.f64.clamp(u, 0.0, l)
+                }
+            }
+        }
+    }
+    // Add-ons
+    if kiro_core.json_get(breakdown.clone(), "addOnMetadata") is .Some(meta) && meta.is_object() {
+        let total_lim = cat_number(kiro_core.json_get(meta.clone(), "addOnTotalLimit"))
+        if total_lim is .Some(l) {
+            if l > 0.0 {
+                let u = cat_number(kiro_core.json_get(meta, "addOnTotalUsage")) ?? 0.0
+                limit += l
+                used += std.f64.clamp(u, 0.0, l)
+            }
+        } else if kiro_core.json_get(meta, "addOns") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let addon = items.get(i)
+                if cat_allowance_live(addon.clone(), "status", "expiresAt", now) {
+                    if cat_precise(addon.clone(), "limit") is .Some(l) && l > 0.0 {
+                        let u = cat_precise(addon, "usage") ?? 0.0
+                        limit += l
+                        used += std.f64.clamp(u, 0.0, l)
+                    }
+                }
+            }
+        }
+    }
+    // Overage credits
+    if kiro_core.json_get(breakdown.clone(), "overageCredits") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let credit = items.get(i)
+            if cat_allowance_live(credit.clone(), "status", "expiresAt", now) {
+                if cat_precise(credit.clone(), "usageLimit") is .Some(l) && l > 0.0 {
+                    let u = cat_precise(credit, "currentUsage") ?? 0.0
+                    limit += l
+                    used += std.f64.clamp(u, 0.0, l)
+                }
+            }
+        }
+    }
+    // Free trial
+    if kiro_core.json_get(breakdown, "freeTrialInfo") is .Some(trial) && trial.is_object() {
+        if cat_allowance_live(trial.clone(), "freeTrialStatus", "freeTrialExpiry", now) {
+            if cat_precise(trial.clone(), "usageLimit") is .Some(l) && l > 0.0 {
+                let u = cat_precise(trial, "currentUsage") ?? 0.0
+                limit += l
+                used += std.f64.clamp(u, 0.0, l)
+            }
+        }
+    }
+    (used, limit)
+}
+
+priv fn cat_pick_str(v: Option<std.json.Value>) -> Option<str> {
+    match v {
+        .Some(val) => match val.as_str() {
+            .Some(s) if !s.is_empty() => .Some(s),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Fetches account quota & subscription limits (`GET getUsageLimits`), folding active bonuses/add-ons.
+pub fn fetch_account_usage_checked(
+    auth: KiroAuth,
+    http_pool: HttpPool,
+    stored_arn: Option<str> = .None,
+    mgmt_override: Option<str> = .None,
+    store: Option<Store> = .None,
+    refresh_threshold_secs: i64 = 600i64,
+) -> Result<std.json.Value, ManagementError> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    if auth.request_profile_arn().is_none() && stored_arn.is_none() {
+        return .Err(ManagementError.Other {
+            message: "profile ARN is not available yet for this account",
+        })
+    }
+    let extra_q: Vec<(str, str)> = [
+        ("resourceType", "AGENTIC_REQUEST"),
+        ("isEmailRequired", "true"),
+    ]
+    let payload = match cat_management_get(
+        auth,
+        http_pool,
+        "getUsageLimits",
+        extra_q.view_of(),
+        kiro_core.CODEWHISPERER_API,
+        mgmt_override,
+        store,
+        refresh_threshold_secs,
+    ) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !payload.is_object() {
+        return .Err(ManagementError.Other { message: "invalid usage response" })
+    }
+    let breakdown = kiro_core.json_empty_obj()
+    if kiro_core.json_get(payload.clone(), "usageBreakdownList") is .Some(.List { items }) {
+        if items.len() > 0u64 {
+            breakdown = items.get(0u64).clone()
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                if kiro_core.json_get_str(item.clone(), "resourceType") == .Some("AGENTIC_REQUEST") {
+                    breakdown = item.clone()
+                    break
+                }
+            }
+        }
+    }
+    let sub = kiro_core.json_get(payload.clone(), "subscriptionInfo") ?? kiro_core.json_empty_obj()
+    let over = kiro_core.json_get(payload.clone(), "overageConfiguration") ?? kiro_core.json_empty_obj()
+    let base_cur = cat_precise(breakdown.clone(), "currentUsage")
+    let base_lim = cat_precise(breakdown.clone(), "usageLimit")
+    let (extra_used, extra_lim) = extra_allowance(breakdown.clone(), now_f64())
+    let current: Option<f64> = match base_cur { .Some(c) => .Some(c + extra_used), .None => .None }
+    let limit: Option<f64> = match base_lim { .Some(l) => .Some(l + extra_lim), .None => .None }
+    let usage_pct: Option<f64> = match (current, limit) {
+        (.Some(c), .Some(l)) if l > 0.0 => .Some(c / l * 100.0),
+        _ => .None,
+    }
+    let sub_type = cat_pick_str(kiro_core.json_get(sub.clone(), "type")) ?? "Unknown"
+    let sub_title = cat_pick_str(kiro_core.json_get(sub, "subscriptionTitle")) ?? sub_type.clone()
+    let res_type = cat_pick_str(kiro_core.json_get(breakdown.clone(), "resourceType")) ?? "AGENTIC_REQUEST"
+    let unit = cat_pick_str(kiro_core.json_get(breakdown.clone(), "unit")) ?? ""
+    let over_status = cat_pick_str(kiro_core.json_get(over, "overageStatus")) ?? "UNKNOWN"
+    let over_used = cat_precise(breakdown.clone(), "currentOverages")
+    let over_rate = cat_number(kiro_core.json_get(breakdown, "overageRate"))
+
+    let out = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut out, "userId", dash_json_opt_str(cat_pick_str(kiro_core.json_pointer(payload.clone(), "/userInfo/userId"))))
+    kiro_core.json_obj_set(mut out, "email", dash_json_opt_str(cat_pick_str(kiro_core.json_pointer(payload.clone(), "/userInfo/email"))))
+    kiro_core.json_obj_set(mut out, "subscriptionTitle", kiro_core.json_str(sub_title))
+    kiro_core.json_obj_set(mut out, "subscriptionType", kiro_core.json_str(sub_type))
+    kiro_core.json_obj_set(mut out, "resourceType", kiro_core.json_str(res_type))
+    kiro_core.json_obj_set(mut out, "currentUsage", dash_json_opt_f64(current))
+    kiro_core.json_obj_set(mut out, "usageLimit", dash_json_opt_f64(limit))
+    kiro_core.json_obj_set(mut out, "usagePercent", dash_json_opt_f64(usage_pct))
+    kiro_core.json_obj_set(mut out, "unit", kiro_core.json_str(unit))
+    kiro_core.json_obj_set(mut out, "overageStatus", kiro_core.json_str(over_status))
+    kiro_core.json_obj_set(mut out, "overageUsed", dash_json_opt_f64(over_used))
+    kiro_core.json_obj_set(mut out, "overageRate", dash_json_opt_f64(over_rate))
+    kiro_core.json_obj_set(mut out, "nextDateReset", kiro_core.json_get(payload.clone(), "nextDateReset") ?? kiro_core.json_null())
+    kiro_core.json_obj_set(mut out, "daysUntilReset", kiro_core.json_get(payload, "daysUntilReset") ?? kiro_core.json_null())
+    .Ok(move out)
+}
+
+pub fn fetch_account_usage(
+    auth: KiroAuth,
+    http_pool: HttpPool,
+    stored_arn: Option<str> = .None,
+    mgmt_override: Option<str> = .None,
+    store: Option<Store> = .None,
+    refresh_threshold_secs: i64 = 600i64,
+) -> Result<std.json.Value, str> needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Fs } {
+    match fetch_account_usage_checked(auth, http_pool, stored_arn, mgmt_override, store, refresh_threshold_secs) {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(e.describe()),
+    }
+}

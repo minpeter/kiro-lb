@@ -1,0 +1,479 @@
+/// Comprehensive unit tests for `kiro_proto` covering parser frames, tool schema
+/// sanitization, OpenAI / Anthropic / Responses request conversion, and streaming/collection
+/// state machines.
+namespace kiro_proto
+
+priv fn pt_str_bytes(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn pt_must_json(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+priv fn pt_ptr_str(v: std.json.Value, ptr: str) -> Option<str> {
+    match kiro_core.json_pointer(v, ptr) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn pt_ptr_i64(v: std.json.Value, ptr: str) -> Option<i64> {
+    match kiro_core.json_pointer(v, ptr) {
+        .Some(x) => x.as_i64(),
+        .None => .None,
+    }
+}
+
+// ----- 1. Parser tests -----------------------------------------------------------------
+
+test "parser: text, reasoning, signature, redacted, metering, contextUsage, stopReason" {
+    provide { kiro_crypto.Native } {
+    let p = AwsEventStreamParser.new()
+    let raw = "{\"text\":\"thinking step\"}{\"signature\":\"sig_abc\"}{\"redactedContent\":\"blob_xyz\"}{\"content\":\"Hello \"}{\"content\":\"world\"}{\"unit\":\"credit\",\"usage\":0.25}{\"contextUsagePercentage\":12.5}{\"stopReason\":\"END_TURN\"}"
+    let b = pt_str_bytes(raw)
+    let evs = p.feed(b.view_of())
+    assert evs.len() == 8u64
+    assert evs[0u64] is .Reasoning("thinking step")
+    assert evs[1u64] is .Signature("sig_abc")
+    assert evs[2u64] is .RedactedThinking("blob_xyz")
+    assert evs[3u64] is .Content("Hello ")
+    assert evs[4u64] is .Content("world")
+    if evs[5u64] is .Metering(m) {
+        assert m.credits() == .Some(0.25)
+    } else {
+        assert false
+    }
+    if evs[6u64] is .ContextUsage(pct) {
+        assert pct > 12.0 && pct < 13.0
+    } else {
+        assert false
+    }
+    assert evs[7u64] is .StopReason("END_TURN")
+    }
+}
+
+test "parser: UTF-8 multibyte and tool_use split across chunks" {
+    provide { kiro_crypto.Native } {
+    let p = AwsEventStreamParser.new()
+    let full = "{\"content\":\"한글 테스트\"}{\"name\":\"read_file\",\"toolUseId\":\"t1\",\"input\":\"{\\\"path\\\":\\\"a\"}{\"input\":\".txt\\\"}\",\"stop\":true}"
+    let raw = pt_str_bytes(full)
+    let collected = Vec.new<ParsedEvent>()
+    // Feed in 5-byte chunks so UTF-8 codepoints and JSON frames split mid-sequence.
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let end = std.num.min<u64>(pos + 5u64, raw.len())
+        let slice = Vec.with_capacity<u8>(end - pos)
+        for i in pos..end { slice.push(raw[i]) }
+        let chunk_evs = p.feed(slice.view_of())
+        for i in 0u64..chunk_evs.len() {
+            collected.push(chunk_evs[i].clone())
+        }
+        pos = end
+    }
+    assert collected.len() == 2u64
+    assert collected[0u64] is .Content("한글 테스트")
+    if collected[1u64] is .ToolUse(tc) {
+        assert kiro_core.json_get_str(tc.clone(), "id") == .Some("t1")
+        assert pt_ptr_str(tc.clone(), "/function/name") == .Some("read_file")
+        let args = pt_ptr_str(tc, "/function/arguments") ?? ""
+        if json_parse_opt(args) is .Some(obj) {
+            assert kiro_core.json_get_str(obj, "path") == .Some("a.txt")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    }
+}
+
+test "parser: pending_tool_name, discard_pending_tool, and upstream_error" {
+    provide { kiro_crypto.Native } {
+    let p = AwsEventStreamParser.new()
+    let b1 = pt_str_bytes("{\"name\":\"write_file\",\"toolUseId\":\"t_cut\",\"input\":\"{\\\"content\\\":\\\"partial\"}")
+    let evs1 = p.feed(b1.view_of())
+    assert evs1.is_empty()
+    assert p.pending_tool_name() == .Some("write_file")
+
+    let b2 = pt_str_bytes("{\"invalidStateEvent\":{\"reason\":\"CONTENT_LENGTH\",\"message\":\"cut\"}}")
+    let evs2 = p.feed(b2.view_of())
+    assert evs2.len() == 1u64
+    assert evs2[0u64] is .UpstreamError { reason: "CONTENT_LENGTH", message: "cut" }
+
+    p.discard_pending_tool()
+    assert p.pending_tool_name() is .None
+    assert p.get_unemitted_tool_calls().is_empty()
+    }
+}
+
+test "parser: bracket tool call recovery and deduplication" {
+    provide { kiro_crypto.Native } {
+    let text = "Let me check [Called get_weather with args: {\"city\": \"Seoul\"}]"
+    let calls = parse_bracket_tool_calls(text)
+    assert calls.len() == 1u64
+    assert kiro_core.json_get_bool(calls[0u64].clone(), "_bracket") == .Some(true)
+
+    let native = json_obj3(
+        "id", kiro_core.json_str("toolu_native_1"),
+        "type", kiro_core.json_str("function"),
+        "function", json_obj2(
+            "name", kiro_core.json_str("get_weather"),
+            "arguments", kiro_core.json_str("{\"city\":\"Seoul\"}"),
+        ),
+    )
+    let combined = Vec.new<std.json.Value>()
+    combined.push(move native)
+    combined.push(calls[0u64].clone())
+    let deduped = deduplicate_tool_calls(combined.view_of())
+    assert deduped.len() == 1u64
+    assert kiro_core.json_get_str(deduped[0u64].clone(), "id") == .Some("toolu_native_1")
+    assert pt_ptr_str(deduped[0u64].clone(), "/function/name") == .Some("get_weather")
+    }
+}
+
+// ----- 2. Tool schema tests ------------------------------------------------------------
+
+test "tool_schema: sanitize strips unsupported keywords, resolves local ref, normalizes nullable and empty required" {
+    let raw = pt_must_json("{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$$defs\":{\"Path\":{\"type\":[\"string\",\"null\"],\"description\":\"File path\"}},\"additionalProperties\":false,\"properties\":{\"b\":{\"$$ref\":\"#/$$defs/Path\"},\"a\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"null\"}]}},\"required\":[]}")?
+    let clean = sanitize_json_schema(raw)
+    assert kiro_core.json_get_str(clean.clone(), "type") == .Some("object")
+    assert !json_obj_has(clean.clone(), "$$schema")
+    assert !json_obj_has(clean.clone(), "$$defs")
+    assert !json_obj_has(clean.clone(), "additionalProperties")
+    assert !json_obj_has(clean.clone(), "required")
+    assert pt_ptr_str(clean.clone(), "/properties/b/type") == .Some("string")
+    assert pt_ptr_str(clean.clone(), "/properties/a/type") == .Some("integer")
+    // Keys must be canonically sorted (a before b)
+    let props = kiro_core.json_get(clean, "properties") ?? kiro_core.json_empty_obj()
+    let pkeys = json_obj_keys(props)
+    assert pkeys.len() == 2u64
+    assert pkeys[0u64] == "a"
+    assert pkeys[1u64] == "b"
+}
+
+test "tool_schema: duplicate tool name validation returns local error" {
+    let ok_names = Vec.new<str>()
+    ok_names.push("read")
+    ok_names.push("write")
+    assert validate_unique_tool_names(ok_names) is .Ok(_)
+
+    let dup_names = Vec.new<str>()
+    dup_names.push("read")
+    dup_names.push("read")
+    let res = validate_unique_tool_names(dup_names)
+    if res is .Err(msg) {
+        assert kiro_core.str_contains(msg, "read")
+    } else {
+        assert false
+    }
+}
+
+// ----- 3. OpenAI, Anthropic, Responses request conversion tests ------------------------
+
+test "convert_openai: leading system prompt pair, mid-conversation system-reminder, image on userInputMessage.images, native thinking" {
+    provide { kiro_tiktoken.Native } {
+    let req = pt_must_json("{\"model\":\"claude-sonnet-5\",\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"system\",\"content\":\"Be concise.\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Look at this\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]},{\"role\":\"assistant\",\"reasoning_content\":\"hmm\",\"content\":\"Saw it.\"},{\"role\":\"system\",\"content\":\"Turn 2 note\"},{\"role\":\"user\",\"content\":\"Next?\"}]}")?
+    let res = openai_to_kiro_with_context(
+        req,
+        "claude-sonnet-5",
+        "conv_1",
+        "",
+        200_000u64,
+        false,
+        false,
+        800u64,
+        900_000i64,
+        0i64,
+        true,
+    )
+    let kiro = match res {
+        .Ok(r) => r.payload,
+        .Err(_) => { assert false; kiro_core.json_empty_obj() },
+    }
+    // Leading system prompt travels as its own pair with SYSTEM_PROMPT_ACK
+    let hist = kiro_core.json_pointer(kiro.clone(), "/conversationState/history") ?? kiro_core.json_empty_list()
+    let hitems = json_list_items(hist)
+    assert hitems.len() >= 4u64
+    assert pt_ptr_str(hitems[0u64].clone(), "/userInputMessage/content") == .Some("Be concise.")
+    assert pt_ptr_str(hitems[1u64].clone(), "/assistantResponseMessage/content") == .Some(SYSTEM_PROMPT_ACK)
+
+    // Image sits on userInputMessage.images, NEVER inside userInputMessageContext
+    assert pt_ptr_str(hitems[2u64].clone(), "/userInputMessage/images/0/format") == .Some("png")
+    assert kiro_core.json_pointer(hitems[2u64].clone(), "/userInputMessage/userInputMessageContext/images") is .None
+
+    // Mid-conversation system message stays in place as <system-reminder>, not hoisted into history[0]
+    let cur_text = pt_ptr_str(kiro.clone(), "/conversationState/currentMessage/userInputMessage/content") ?? ""
+    assert kiro_core.str_contains(cur_text, "<system-reminder>")
+    assert kiro_core.str_contains(cur_text, "Turn 2 note")
+    assert kiro_core.str_contains(cur_text, "Next?")
+
+    // Kiro CLI 3.6.2 identity: origin=KIRO_CLI, no agentMode/rootConversationId/agentContinuationId
+    assert pt_ptr_str(kiro.clone(), "/conversationState/currentMessage/userInputMessage/origin") == .Some("KIRO_CLI")
+    assert kiro_core.json_pointer(kiro.clone(), "/conversationState/agentMode") is .None
+    assert kiro_core.json_pointer(kiro.clone(), "/conversationState/rootConversationId") is .None
+
+    // Adaptive thinking block preserved for claude-sonnet-5
+    assert pt_ptr_str(kiro.clone(), "/additionalModelRequestFields/thinking/type") == .Some("adaptive")
+    assert pt_ptr_str(kiro, "/additionalModelRequestFields/output_config/effort") == .Some("high")
+    }
+}
+
+test "convert_openai: duplicate tool names rejected locally" {
+    provide { kiro_tiktoken.Native } {
+    let req = pt_must_json("{\"model\":\"claude-sonnet-4-5\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"dup\",\"parameters\":{}}},{\"type\":\"function\",\"function\":{\"name\":\"dup\",\"parameters\":{}}}]}")?
+    let res = openai_to_kiro_with_context(
+        req,
+        "claude-sonnet-4-5",
+        "conv_dup",
+        "",
+        200_000u64,
+        false,
+        false,
+        800u64,
+        900_000i64,
+        0i64,
+        true,
+    )
+    assert res is .Err(_)
+    }
+}
+
+test "convert_anthropic: system blocks, thinking+signature, tool_use/tool_result, base64 image" {
+    provide { kiro_tiktoken.Native } {
+    let req = pt_must_json("{\"model\":\"claude-opus-4-6\",\"system\":[{\"type\":\"text\",\"text\":\"Sys A\"},{\"type\":\"text\",\"text\":\"Sys B\"}],\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"medium\"},\"tools\":[{\"name\":\"get_time\",\"description\":\"Returns current time\",\"input_schema\":{\"type\":\"object\",\"properties\":{}}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What time?\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"/9j/4AAQ\"}}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"need tool\",\"signature\":\"sig_1\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_time\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"12:00\"}]}]}")?
+    let res = anthropic_to_kiro_with_context(
+        req,
+        "claude-opus-4-6",
+        "conv_anth",
+        "",
+        200_000u64,
+        false,
+        false,
+        800u64,
+        900_000i64,
+        0i64,
+        true,
+    )
+    let kiro = match res {
+        .Ok(r) => r.payload,
+        .Err(_) => { assert false; kiro_core.json_empty_obj() },
+    }
+    let hist = kiro_core.json_pointer(kiro.clone(), "/conversationState/history") ?? kiro_core.json_empty_list()
+    let hitems = json_list_items(hist)
+    assert hitems.len() == 4u64
+    assert pt_ptr_str(hitems[0u64].clone(), "/userInputMessage/content") == .Some("Sys A\nSys B")
+    assert pt_ptr_str(hitems[2u64].clone(), "/userInputMessage/images/0/format") == .Some("jpeg")
+    assert pt_ptr_str(hitems[3u64].clone(), "/assistantResponseMessage/toolUses/0/toolUseId") == .Some("toolu_1")
+    assert pt_ptr_str(hitems[3u64].clone(), "/assistantResponseMessage/reasoningContent/reasoningText/signature") == .Some("sig_1")
+    assert pt_ptr_str(kiro.clone(), "/conversationState/currentMessage/userInputMessage/userInputMessageContext/toolResults/0/toolUseId") == .Some("toolu_1")
+    assert pt_ptr_str(kiro, "/additionalModelRequestFields/thinking/type") == .Some("adaptive")
+    }
+}
+
+test "convert_responses: namespaces, collision aliasing, additional_tools, custom freeform, text.format, conflicting 400" {
+    provide { kiro_crypto.Native } {
+    let req = pt_must_json("{\"model\":\"claude-sonnet-4-5\",\"instructions\":\"System inst\",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"Title\",\"schema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}}}}},\"tools\":[{\"type\":\"namespace\",\"name\":\"fs\",\"tools\":[{\"type\":\"function\",\"name\":\"read\",\"parameters\":{}},{\"type\":\"function\",\"name\":\"unique_fs\",\"parameters\":{}}]},{\"type\":\"namespace\",\"name\":\"git\",\"tools\":[{\"type\":\"function\",\"name\":\"read\",\"parameters\":{}}]}],\"input\":[{\"type\":\"additional_tools\",\"tools\":[{\"type\":\"custom\",\"name\":\"shell\",\"description\":\"Run shell\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":\"Go\"}]}")?
+    let (chat, shape) = match responses_request_to_chat_with_tools(req) {
+        .Ok(pair) => pair,
+        .Err(_) => { assert false; (kiro_core.json_empty_obj(), ResponsesShape.empty()) },
+    }
+    assert shape.response_format_json
+    assert pt_ptr_str(chat.clone(), "/response_format/type") == .Some("json_schema")
+    assert pt_ptr_str(chat.clone(), "/response_format/json_schema/name") == .Some("Title")
+
+    // Colliding `read` gets aliased (`fs__read`, `git__read`); unique `unique_fs` keeps bare name; custom `shell` is bridged
+    assert shape.tool_map.history_name(.Some("fs"), "read") == "fs__read"
+    assert shape.tool_map.history_name(.Some("git"), "read") == "git__read"
+    assert shape.tool_map.history_name(.Some("fs"), "unique_fs") == "unique_fs"
+    assert shape.tool_map.origin("fs__read").ns == .Some("fs")
+    assert shape.tool_map.origin("fs__read").name == "read"
+    assert shape.tool_map.origin("shell").freeform
+
+    // Ambiguous tool_choice without namespace fails locally
+    assert shape.tool_map.choice_name(.None, "read") is .Err(_)
+    assert shape.tool_map.choice_name(.Some("git"), "read") == Result.Ok("git__read")
+
+    // Conflicting duplicate definition fails locally
+    let bad = pt_must_json("{\"model\":\"m\",\"tools\":[{\"type\":\"function\",\"name\":\"x\",\"description\":\"a\",\"parameters\":{}},{\"type\":\"function\",\"name\":\"x\",\"description\":\"b\",\"parameters\":{}}],\"input\":\"hi\"}")?
+    assert responses_request_to_chat(bad) is .Err(_)
+
+    // Custom freeform tool unwrapping
+    let raw_call = pt_must_json("{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"input\\\":\\\"ls -la\\\"}\"}}")?
+    let item = responses_output_item_for(raw_call, "fc_1", shape.tool_map)
+    assert kiro_core.json_get_str(item.clone(), "type") == .Some("custom_tool_call")
+    assert kiro_core.json_get_str(item, "input") == .Some("ls -la")
+
+    // CSPRNG response IDs via kiro_crypto.Native
+    let rid = new_response_id()
+    assert str_starts_with(rid, "resp_")
+    assert rid.len() == 37u64
+    }
+}
+
+// ----- 4. Streaming & collector tests --------------------------------------------------
+
+test "stream_core: CutTracker drops cut pending tool and emits MAX_TOKENS + Done(cut=true)" {
+    provide { kiro_crypto.Native } {
+    let parser = AwsEventStreamParser.new()
+    let ct = CutTracker.new()
+    let c1 = pt_str_bytes("{\"content\":\"Working...\"}{\"name\":\"edit_file\",\"toolUseId\":\"t1\",\"input\":\"{\\\"old\\\":\\\"abc")
+    let evs1 = match ct.feed_parser_chunk(mut parser, c1.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.new<KiroEvent>() },
+    }
+    assert evs1.len() == 1u64
+    let c2 = pt_str_bytes("\"}{\"invalidStateEvent\":{\"reason\":\"MAX_TOKENS\",\"message\":\"cut\"}}")
+    let evs2 = match ct.feed_parser_chunk(mut parser, c2.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.new<KiroEvent>() },
+    }
+    assert evs2.is_empty()
+    assert ct.cut
+    let fin = match ct.finish_parser(mut parser) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.new<KiroEvent>() },
+    }
+    assert fin.len() == 2u64
+    assert fin[0u64] is .StopReason("MAX_TOKENS")
+    assert fin[1u64] is .Done { cut: true }
+    }
+}
+
+test "stream_openai: emits reasoning (never reasoning_content), tool_calls, usage, and [DONE]" {
+    provide { kiro_tiktoken.Native, kiro_crypto.Native } {
+    let evs = Vec.new<KiroEvent>()
+    evs.push(KiroEvent.Thinking { text: "step 1", is_first: true })
+    evs.push(KiroEvent.Content("hello"))
+    let usage = pt_must_json("{\"uncachedInputTokens\":10,\"cacheReadInputTokens\":4,\"outputTokens\":7}")?
+    evs.push(KiroEvent.Usage(usage))
+    evs.push(KiroEvent.StopReason("END_TURN"))
+
+    let st = OpenAIStreamState.new("claude-sonnet-4-5", "chatcmpl_1", 1700000000i64, 10i64, 200000u64)
+    let all_sse = ""
+    let init = match st.start() {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.new<str>() },
+    }
+    for i in 0u64..init.len() { all_sse.push(init[i]) }
+    for i in 0u64..evs.len() {
+        match st.push_event(evs[i].clone()) {
+            .Ok(v) => { for j in 0u64..v.len() { all_sse.push(v[j]) } },
+            .Err(_) => { assert false },
+        }
+    }
+    let (end_chunks, metrics) = match st.finish() {
+        .Ok(p) => p,
+        .Err(_) => { assert false; (Vec.new<str>(), StreamMetrics.empty()) },
+    }
+    for i in 0u64..end_chunks.len() { all_sse.push(end_chunks[i]) }
+
+    assert kiro_core.str_contains(all_sse, "\"reasoning\":\"step 1\"")
+    assert !kiro_core.str_contains(all_sse, "reasoning_content")
+    assert str_ends_with(all_sse, "data: [DONE]\n\n")
+    assert metrics.input_tokens == 14i64
+    assert metrics.output_tokens == 7i64
+    assert metrics.cache_read_tokens == 4i64
+    assert metrics.stop_reason == "stop"
+
+    // Non-streaming collector + JSON fence stripping
+    let evs2 = Vec.new<KiroEvent>()
+    evs2.push(KiroEvent.Content("```json\n{\"ok\":true}\n```"))
+    evs2.push(KiroEvent.StopReason("END_TURN"))
+    let (resp, _) = match collect_openai(evs2.view_of(), "claude-sonnet-4-5", "chatcmpl_2", 1700000000i64, 5i64, 200000u64, true, true, true) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; (kiro_core.json_empty_obj(), StreamMetrics.empty()) },
+    }
+    assert pt_ptr_str(resp, "/choices/0/message/content") == .Some("{\"ok\":true}")
+    }
+}
+
+test "stream_anthropic: SSE block ordering with pending text buffered until signature, plus collect_anthropic" {
+    provide { kiro_tiktoken.Native, kiro_crypto.Native } {
+    let evs = Vec.new<KiroEvent>()
+    evs.push(KiroEvent.Thinking { text: "pondering", is_first: true })
+    evs.push(KiroEvent.Content("Answer"))
+    evs.push(KiroEvent.ThinkingSignature("sig_xyz"))
+    let usage = pt_must_json("{\"uncachedInputTokens\":20,\"cacheReadInputTokens\":100,\"outputTokens\":9}")?
+    evs.push(KiroEvent.Usage(usage))
+    evs.push(KiroEvent.StopReason("END_TURN"))
+
+    let st = AnthropicStreamState.new("claude-opus-4-6", "msg_1", 120i64, 200000u64)
+    let frames = Vec.new<str>()
+    match st.start() {
+        .Ok(v) => { for i in 0u64..v.len() { frames.push(v[i].clone()) } },
+        .Err(_) => { assert false },
+    }
+    for i in 0u64..evs.len() {
+        match st.push_event(evs[i].clone()) {
+            .Ok(v) => { for j in 0u64..v.len() { frames.push(v[j].clone()) } },
+            .Err(_) => { assert false },
+        }
+    }
+    let (fin, metrics) = match st.finish() {
+        .Ok(p) => p,
+        .Err(_) => { assert false; (Vec.new<str>(), StreamMetrics.empty()) },
+    }
+    for i in 0u64..fin.len() { frames.push(fin[i].clone()) }
+    let joined = kiro_core.str_join(frames.view_of(), "")
+
+    assert kiro_core.str_contains(joined, "event: message_start")
+    assert kiro_core.str_contains(joined, "thinking_delta")
+    assert kiro_core.str_contains(joined, "signature_delta")
+    assert kiro_core.str_contains(joined, "text_delta")
+    assert kiro_core.str_contains(joined, "event: message_stop")
+    assert metrics.input_tokens == 120i64
+    assert metrics.output_tokens == 9i64
+    assert metrics.stop_reason == "end_turn"
+
+    let (body, _) = match collect_anthropic(evs.view_of(), "claude-opus-4-6", "msg_1", 120i64, 200000u64) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; (kiro_core.json_empty_obj(), StreamMetrics.empty()) },
+    }
+    assert pt_ptr_i64(body.clone(), "/usage/input_tokens") == .Some(20i64)
+    assert pt_ptr_i64(body.clone(), "/usage/cache_read_input_tokens") == .Some(100i64)
+    assert pt_ptr_str(body, "/content/0/signature") == .Some("sig_xyz")
+    }
+}
+
+test "stream_responses: buffers JSON text with fence stripped while reasoning streams live, unwraps custom tool" {
+    provide { kiro_crypto.Native } {
+    let req = pt_must_json("{\"model\":\"claude-sonnet-4-5\",\"text\":{\"format\":{\"type\":\"json_object\"}},\"tools\":[{\"type\":\"custom\",\"name\":\"shell\",\"description\":\"Shell\"}],\"input\":\"run\"}")?
+    let (_, shape) = match responses_request_to_chat_with_tools(req) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; (kiro_core.json_empty_obj(), ResponsesShape.empty()) },
+    }
+
+    let rstate = ResponsesStreamState.new("claude-sonnet-4-5", "resp_test", 1700000000i64, shape.clone())
+    let f0 = rstate.start()
+    assert f0.len() == 2u64
+    assert str_starts_with(f0[0u64], "event: response.created")
+
+    // Reasoning streams live immediately
+    let r_chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"plan\"},\"finish_reason\":null}]}\n\n"
+    let f1 = rstate.push_chat_sse(r_chunk)
+    assert f1.len() == 3u64
+    assert kiro_core.str_contains(f1[2u64], "response.reasoning_summary_text.delta")
+
+    // JSON text is buffered while streaming
+    let t_chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"```json\\n{\\\"title\\\":\\\"ok\\\"}\\n```\"},\"finish_reason\":null}]}\n\n"
+    let f2 = rstate.push_chat_sse(t_chunk)
+    assert f2.is_empty()
+
+    // Tool call + finish
+    let tc_chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"input\\\":\\\"echo hi\\\"}\"}}]},\"finish_reason\":null}]}\n\n"
+    let _ = rstate.push_chat_sse(tc_chunk)
+    let done_chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\ndata: [DONE]\n\n"
+    let _ = rstate.push_chat_sse(done_chunk)
+
+    let fin = rstate.finish()
+    let joined = kiro_core.str_join(fin.view_of(), "")
+    assert kiro_core.str_contains(joined, "\"delta\":\"{\\\"title\\\":\\\"ok\\\"}\"")
+    assert kiro_core.str_contains(joined, "response.custom_tool_call_input.done")
+    assert kiro_core.str_contains(joined, "event: response.completed")
+    }
+}

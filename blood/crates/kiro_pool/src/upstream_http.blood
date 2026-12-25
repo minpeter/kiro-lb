@@ -1,0 +1,2601 @@
+/// Audited OpenSSL HTTP/1.1 upstream transport (`src/upstream/http.rs`):
+/// - Uses `kiro_crypto.TlsCtx` / `TlsConn` for HTTPS (SNI + hostname verification, no ALPN by default)
+///   and `kiro_crypto.tcp_*` for plain HTTP (e.g., local mock upstreams).
+/// - NEVER imports `std.crypto`, `pkg/tls`, or `pkg/jwt`.
+/// - Retires idle HTTP/1.1 connections at 240s (`HTTP1_POOL_IDLE_SECONDS`, before Kiro's 250-400s drop).
+/// - Supports HTTP/HTTPS requests, chunked transfer decoding, streaming & buffered reads,
+///   HTTP proxy forwarding + HTTPS `CONNECT` tunneling, RFC 1928 / RFC 1929 SOCKS5/SOCKS5H
+///   tunneling, `ProxyChain`, and `ConcurrencyGate`.
+namespace kiro_pool
+
+pub const HTTP1_POOL_IDLE_SECONDS: u64 = 240u64
+pub const HTTP1_POOL_IDLE_NS: u64 = 240_000_000_000u64
+pub const HTTP1_POOL_MAX_IDLE: u64 = 64u64
+pub const MAX_RETRY_AFTER_SECONDS: f64 = 10.0
+pub const PROXY_COOLDOWN_SECONDS: f64 = 60.0
+pub const MAX_HTTP_HEADER_BYTES: u64 = 65_536u64
+
+@derive(std.Eq, std.Show)
+pub struct ParsedUrl {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub path_and_query: str,
+    pub userinfo: Option<str> = .None,
+}
+
+pub fn ParsedUrl.is_https(u: ParsedUrl) -> bool {
+    u.scheme == "https"
+}
+
+pub fn is_socks5_scheme(scheme: str) -> bool {
+    let low = kiro_core.to_ascii_lower(kiro_core.str_trim(scheme))
+    low == "socks5" || low == "socks5h"
+}
+
+pub fn is_socks4_scheme(scheme: str) -> bool {
+    let low = kiro_core.to_ascii_lower(kiro_core.str_trim(scheme))
+    low == "socks4" || low == "socks4a"
+}
+
+pub fn is_socks_scheme(scheme: str) -> bool {
+    is_socks5_scheme(scheme) || is_socks4_scheme(scheme)
+}
+
+pub fn ParsedUrl.is_socks5(u: ParsedUrl) -> bool {
+    is_socks5_scheme(u.scheme)
+}
+
+pub fn ParsedUrl.is_socks4(u: ParsedUrl) -> bool {
+    is_socks4_scheme(u.scheme)
+}
+
+pub fn ParsedUrl.is_socks(u: ParsedUrl) -> bool {
+    is_socks_scheme(u.scheme)
+}
+
+pub fn ParsedUrl.host_header(u: ParsedUrl) -> str {
+    let default_port: u16 = if u.scheme == "https" {
+        443u16
+    } else if is_socks_scheme(u.scheme) {
+        1080u16
+    } else {
+        80u16
+    }
+    let needs_brackets = kiro_core.str_contains(u.host, ":") && !kiro_core.str_contains(u.host, "[")
+    let host_part = if needs_brackets { "[${u.host}]" } else { u.host.clone() }
+    if u.port == default_port {
+        host_part
+    } else {
+        "$host_part:${u.port}"
+    }
+}
+
+/// Parses an `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, or `socks4a://` URL
+/// (including optional `user:pass@`, IPv6 `[::1]`, port, path, and query).
+pub fn parse_url(raw: str) -> Result<ParsedUrl, str> {
+    let s = kiro_core.str_trim(raw)
+    let sep = match kiro_core.find_substr(s, "://", 0u64) {
+        .Some(pos) => pos,
+        .None => return .Err("missing URL scheme in '$s'"),
+    }
+    let scheme = kiro_core.to_ascii_lower(s[0u64..sep].clone())
+    if scheme != "http"
+        && scheme != "https"
+        && scheme != "socks5"
+        && scheme != "socks5h"
+        && scheme != "socks4"
+        && scheme != "socks4a"
+    {
+        return .Err("unsupported URL scheme '$scheme' in '$s'")
+    }
+    let rest = s[(sep + 3u64)..s.len()].clone()
+    if rest.is_empty() {
+        return .Err("missing host in '$s'")
+    }
+    // Split authority from path/query/fragment.
+    let auth_end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0u64..auth_end].clone()
+    let tail = rest[auth_end..rest.len()].clone()
+    // Strip fragment from path_and_query.
+    let path_and_query: str = match kiro_core.find_substr(tail, "#", 0u64) {
+        .Some(fp) => tail[0u64..fp].clone(),
+        .None => tail,
+    }
+    if path_and_query.is_empty() {
+        path_and_query = "/"
+    } else if path_and_query.byte(0u64) == '?' {
+        path_and_query = "/$path_and_query"
+    }
+
+    // Optional userinfo before the last `@` in authority.
+    let userinfo: Option<str> = .None
+    let hostport = authority
+    let last_at: Option<u64> = .None
+    for i in 0u64..hostport.len() {
+        if hostport.byte(i) == '@' {
+            last_at = .Some(i)
+        }
+    }
+    if last_at is .Some(at) {
+        userinfo = .Some(hostport[0u64..at].clone())
+        hostport = hostport[(at + 1u64)..hostport.len()].clone()
+    }
+    if hostport.is_empty() {
+        return .Err("missing host in '$s'")
+    }
+
+    let default_port: u16 = if scheme == "https" {
+        443u16
+    } else if is_socks_scheme(scheme) {
+        1080u16
+    } else {
+        80u16
+    }
+    let host: str = ""
+    let port: u16 = default_port
+    if hostport.byte(0u64) == '[' {
+        let close = match kiro_core.find_substr(hostport, "]", 1u64) {
+            .Some(c) => c,
+            .None => return .Err("unclosed IPv6 host bracket in '$s'"),
+        }
+        host = hostport[1u64..close].clone()
+        let after = hostport[(close + 1u64)..hostport.len()].clone()
+        if !after.is_empty() {
+            if after.byte(0u64) != ':' {
+                return .Err("invalid port separator in '$s'")
+            }
+            let ps = after[1u64..after.len()].clone()
+            match kiro_core.parse_u64(ps) {
+                .Some(p) if p >= 1u64 && p <= 65535u64 => { port = p.to_u16() },
+                _ => return .Err("invalid port '$ps' in '$s'"),
+            }
+        }
+    } else {
+        match kiro_core.find_substr(hostport, ":", 0u64) {
+            .Some(colon) => {
+                host = hostport[0u64..colon].clone()
+                let ps = hostport[(colon + 1u64)..hostport.len()].clone()
+                match kiro_core.parse_u64(ps) {
+                    .Some(p) if p >= 1u64 && p <= 65535u64 => { port = p.to_u16() },
+                    _ => return .Err("invalid port '$ps' in '$s'"),
+                }
+            },
+            .None => {
+                host = hostport
+            },
+        }
+    }
+    if host.is_empty() {
+        return .Err("missing host in '$s'")
+    }
+    .Ok(ParsedUrl {
+        scheme,
+        host,
+        port,
+        path_and_query,
+        userinfo,
+    })
+}
+
+pub struct HttpRequest {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<kiro_core.HeaderPair>,
+    pub body: Vec<u8>,
+    pub connect_timeout_ms: i32 = 30_000i32,
+    pub read_timeout_ms: i32 = 180_000i32,
+    pub proxy_url: Option<str> = .None,
+}
+
+pub struct HttpResponseHead {
+    pub status: u16,
+    pub reason: str,
+    pub headers: Vec<kiro_core.HeaderPair>,
+    pub content_length: Option<u64> = .None,
+    pub chunked: bool = false,
+    pub connection_close: bool = false,
+}
+
+pub fn HttpResponseHead.header(h: HttpResponseHead, name: str) -> Option<str> {
+    for pair in h.headers {
+        if kiro_core.eq_ascii_ignore_case(pair.name, name) {
+            return .Some(pair.value.clone())
+        }
+    }
+    .None
+}
+
+/// Parses upstream retry-after hints (`x-amz-retry-after` in ms, or HTTP `retry-after` in seconds),
+/// capped at `MAX_RETRY_AFTER_SECONDS` (10.0s).
+pub fn parse_retry_after_seconds(head: HttpResponseHead) -> Option<f64> {
+    if head.header("x-amz-retry-after") is .Some(raw) {
+        if kiro_core.parse_u64(kiro_core.str_trim(raw)) is .Some(ms) && ms > 0u64 {
+            return .Some(std.f64.min(ms.to_f64() / 1000.0, MAX_RETRY_AFTER_SECONDS))
+        }
+    }
+    if head.header("retry-after") is .Some(raw) {
+        if kiro_core.parse_f64(kiro_core.str_trim(raw)) is .Some(secs) && std.f64.is_finite(secs) && secs > 0.0 {
+            return .Some(std.f64.min(secs, MAX_RETRY_AFTER_SECONDS))
+        }
+    }
+    .None
+}
+
+/// Parses an HTTP/1.x status line and header block (excluding the terminating `\r\n\r\n`).
+pub fn parse_response_head(raw_head: str) -> Result<HttpResponseHead, str> {
+    let lines = kiro_core.str_split_byte(raw_head, '\n')
+    if lines.is_empty() {
+        return .Err("empty HTTP response head")
+    }
+    let status_line = kiro_core.str_trim(lines[0u64])
+    // HTTP/1.1 200 OK
+    let sp1 = match kiro_core.find_substr(status_line, " ", 0u64) {
+        .Some(p) => p,
+        .None => return .Err("malformed HTTP status line: '$status_line'"),
+    }
+    let version = status_line[0u64..sp1].clone()
+    let after_ver = kiro_core.str_trim(status_line[(sp1 + 1u64)..status_line.len()].clone())
+    let code_str: str = ""
+    let reason: str = ""
+    match kiro_core.find_substr(after_ver, " ", 0u64) {
+        .Some(sp2) => {
+            code_str = after_ver[0u64..sp2].clone()
+            reason = kiro_core.str_trim(after_ver[(sp2 + 1u64)..after_ver.len()].clone())
+        },
+        .None => {
+            code_str = after_ver
+        },
+    }
+    let status_u64 = match kiro_core.parse_u64(code_str) {
+        .Some(n) if n >= 100u64 && n <= 999u64 => n,
+        _ => return .Err("invalid HTTP status code: '$code_str'"),
+    }
+    let status = status_u64.to_u16()
+    let headers = Vec.new<kiro_core.HeaderPair>()
+    let content_length: Option<u64> = .None
+    let chunked = false
+    let connection_close = version == "HTTP/1.0"
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = kiro_core.str_trim(lines[i])
+        i += 1u64
+        if line.is_empty() { continue }
+        if kiro_core.str_split_once_byte(line, ':') is .Some((raw_name, raw_val)) {
+            let name = kiro_core.str_trim(raw_name)
+            let value = kiro_core.str_trim(raw_val)
+            if kiro_core.eq_ascii_ignore_case(name, "content-length") {
+                if kiro_core.parse_u64(value) is .Some(n) {
+                    content_length = .Some(n)
+                }
+            } else if kiro_core.eq_ascii_ignore_case(name, "transfer-encoding") {
+                if kiro_core.str_contains_ci(value, "chunked") {
+                    chunked = true
+                }
+            } else if kiro_core.eq_ascii_ignore_case(name, "connection") {
+                if kiro_core.str_contains_ci(value, "close") {
+                    connection_close = true
+                } else if kiro_core.str_contains_ci(value, "keep-alive") {
+                    connection_close = false
+                }
+            }
+            headers.push(kiro_core.HeaderPair { name, value })
+        }
+    }
+    .Ok(HttpResponseHead {
+        status,
+        reason,
+        headers,
+        content_length,
+        chunked,
+        connection_close,
+    })
+}
+
+priv fn http_parse_hex_u64(raw: str) -> Result<u64, str> {
+    let s = kiro_core.str_trim(raw)
+    if s.is_empty() {
+        return .Err("empty hex chunk size")
+    }
+    let val: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == ';' { break }
+        if b == ' ' || b == '\t' { continue }
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            return .Err("invalid hex digit in chunk size '$s'")
+        }
+        val = val * 16u64 + digit
+    }
+    .Ok(val)
+}
+
+priv fn http_find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    let n = buf.len()
+    if from + 1u64 >= n { return .None }
+    let i = from
+    while i + 1u64 < n {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn http_find_header_end(buf: [u8]) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Decodes a complete HTTP/1.1 `Transfer-Encoding: chunked` body buffer.
+pub fn decode_chunked_bytes(raw: [u8]) -> Result<Vec<u8>, str> {
+    let out = Vec.new<u8>()
+    let pos: u64 = 0u64
+    let n = raw.len()
+    loop {
+        let crlf = match http_find_crlf(raw, pos) {
+            .Some(p) => p,
+            .None => return .Err("truncated chunk size line"),
+        }
+        let line_bytes = std.bytes.Bytes.with_capacity(crlf - pos)
+        for i in pos..crlf { line_bytes.push_byte(raw[i]) }
+        let line_str = std.bytes.Bytes.into_str_lossy(move line_bytes)
+        let size = match http_parse_hex_u64(line_str) {
+            .Ok(sz) => sz,
+            .Err(e) => return .Err(e),
+        }
+        pos = crlf + 2u64
+        if size == 0u64 {
+            return .Ok(move out)
+        }
+        if pos + size + 2u64 > n {
+            return .Err("truncated chunk payload")
+        }
+        for i in pos..(pos + size) {
+            out.push(raw[i])
+        }
+        pos += size
+        if raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 {
+            return .Err("missing CRLF after chunk payload")
+        }
+        pos += 2u64
+    }
+}
+
+// ----- Audited OpenSSL / TCP connection & keep-alive pool -----------------------------------
+
+/// Linear HTTP/1.1 connection wrapping a TCP fd and optional audited OpenSSL `TlsConn`.
+/// Closing always releases BOTH `TlsConn` and `tcp_close(fd)` (`SSL_set_fd` uses `BIO_NOCLOSE`).
+pub linear struct UpstreamConn {
+    priv fd: i32,
+    priv tls: Option<kiro_crypto.TlsConn>,
+    pub is_https: bool,
+    pub host: str,
+    pub port: u16,
+    pub proxy_key: str,
+    pub last_used_ns: u64,
+    priv read_buf: Vec<u8>,
+    priv read_pos: u64,
+}
+
+pub fn UpstreamConn.close(move c: UpstreamConn) needs { kiro_crypto.Native } {
+    let UpstreamConn { fd, tls, is_https: _, host: _, port: _, proxy_key: _, last_used_ns: _, read_buf: _, read_pos: _ } = move c
+    match move tls {
+        .Some(t) => kiro_crypto.TlsConn.close(move t),
+        .None => {},
+    }
+    if fd >= 0i32 {
+        kiro_crypto.tcp_close(fd)
+    }
+}
+
+priv fn http_conn_write_all(conn: UpstreamConn, data: [u8]) -> Result<(), str> needs { kiro_crypto.Native } {
+    let total = data.len()
+    let written: u64 = 0u64
+    while written < total {
+        let slice = data[written..total]
+        let n_res: Result<i64, str> = match conn.tls {
+            .Some(t) => try { .Ok(t.write_some(slice)?) } catch { e => .Err(e.message) },
+            .None => try { .Ok(kiro_crypto.tcp_write_some(conn.fd, slice)?) } catch { e => .Err(e.message) },
+        }
+        match n_res {
+            .Ok(n) if n > 0i64 => { written += n.to_u64() },
+            .Ok(n) if n == -2i64 => return .Err("upstream socket write timed out"),
+            .Ok(_) => return .Err("upstream socket closed during write"),
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    .Ok(())
+}
+
+priv fn http_conn_read_raw(conn: UpstreamConn, mut buf: [u8]) -> Result<i64, str> needs { kiro_crypto.Native } {
+    match conn.tls {
+        .Some(t) => try { .Ok(t.read_into(mut buf)?) } catch { e => .Err(e.message) },
+        .None => try { .Ok(kiro_crypto.tcp_read_into(conn.fd, mut buf)?) } catch { e => .Err(e.message) },
+    }
+}
+
+priv fn http_conn_compact(mut conn: UpstreamConn) {
+    if conn.read_pos == 0u64 { return }
+    if conn.read_pos >= conn.read_buf.len() {
+        conn.read_buf = Vec.new<u8>()
+        conn.read_pos = 0u64
+        return
+    }
+    let rem = conn.read_buf.len() - conn.read_pos
+    let next = Vec.with_capacity<u8>(rem)
+    for i in conn.read_pos..conn.read_buf.len() {
+        next.push(conn.read_buf[i])
+    }
+    conn.read_buf = move next
+    conn.read_pos = 0u64
+}
+
+priv fn http_conn_fill(mut conn: UpstreamConn, max_read: u64 = 16_384u64) -> Result<u64, str> needs { kiro_crypto.Native } {
+    let tmp = std.bytes.Bytes.zeroed(max_read)
+    let n = match http_conn_read_raw(conn, mut tmp.slice_mut(0u64, max_read)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if n == -2i64 {
+        return .Err("upstream socket read timed out")
+    }
+    if n <= 0i64 {
+        return .Ok(0u64)
+    }
+    let count = n.to_u64()
+    let vec = tmp.into_vec()
+    for i in 0u64..count {
+        conn.read_buf.push(vec[i])
+    }
+    .Ok(count)
+}
+
+priv fn http_read_response_head(mut conn: UpstreamConn) -> Result<HttpResponseHead, str> needs { kiro_crypto.Native } {
+    http_conn_compact(mut conn)
+    loop {
+        if http_find_header_end(conn.read_buf.view_of()) is .Some(end_pos) {
+            let head_bytes = std.bytes.Bytes.with_capacity(end_pos)
+            for i in 0u64..end_pos {
+                head_bytes.push_byte(conn.read_buf[i])
+            }
+            let head_str = std.bytes.Bytes.into_str_lossy(move head_bytes)
+            conn.read_pos = end_pos + 4u64
+            http_conn_compact(mut conn)
+            return parse_response_head(head_str)
+        }
+        if conn.read_buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return .Err("upstream HTTP response headers exceed 64 KiB limit")
+        }
+        match http_conn_fill(mut conn, 4096u64) {
+            .Ok(0u64) => return .Err("upstream closed connection before sending HTTP headers"),
+            .Ok(_) => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+}
+
+/// Reads an HTTP proxy `CONNECT` response head byte-by-byte until `\r\n\r\n` so no
+/// TLS ServerHello tail bytes following the proxy header are buffered out of the socket fd.
+priv fn http_read_connect_head_exact(mut conn: UpstreamConn) -> Result<HttpResponseHead, str> needs { kiro_crypto.Native } {
+    http_conn_compact(mut conn)
+    let raw = Vec.new<u8>()
+    let one = std.bytes.Bytes.zeroed(1u64)
+    loop {
+        if raw.len() >= 4u64 {
+            let n = raw.len()
+            if raw[n - 4u64] == 13u8
+                && raw[n - 3u64] == 10u8
+                && raw[n - 2u64] == 13u8
+                && raw[n - 1u64] == 10u8
+            {
+                let head_bytes = std.bytes.Bytes.with_capacity(n - 4u64)
+                for i in 0u64..(n - 4u64) {
+                    head_bytes.push_byte(raw[i])
+                }
+                let head_str = std.bytes.Bytes.into_str_lossy(move head_bytes)
+                return parse_response_head(head_str)
+            }
+        }
+        if raw.len() >= MAX_HTTP_HEADER_BYTES {
+            return .Err("proxy CONNECT response headers exceed 64 KiB limit")
+        }
+        let got = match http_conn_read_raw(conn, mut one.slice_mut(0u64, 1u64)) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        if got == -2i64 {
+            return .Err("proxy CONNECT read timed out")
+        }
+        if got <= 0i64 {
+            return .Err("proxy closed connection before completing CONNECT headers")
+        }
+        raw.push(one.view_of()[0u64])
+    }
+}
+
+priv linear struct HttpPoolState {
+    idle: Vec<UpstreamConn>,
+    vpn_proxy_url: str,
+}
+
+/// Shared HTTP/1.1 connection pool backed by audited OpenSSL (`kiro_crypto.TlsCtx`).
+/// `tls_ctx` lives outside the idle-list mutex so concurrent TLS handshakes never block
+/// other threads popping/pushing idle connections.
+/// Retires idle sockets after 240s (`HTTP1_POOL_IDLE_NS`).
+pub struct HttpPool {
+    priv tls_ctx: std.sync.Shared<std.sync.Mutex<kiro_crypto.TlsCtx>>,
+    priv inner: std.sync.Shared<std.sync.Mutex<HttpPoolState>>,
+}
+
+pub fn HttpPool.new(vpn_proxy_url: str = "", alpn_h2: bool = false) -> Result<HttpPool, str> needs { kiro_crypto.Native } {
+    let ctx: kiro_crypto.TlsCtx = try {
+        kiro_crypto.TlsCtx.new(alpn_h2)?
+    } catch {
+        e => return .Err(e.message)
+    }
+    let st = HttpPoolState {
+        idle: Vec.new_linear<UpstreamConn>(),
+        vpn_proxy_url: vpn_proxy_url.clone(),
+    }
+    .Ok(HttpPool {
+        tls_ctx: std.sync.Shared.new_mutex<kiro_crypto.TlsCtx>(move ctx),
+        inner: std.sync.Shared.new_mutex<HttpPoolState>(move st),
+    })
+}
+
+pub fn HttpPool.share(p: HttpPool) -> HttpPool {
+    HttpPool {
+        tls_ctx: std.sync.Shared.share<std.sync.Mutex<kiro_crypto.TlsCtx>>(p.tls_ctx),
+        inner: std.sync.Shared.share<std.sync.Mutex<HttpPoolState>>(p.inner),
+    }
+}
+
+pub fn HttpPool.release(move p: HttpPool) needs { kiro_crypto.Native } {
+    let HttpPool { tls_ctx, inner } = move p
+    std.sync.Shared.release_mutex_with<HttpPoolState>(move inner, |move st| {
+        let HttpPoolState { idle, vpn_proxy_url: _ } = move st
+        idle.drain_with(|move c| { c.close() })
+    })
+    std.sync.Shared.release_mutex_with<kiro_crypto.TlsCtx>(move tls_ctx, |move ctx| {
+        kiro_crypto.TlsCtx.close(move ctx)
+    })
+}
+
+pub fn HttpPool.vpn_proxy_url(p: HttpPool) -> str {
+    std.sync.Shared.with_mutex<HttpPoolState, str>(p.inner, |mut st| { st.vpn_proxy_url.clone() })
+}
+
+priv fn http_pool_take_idle(
+    pool: HttpPool,
+    is_https: bool,
+    host: str,
+    port: u16,
+    proxy_key: str,
+    now_ns: u64,
+) -> Option<UpstreamConn> needs { kiro_crypto.Native } {
+    let stale = Vec.new_linear<UpstreamConn>()
+    let found: Option<UpstreamConn> = std.sync.Shared.with_mutex<HttpPoolState, Option<UpstreamConn>>(
+        pool.inner,
+        |mut st| {
+            // Scan from back (LIFO) for matching non-expired connection; evict expired ones.
+            let idx = st.idle.len()
+            let picked: Option<UpstreamConn> = .None
+            while idx > 0u64 {
+                idx -= 1u64
+                let expired = now_ns >= st.idle[idx].last_used_ns
+                    && (now_ns - st.idle[idx].last_used_ns) >= HTTP1_POOL_IDLE_NS
+                if expired {
+                    if st.idle.try_remove(idx) is .Some(dead) {
+                        stale.push_linear(move dead)
+                    }
+                    continue
+                }
+                if picked.is_none()
+                    && st.idle[idx].is_https == is_https
+                    && st.idle[idx].port == port
+                    && st.idle[idx].host == host
+                    && st.idle[idx].proxy_key == proxy_key
+                {
+                    let prev = std.mem.replace<Option<UpstreamConn>>(mut picked, st.idle.try_remove(idx))
+                    if move prev is .Some(old) { old.close() }
+                }
+            }
+            move picked
+        },
+    )
+    stale.drain_with(|move c| { c.close() })
+    found
+}
+
+priv fn http_pool_return_idle(
+    pool: HttpPool,
+    move conn: UpstreamConn,
+    now_ns: u64,
+) needs { kiro_crypto.Native } {
+    conn.last_used_ns = now_ns
+    conn.read_buf = Vec.new<u8>()
+    conn.read_pos = 0u64
+    let bucket_https = conn.is_https
+    let bucket_host = conn.host.clone()
+    let bucket_port = conn.port
+    let bucket_proxy = conn.proxy_key.clone()
+    let evicted = Vec.new_linear<UpstreamConn>()
+    std.sync.Shared.with_mutex<HttpPoolState, ()>(pool.inner, |mut st| {
+        // Enforce HTTP1_POOL_MAX_IDLE per (scheme, host, port, proxy) bucket,
+        // evicting the oldest idle connection in THAT bucket only.
+        let bucket_count: u64 = 0u64
+        let oldest_idx: Option<u64> = .None
+        for i in 0u64..st.idle.len() {
+            if st.idle[i].is_https == bucket_https
+                && st.idle[i].port == bucket_port
+                && st.idle[i].host == bucket_host
+                && st.idle[i].proxy_key == bucket_proxy
+            {
+                if oldest_idx.is_none() {
+                    oldest_idx = .Some(i)
+                }
+                bucket_count += 1u64
+            }
+        }
+        if bucket_count >= HTTP1_POOL_MAX_IDLE {
+            if oldest_idx is .Some(ev_idx) {
+                if st.idle.try_remove(ev_idx) is .Some(old) {
+                    evicted.push_linear(move old)
+                }
+            }
+        }
+        st.idle.push_linear(move conn)
+    })
+    evicted.drain_with(|move c| { c.close() })
+}
+
+priv fn http_proxy_auth_header(userinfo: Option<str>) -> Option<str> {
+    match userinfo {
+        .Some(ui) if !ui.is_empty() => .Some("Basic ${base64_encode_std(ui)}"),
+        _ => .None,
+    }
+}
+
+// ----- RFC 1928 / RFC 1929 SOCKS5 protocol helpers ------------------------------------------
+
+priv fn socks5_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i32() + 10i32
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i32() + 10i32
+    } else {
+        -1i32
+    }
+}
+
+priv fn socks5_percent_decode(raw: str) -> Vec<u8> {
+    let n = raw.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2u64 < n {
+            let hi = socks5_hex_val(raw.byte(i + 1u64))
+            let lo = socks5_hex_val(raw.byte(i + 2u64))
+            if hi >= 0i32 && lo >= 0i32 {
+                out.push(((hi << 4i32) | lo).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+priv fn socks5_parse_ipv4(host: str) -> Option<[u8; 4]> {
+    let parts = kiro_core.str_split_byte(host, '.')
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..4u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3u64 {
+            return .None
+        }
+        let val: u64 = 0u64
+        for j in 0u64..p.len() {
+            let b = p.byte(j)
+            if !kiro_core.is_ascii_digit(b) {
+                return .None
+            }
+            val = val * 10u64 + (b - '0').to_u64()
+        }
+        if val > 255u64 {
+            return .None
+        }
+        out[i] = val.to_u8()
+    }
+    .Some(out)
+}
+
+priv fn socks5_parse_ipv6_group(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4u64 {
+        return .None
+    }
+    let val: u32 = 0u32
+    for i in 0u64..s.len() {
+        let hv = socks5_hex_val(s.byte(i))
+        if hv < 0i32 {
+            return .None
+        }
+        val = (val << 4u32) | hv.to_u32()
+    }
+    .Some(val.to_u16())
+}
+
+priv fn socks5_parse_ipv6(raw_host: str) -> Option<Vec<u8>> {
+    let host = raw_host.clone()
+    if host.len() >= 2u64 && host.byte(0u64) == '[' && host.byte(host.len() - 1u64) == ']' {
+        host = host[1u64..(host.len() - 1u64)].clone()
+    }
+    if !kiro_core.str_contains(host, ":") {
+        return .None
+    }
+    // Reject multiple `::` compressions.
+    let head_words = Vec.new<u16>()
+    let tail_words = Vec.new<u16>()
+    let has_compress = false
+    match kiro_core.find_substr(host, "::", 0u64) {
+        .Some(pos) => {
+            has_compress = true
+            let left = host[0u64..pos].clone()
+            let right = host[(pos + 2u64)..host.len()].clone()
+            if kiro_core.str_contains(right, "::") {
+                return .None
+            }
+            if !left.is_empty() {
+                let lparts = kiro_core.str_split_byte(left, ':')
+                for p in lparts {
+                    match socks5_parse_ipv6_group(p) {
+                        .Some(w) => head_words.push(w),
+                        .None => return .None,
+                    }
+                }
+            }
+            if !right.is_empty() {
+                let rparts = kiro_core.str_split_byte(right, ':')
+                for idx in 0u64..rparts.len() {
+                    let p = rparts[idx]
+                    if idx + 1u64 == rparts.len() && kiro_core.str_contains(p, ".") {
+                        match socks5_parse_ipv4(p) {
+                            .Some(ip4) => {
+                                tail_words.push((ip4[0u64].to_u16() << 8u16) | ip4[1u64].to_u16())
+                                tail_words.push((ip4[2u64].to_u16() << 8u16) | ip4[3u64].to_u16())
+                            },
+                            .None => return .None,
+                        }
+                    } else {
+                        match socks5_parse_ipv6_group(p) {
+                            .Some(w) => tail_words.push(w),
+                            .None => return .None,
+                        }
+                    }
+                }
+            }
+        },
+        .None => {
+            let parts = kiro_core.str_split_byte(host, ':')
+            for idx in 0u64..parts.len() {
+                let p = parts[idx]
+                if idx + 1u64 == parts.len() && kiro_core.str_contains(p, ".") {
+                    match socks5_parse_ipv4(p) {
+                        .Some(ip4) => {
+                            head_words.push((ip4[0u64].to_u16() << 8u16) | ip4[1u64].to_u16())
+                            head_words.push((ip4[2u64].to_u16() << 8u16) | ip4[3u64].to_u16())
+                        },
+                        .None => return .None,
+                    }
+                } else {
+                    match socks5_parse_ipv6_group(p) {
+                        .Some(w) => head_words.push(w),
+                        .None => return .None,
+                    }
+                }
+            }
+        },
+    }
+    let total_words = head_words.len() + tail_words.len()
+    if has_compress {
+        if total_words >= 8u64 {
+            return .None
+        }
+    } else if total_words != 8u64 {
+        return .None
+    }
+    let zero_words = 8u64 - total_words
+    let out = Vec.with_capacity<u8>(16u64)
+    for w in head_words {
+        out.push(((w >> 8u16) & 0xffu16).to_u8())
+        out.push((w & 0xffu16).to_u8())
+    }
+    for _ in 0u64..zero_words {
+        out.push(0u8)
+        out.push(0u8)
+    }
+    for w in tail_words {
+        out.push(((w >> 8u16) & 0xffu16).to_u8())
+        out.push((w & 0xffu16).to_u8())
+    }
+    .Some(move out)
+}
+
+/// Builds an RFC 1928 SOCKS5 method-selection greeting packet.
+/// Offers NO AUTH (`0x00`) alone when `!has_auth`, or NO AUTH + USERNAME/PASSWORD (`0x02`) when `has_auth`.
+pub fn socks5_build_greeting(has_auth: bool) -> Vec<u8> {
+    if has_auth {
+        let out = Vec.with_capacity<u8>(4u64)
+        out.push(0x05u8)
+        out.push(0x02u8)
+        out.push(0x00u8)
+        out.push(0x02u8)
+        out
+    } else {
+        let out = Vec.with_capacity<u8>(3u64)
+        out.push(0x05u8)
+        out.push(0x01u8)
+        out.push(0x00u8)
+        out
+    }
+}
+
+/// Builds an RFC 1929 SOCKS5 username/password subnegotiation packet from URL `userinfo` (`user:pass`).
+/// Percent-decodes username and password and validates that each fits in a single octet (<= 255 bytes).
+pub fn socks5_build_userpass(userinfo: str) -> Result<Vec<u8>, str> {
+    let u_bytes = Vec.new<u8>()
+    let p_bytes = Vec.new<u8>()
+    match kiro_core.str_split_once_byte(userinfo, ':') {
+        .Some((u_raw, p_raw)) => {
+            u_bytes = socks5_percent_decode(u_raw)
+            p_bytes = socks5_percent_decode(p_raw)
+        },
+        .None => {
+            u_bytes = socks5_percent_decode(userinfo)
+        },
+    }
+    if u_bytes.len() > 255u64 {
+        return .Err("SOCKS5 username exceeds 255-byte RFC 1929 limit")
+    }
+    if p_bytes.len() > 255u64 {
+        return .Err("SOCKS5 password exceeds 255-byte RFC 1929 limit")
+    }
+    let out = Vec.with_capacity<u8>(3u64 + u_bytes.len() + p_bytes.len())
+    out.push(0x01u8)
+    out.push(u_bytes.len().to_u8())
+    for b in u_bytes {
+        out.push(b)
+    }
+    out.push(p_bytes.len().to_u8())
+    for b in p_bytes {
+        out.push(b)
+    }
+    .Ok(move out)
+}
+
+/// Builds an RFC 1928 SOCKS5 CONNECT request packet:
+/// `[VER=0x05, CMD=0x01, RSV=0x00, ATYP, DST.ADDR, DST.PORT(big-endian)]`.
+/// Supports IPv4 (`0x01`), IPv6 (`0x04`, bracketed or bare), and DOMAINNAME (`0x03`, len <= 255).
+pub fn socks5_build_connect(host: str, port: u16) -> Result<Vec<u8>, str> {
+    let clean = kiro_core.str_trim(host)
+    if clean.len() >= 2u64 && clean.byte(0u64) == '[' && clean.byte(clean.len() - 1u64) == ']' {
+        clean = clean[1u64..(clean.len() - 1u64)].clone()
+    }
+    if clean.is_empty() {
+        return .Err("SOCKS5 CONNECT target host is empty")
+    }
+    let out = Vec.with_capacity<u8>(32u64)
+    out.push(0x05u8)
+    out.push(0x01u8)
+    out.push(0x00u8)
+    if socks5_parse_ipv4(clean) is .Some(ip4) {
+        out.push(0x01u8)
+        for i in 0u64..4u64 {
+            out.push(ip4[i])
+        }
+    } else if socks5_parse_ipv6(clean) is .Some(ip6) {
+        out.push(0x04u8)
+        for b in ip6 {
+            out.push(b)
+        }
+    } else {
+        if clean.len() > 255u64 {
+            return .Err("SOCKS5 target domain exceeds 255-byte RFC 1928 limit")
+        }
+        out.push(0x03u8)
+        out.push(clean.len().to_u8())
+        for i in 0u64..clean.len() {
+            out.push(clean.byte(i))
+        }
+    }
+    out.push(((port >> 8u16) & 0xffu16).to_u8())
+    out.push((port & 0xffu16).to_u8())
+    .Ok(move out)
+}
+
+/// Maps an RFC 1928 SOCKS5 reply code (`REP`) to a human-readable description.
+pub fn socks5_reply_error(rep: u8) -> str {
+    if rep == 0x00u8 { "succeeded" }
+    else if rep == 0x01u8 { "general SOCKS server failure" }
+    else if rep == 0x02u8 { "connection not allowed by ruleset" }
+    else if rep == 0x03u8 { "network unreachable" }
+    else if rep == 0x04u8 { "host unreachable" }
+    else if rep == 0x05u8 { "connection refused" }
+    else if rep == 0x06u8 { "TTL expired" }
+    else if rep == 0x07u8 { "command not supported" }
+    else if rep == 0x08u8 { "address type not supported" }
+    else { "unassigned SOCKS5 error (code $rep)" }
+}
+
+/// Validates a 4-byte RFC 1928 SOCKS5 reply header `[VER, REP, RSV, ATYP]` and returns `ATYP`.
+pub fn socks5_parse_reply_head(head: [u8]) -> Result<u8, str> {
+    if head.len() < 4u64 {
+        return .Err("truncated SOCKS5 reply header")
+    }
+    if head[0u64] != 0x05u8 {
+        return .Err("invalid SOCKS5 reply version: ${head[0u64]}")
+    }
+    if head[1u64] != 0x00u8 {
+        return .Err("SOCKS5 CONNECT failed: ${socks5_reply_error(head[1u64])}")
+    }
+    let atyp = head[3u64]
+    if atyp != 0x01u8 && atyp != 0x03u8 && atyp != 0x04u8 {
+        return .Err("SOCKS5 reply has unsupported address type: $atyp")
+    }
+    .Ok(atyp)
+}
+
+priv fn socks5_tcp_write_all(fd: i32, data: [u8]) -> Result<(), str> needs { kiro_crypto.Native } {
+    let total = data.len()
+    let written: u64 = 0u64
+    while written < total {
+        let slice = data[written..total]
+        let n_res: Result<i64, str> = try {
+            .Ok(kiro_crypto.tcp_write_some(fd, slice)?)
+        } catch {
+            e => .Err(e.message)
+        }
+        match n_res {
+            .Ok(n) if n > 0i64 => { written += n.to_u64() },
+            .Ok(n) if n == -2i64 => return .Err("SOCKS5 proxy write timed out"),
+            .Ok(_) => return .Err("SOCKS5 proxy closed connection during write"),
+            .Err(e) => return .Err("SOCKS5 proxy write failed: $e"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn socks5_tcp_read_exact(fd: i32, count: u64) -> Result<Vec<u8>, str> needs { kiro_crypto.Native } {
+    let out = Vec.with_capacity<u8>(count)
+    while out.len() < count {
+        let need = count - out.len()
+        let tmp = std.bytes.Bytes.zeroed(need)
+        let n_res: Result<i64, str> = try {
+            .Ok(kiro_crypto.tcp_read_into(fd, mut tmp.slice_mut(0u64, need))?)
+        } catch {
+            e => .Err(e.message)
+        }
+        match n_res {
+            .Ok(n) if n > 0i64 => {
+                let got = n.to_u64()
+                let vec = tmp.into_vec()
+                for i in 0u64..got {
+                    out.push(vec[i])
+                }
+            },
+            .Ok(n) if n == -2i64 => return .Err("SOCKS5 proxy read timed out"),
+            .Ok(_) => return .Err("SOCKS5 proxy closed connection unexpectedly"),
+            .Err(e) => return .Err("SOCKS5 proxy read failed: $e"),
+        }
+    }
+    .Ok(move out)
+}
+
+/// Builds a SOCKS4 or SOCKS4a CONNECT request packet:
+/// `[VN=0x04, CD=0x01, DSTPORT(2B BE), DSTIP(4B), USERID..., 0x00, (DOMAIN..., 0x00 if SOCKS4a)]`.
+/// If `host` is an IPv4 literal, uses SOCKS4 IPv4 mode; otherwise uses SOCKS4a (`0.0.0.1` + domain)
+/// when `allow_socks4a` is true (or fails when `allow_socks4a` is false and no IPv4 was resolved).
+pub fn socks4_build_connect(
+    host: str,
+    port: u16,
+    userinfo: Option<str> = .None,
+    allow_socks4a: bool = true,
+) -> Result<Vec<u8>, str> {
+    let clean = kiro_core.str_trim(host)
+    if clean.is_empty() {
+        return .Err("SOCKS4 CONNECT target host is empty")
+    }
+    let user_bytes = Vec.new<u8>()
+    if userinfo is .Some(ui) && !ui.is_empty() {
+        let raw_user = match kiro_core.str_split_once_byte(ui, ':') {
+            .Some((u, _)) => u,
+            .None => ui.clone(),
+        }
+        let dec = socks5_percent_decode(raw_user)
+        for b in dec {
+            if b != 0u8 { user_bytes.push(b) }
+        }
+    }
+    let out = Vec.with_capacity<u8>(16u64 + user_bytes.len() + clean.len())
+    out.push(0x04u8)
+    out.push(0x01u8)
+    out.push(((port >> 8u16) & 0xffu16).to_u8())
+    out.push((port & 0xffu16).to_u8())
+    if socks5_parse_ipv4(clean) is .Some(ip4) {
+        for i in 0u64..4u64 { out.push(ip4[i]) }
+        for b in user_bytes { out.push(b) }
+        out.push(0x00u8)
+        return .Ok(move out)
+    }
+    if !allow_socks4a {
+        return .Err("SOCKS4 requires an IPv4 target address (use socks4a:// for remote DNS): '$clean'")
+    }
+    // SOCKS4a extension: DSTIP = 0.0.0.1 followed by NUL-terminated domain.
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x01u8)
+    for b in user_bytes { out.push(b) }
+    out.push(0x00u8)
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        if b == 0u8 {
+            return .Err("SOCKS4a target domain contains NUL byte")
+        }
+        out.push(b)
+    }
+    out.push(0x00u8)
+    .Ok(move out)
+}
+
+/// Validates an 8-byte SOCKS4 / SOCKS4a reply `[VN=0x00, CD=0x5A, ...]`.
+pub fn socks4_parse_reply(reply: [u8]) -> Result<(), str> {
+    if reply.len() < 8u64 {
+        return .Err("truncated SOCKS4 reply")
+    }
+    if reply[0u64] != 0x00u8 {
+        return .Err("invalid SOCKS4 reply version: ${reply[0u64]}")
+    }
+    let code = reply[1u64]
+    if code == 0x5au8 {
+        return .Ok(())
+    }
+    if code == 0x5bu8 {
+        return .Err("SOCKS4 CONNECT request rejected or failed")
+    }
+    if code == 0x5cu8 {
+        return .Err("SOCKS4 CONNECT failed: client identd unreachable")
+    }
+    if code == 0x5du8 {
+        return .Err("SOCKS4 CONNECT failed: client identd user ID mismatch")
+    }
+    .Err("SOCKS4 CONNECT failed with status code $code")
+}
+
+/// Performs a SOCKS4 / SOCKS4a CONNECT handshake on TCP `fd`.
+/// Note: Local DNS resolution requires `std.sys.Dns`, which is not in the worker-safe
+/// `HttpPool` service set; for `socks4://` with a non-IPv4 hostname we fall back to SOCKS4a
+/// domain encoding (`0.0.0.1` + domain) so hostnames still tunnel cleanly through SOCKS4a proxies.
+priv fn socks4_handshake(
+    fd: i32,
+    target: ParsedUrl,
+    px: ParsedUrl,
+) -> Result<(), str> needs { kiro_crypto.Native } {
+    let pkt = match socks4_build_connect(target.host, target.port, px.userinfo, true) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    match socks5_tcp_write_all(fd, pkt.view_of()) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    let rep = match socks5_tcp_read_exact(fd, 8u64) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    socks4_parse_reply(rep.view_of())
+}
+
+/// Performs a full RFC 1928 (and RFC 1929 when userinfo is set) SOCKS5/SOCKS5H handshake on TCP `fd`.
+/// Note: `socks5://` and `socks5h://` send IPv4 (`0x01`) / IPv6 (`0x04`) when `target.host` is an
+/// IP literal and fall back to RFC 1928 domain (`0x03`) for hostnames (local DNS resolution is not
+/// required because `ATYP=0x03` is universally supported by SOCKS5 proxies without adding `std.sys.Dns`
+/// to every `HttpPool` caller).
+priv fn socks5_handshake(
+    fd: i32,
+    target: ParsedUrl,
+    px: ParsedUrl,
+) -> Result<(), str> needs { kiro_crypto.Native } {
+    let has_auth = match px.userinfo {
+        .Some(ui) if !ui.is_empty() => true,
+        _ => false,
+    }
+    let greeting = socks5_build_greeting(has_auth)
+    match socks5_tcp_write_all(fd, greeting.view_of()) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    let sel = match socks5_tcp_read_exact(fd, 2u64) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    if sel[0u64] != 0x05u8 {
+        return .Err("invalid SOCKS5 greeting version: ${sel[0u64]}")
+    }
+    let method = sel[1u64]
+    if method == 0xffu8 {
+        return .Err("SOCKS5 proxy rejected all offered authentication methods")
+    }
+    if method == 0x02u8 {
+        let ui = match px.userinfo {
+            .Some(u) if !u.is_empty() => u.clone(),
+            _ => return .Err("SOCKS5 proxy required username/password authentication"),
+        }
+        let auth_pkt = match socks5_build_userpass(ui) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match socks5_tcp_write_all(fd, auth_pkt.view_of()) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(e),
+        }
+        let auth_rep = match socks5_tcp_read_exact(fd, 2u64) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        if auth_rep[0u64] != 0x01u8 {
+            return .Err("invalid SOCKS5 RFC 1929 auth reply version: ${auth_rep[0u64]}")
+        }
+        if auth_rep[1u64] != 0x00u8 {
+            return .Err("SOCKS5 username/password authentication failed (status ${auth_rep[1u64]})")
+        }
+    } else if method != 0x00u8 {
+        return .Err("SOCKS5 proxy selected unsupported authentication method: $method")
+    }
+
+    let connect_pkt = match socks5_build_connect(target.host, target.port) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    match socks5_tcp_write_all(fd, connect_pkt.view_of()) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    let rep_head = match socks5_tcp_read_exact(fd, 4u64) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let atyp = match socks5_parse_reply_head(rep_head.view_of()) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    // Drain BND.ADDR + BND.PORT according to ATYP.
+    if atyp == 0x01u8 {
+        match socks5_tcp_read_exact(fd, 6u64) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+    } else if atyp == 0x03u8 {
+        let len_buf = match socks5_tcp_read_exact(fd, 1u64) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        let rem = len_buf[0u64].to_u64() + 2u64
+        match socks5_tcp_read_exact(fd, rem) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+    } else if atyp == 0x04u8 {
+        match socks5_tcp_read_exact(fd, 18u64) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}
+
+priv fn http_dial_fresh(
+    pool: HttpPool,
+    target: ParsedUrl,
+    proxy: Option<ParsedUrl>,
+    proxy_key: str,
+    connect_timeout_ms: i32,
+    now_ns: u64,
+) -> Result<UpstreamConn, str> needs { kiro_crypto.Native } {
+    let dial_host = match proxy {
+        .Some(p) => p.host.clone(),
+        .None => target.host.clone(),
+    }
+    let dial_port = match proxy {
+        .Some(p) => p.port,
+        .None => target.port,
+    }
+    let fd: i32 = try {
+        kiro_crypto.tcp_connect(dial_host, dial_port, connect_timeout_ms)?
+    } catch {
+        e => return .Err(e.message)
+    }
+
+    let proxy_is_socks5 = match proxy {
+        .Some(px) => px.is_socks5(),
+        .None => false,
+    }
+    let proxy_is_socks4 = match proxy {
+        .Some(px) => px.is_socks4(),
+        .None => false,
+    }
+    let proxy_is_https = match proxy {
+        .Some(px) => px.is_https(),
+        .None => false,
+    }
+
+    // For SOCKS5/SOCKS5H proxies, run RFC 1928 (+ RFC 1929 auth) handshake for BOTH http:// and https://.
+    if proxy_is_socks5 {
+        if proxy is .Some(px) {
+            kiro_crypto.tcp_set_timeout(fd, connect_timeout_ms)
+            match socks5_handshake(fd, target.clone(), px) {
+                .Ok(()) => {},
+                .Err(e) => {
+                    kiro_crypto.tcp_close(fd)
+                    return .Err(e)
+                },
+            }
+        }
+    } else if proxy_is_socks4 {
+        if proxy is .Some(px) {
+            kiro_crypto.tcp_set_timeout(fd, connect_timeout_ms)
+            match socks4_handshake(fd, target.clone(), px) {
+                .Ok(()) => {},
+                .Err(e) => {
+                    kiro_crypto.tcp_close(fd)
+                    return .Err(e)
+                },
+            }
+        }
+    }
+
+    // Handle `https://` proxies by wrapping the proxy TCP socket in OpenSSL TLS
+    // (with proxy host SNI) without locking HttpPool.inner.
+    if proxy_is_https {
+        if proxy is .Some(px) {
+            kiro_crypto.tcp_set_timeout(fd, connect_timeout_ms)
+            let proxy_tls: kiro_crypto.TlsConn = try {
+                kiro_crypto.TlsConn.connect_fd_shared(pool.tls_ctx, fd, px.host)?
+            } catch {
+                e => {
+                    kiro_crypto.tcp_close(fd)
+                    return .Err("HTTPS proxy TLS handshake failed for ${px.host}: ${e.message}")
+                }
+            }
+            if !target.is_https() {
+                // Plain http:// target forwarded over an https:// proxy: send absolute-URI
+                // HTTP/1.1 requests directly over the proxy TLS session.
+                return .Ok(UpstreamConn {
+                    fd,
+                    tls: .Some(move proxy_tls),
+                    is_https: false,
+                    host: target.host.clone(),
+                    port: target.port,
+                    proxy_key: proxy_key.clone(),
+                    last_used_ns: now_ns,
+                    read_buf: Vec.new<u8>(),
+                    read_pos: 0u64,
+                })
+            }
+            // HTTPS target through an HTTPS proxy requires stacked inner TLS over the
+            // outer proxy TLS session (custom OpenSSL BIO_METHOD not in frozen FFI allowlist).
+            // Issue CONNECT over outer TLS only when stacked BIO is available; fail explicitly
+            // instead of silently sending plaintext or leaking unencrypted target traffic.
+            kiro_crypto.TlsConn.close(move proxy_tls)
+            kiro_crypto.tcp_close(fd)
+            return .Err("HTTPS target over https:// proxy requires nested TLS BIO support (use http://, socks5://, or socks5h:// proxy)")
+        }
+    }
+
+    // For HTTPS through an HTTP proxy (non-SOCKS, non-HTTPS proxy), issue HTTP CONNECT before OpenSSL TLS handshake.
+    if target.is_https() {
+        if !proxy_is_socks5 && !proxy_is_socks4 {
+            if proxy is .Some(px) {
+                let connect_req = std.text.with_capacity(256u64)
+                connect_req.push("CONNECT ${target.host}:${target.port} HTTP/1.1\r\n")
+                connect_req.push("Host: ${target.host}:${target.port}\r\n")
+                if http_proxy_auth_header(px.userinfo) is .Some(auth) {
+                    connect_req.push("Proxy-Authorization: $auth\r\n")
+                }
+                connect_req.push("Proxy-Connection: Keep-Alive\r\n\r\n")
+                let plain_conn = UpstreamConn {
+                    fd,
+                    tls: .None,
+                    is_https: false,
+                    host: target.host.clone(),
+                    port: target.port,
+                    proxy_key: proxy_key.clone(),
+                    last_used_ns: now_ns,
+                    read_buf: Vec.new<u8>(),
+                    read_pos: 0u64,
+                }
+                match http_conn_write_all(plain_conn, connect_req) {
+                    .Ok(()) => {},
+                    .Err(e) => {
+                        plain_conn.close()
+                        return .Err("proxy CONNECT write failed: $e")
+                    },
+                }
+                // Read exact CONNECT headers up to \r\n\r\n so no TLS bytes past the header
+                // are consumed from the kernel socket buffer before SSL_connect.
+                let head = match http_read_connect_head_exact(mut plain_conn) {
+                    .Ok(h) => h,
+                    .Err(e) => {
+                        plain_conn.close()
+                        return .Err("proxy CONNECT failed: $e")
+                    },
+                }
+                if head.status < 200u16 || head.status >= 300u16 {
+                    plain_conn.close()
+                    return .Err("proxy CONNECT rejected with HTTP ${head.status}")
+                }
+                // Disassemble plain_conn without closing fd (it will be wrapped by OpenSSL TLS).
+                let UpstreamConn { fd: tunnel_fd, tls: tunnel_tls, is_https: _, host: _, port: _, proxy_key: _, last_used_ns: _, read_buf: _, read_pos: _ } = move plain_conn
+                match move tunnel_tls {
+                    .Some(t) => kiro_crypto.TlsConn.close(move t),
+                    .None => {},
+                }
+                fd = tunnel_fd
+            }
+        }
+
+        // OpenSSL TLS handshake with SNI + hostname verification via Shared<TlsCtx>,
+        // WITHOUT holding HttpPool.inner mutex!
+        let tls_res: Result<kiro_crypto.TlsConn, str> = try {
+            .Ok(kiro_crypto.TlsConn.connect_fd_shared(pool.tls_ctx, fd, target.host)?)
+        } catch {
+            e => .Err(e.message)
+        }
+        match move tls_res {
+            .Ok(tls) => .Ok(UpstreamConn {
+                fd,
+                tls: .Some(move tls),
+                is_https: true,
+                host: target.host.clone(),
+                port: target.port,
+                proxy_key: proxy_key.clone(),
+                last_used_ns: now_ns,
+                read_buf: Vec.new<u8>(),
+                read_pos: 0u64,
+            }),
+            .Err(e) => {
+                kiro_crypto.tcp_close(fd)
+                .Err(e)
+            },
+        }
+    } else {
+        .Ok(UpstreamConn {
+            fd,
+            tls: .None,
+            is_https: false,
+            host: target.host.clone(),
+            port: target.port,
+            proxy_key: proxy_key.clone(),
+            last_used_ns: now_ns,
+            read_buf: Vec.new<u8>(),
+            read_pos: 0u64,
+        })
+    }
+}
+
+priv fn http_build_request_bytes(
+    req: HttpRequest,
+    target: ParsedUrl,
+    proxy: Option<ParsedUrl>,
+) -> Vec<u8> {
+    let is_http_proxy = match proxy {
+        .Some(px) => !px.is_socks(),
+        .None => false,
+    }
+    let use_absolute_uri = !target.is_https() && is_http_proxy
+    let req_target = if use_absolute_uri { req.url.clone() } else { target.path_and_query.clone() }
+    let head = std.text.with_capacity(512u64)
+    head.push("${req.method} $req_target HTTP/1.1\r\n")
+    let has_host = false
+    let has_cl = false
+    let has_conn = false
+    for h in req.headers {
+        if kiro_core.eq_ascii_ignore_case(h.name, "host") { has_host = true }
+        if kiro_core.eq_ascii_ignore_case(h.name, "content-length") { has_cl = true }
+        if kiro_core.eq_ascii_ignore_case(h.name, "connection") { has_conn = true }
+    }
+    if !has_host {
+        head.push("Host: ${target.host_header()}\r\n")
+    }
+    if use_absolute_uri {
+        if proxy is .Some(px) {
+            if http_proxy_auth_header(px.userinfo) is .Some(auth) {
+                head.push("Proxy-Authorization: $auth\r\n")
+            }
+        }
+    }
+    for h in req.headers {
+        head.push("${h.name}: ${h.value}\r\n")
+    }
+    if !has_cl && (!req.body.is_empty() || req.method == "POST" || req.method == "PUT" || req.method == "PATCH") {
+        head.push("Content-Length: ${req.body.len()}\r\n")
+    }
+    if !has_conn {
+        head.push("Connection: keep-alive\r\n")
+    }
+    head.push("\r\n")
+    let out = Vec.with_capacity<u8>(head.len() + req.body.len())
+    for i in 0u64..head.len() {
+        out.push(head.byte(i))
+    }
+    for i in 0u64..req.body.len() {
+        out.push(req.body[i])
+    }
+    out
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum BodyFraming {
+    Empty,
+    FixedLength,
+    Chunked,
+    UntilEof,
+}
+
+/// Streaming HTTP/1.1 response body reader over an `UpstreamConn`.
+/// Call `.finish(move s, pool)` after draining to return clean keep-alive connections to `HttpPool`,
+/// or `.close(move s)` to discard immediately.
+pub linear struct UpstreamStream {
+    priv conn: UpstreamConn,
+    priv framing: BodyFraming,
+    priv remaining: u64,
+    priv chunk_rem: u64,
+    priv need_chunk_crlf: bool,
+    priv done: bool,
+    priv reusable: bool,
+}
+
+pub fn UpstreamStream.close(move s: UpstreamStream) needs { kiro_crypto.Native } {
+    let UpstreamStream { conn, framing: _, remaining: _, chunk_rem: _, need_chunk_crlf: _, done: _, reusable: _ } = move s
+    conn.close()
+}
+
+/// Finishes the stream, returning the underlying socket to `pool` if keep-alive and cleanly drained.
+pub fn UpstreamStream.finish(move s: UpstreamStream, pool: HttpPool) needs { kiro_crypto.Native, std.sys.Clock } {
+    let UpstreamStream { conn, framing: _, remaining: _, chunk_rem: _, need_chunk_crlf: _, done, reusable } = move s
+    if done && reusable && conn.read_pos >= conn.read_buf.len() {
+        http_pool_return_idle(pool, move conn, kiro_core.mono_ns())
+    } else {
+        conn.close()
+    }
+}
+
+priv fn http_stream_take_buffered(mut s: UpstreamStream, max_bytes: u64) -> Vec<u8> {
+    let avail = s.conn.read_buf.len() - s.conn.read_pos
+    let take = if avail < max_bytes { avail } else { max_bytes }
+    let out = Vec.with_capacity<u8>(take)
+    let start = s.conn.read_pos
+    for i in start..(start + take) {
+        out.push(s.conn.read_buf[i])
+    }
+    s.conn.read_pos = start + take
+    if s.conn.read_pos >= s.conn.read_buf.len() {
+        s.conn.read_buf = Vec.new<u8>()
+        s.conn.read_pos = 0u64
+    }
+    out
+}
+
+priv fn http_stream_read_line(mut s: UpstreamStream) -> Result<str, str> needs { kiro_crypto.Native } {
+    http_conn_compact(mut s.conn)
+    loop {
+        if http_find_crlf(s.conn.read_buf.view_of(), 0u64) is .Some(end_pos) {
+            let line_bytes = std.bytes.Bytes.with_capacity(end_pos)
+            for i in 0u64..end_pos {
+                line_bytes.push_byte(s.conn.read_buf[i])
+            }
+            s.conn.read_pos = end_pos + 2u64
+            http_conn_compact(mut s.conn)
+            return .Ok(std.bytes.Bytes.into_str_lossy(move line_bytes))
+        }
+        if s.conn.read_buf.len() > 8192u64 {
+            return .Err("chunk header line exceeds 8 KiB")
+        }
+        match http_conn_fill(mut s.conn, 4096u64) {
+            .Ok(0u64) => return .Err("unexpected EOF while reading chunk line"),
+            .Ok(_) => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+}
+
+/// Reads the next decoded body chunk (`Ok(.None)` at clean end of stream).
+pub fn UpstreamStream.read_chunk(mut s: UpstreamStream) -> Result<Option<Vec<u8>>, str> needs { kiro_crypto.Native } {
+    if s.done {
+        return .Ok(.None)
+    }
+    match s.framing {
+        .Empty => {
+            s.done = true
+            .Ok(.None)
+        },
+        .FixedLength => {
+            if s.remaining == 0u64 {
+                s.done = true
+                return .Ok(.None)
+            }
+            if s.conn.read_pos >= s.conn.read_buf.len() {
+                match http_conn_fill(mut s.conn, 16_384u64) {
+                    .Ok(0u64) => {
+                        s.reusable = false
+                        return .Err("unexpected EOF before Content-Length completed")
+                    },
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        s.reusable = false
+                        return .Err(e.clone())
+                    },
+                }
+            }
+            let chunk = http_stream_take_buffered(mut s, s.remaining)
+            s.remaining -= chunk.len()
+            if s.remaining == 0u64 {
+                s.done = true
+            }
+            .Ok(.Some(move chunk))
+        },
+        .UntilEof => {
+            if s.conn.read_pos >= s.conn.read_buf.len() {
+                match http_conn_fill(mut s.conn, 16_384u64) {
+                    .Ok(0u64) => {
+                        s.done = true
+                        s.reusable = false
+                        return .Ok(.None)
+                    },
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        s.reusable = false
+                        return .Err(e.clone())
+                    },
+                }
+            }
+            let avail = s.conn.read_buf.len() - s.conn.read_pos
+            let chunk = http_stream_take_buffered(mut s, avail)
+            .Ok(.Some(move chunk))
+        },
+        .Chunked => {
+            loop {
+                if s.chunk_rem > 0u64 {
+                    if s.conn.read_pos >= s.conn.read_buf.len() {
+                        match http_conn_fill(mut s.conn, 16_384u64) {
+                            .Ok(0u64) => {
+                                s.reusable = false
+                                return .Err("unexpected EOF inside HTTP chunk")
+                            },
+                            .Ok(_) => {},
+                            .Err(e) => {
+                                s.reusable = false
+                                return .Err(e.clone())
+                            },
+                        }
+                    }
+                    let chunk = http_stream_take_buffered(mut s, s.chunk_rem)
+                    s.chunk_rem -= chunk.len()
+                    if s.chunk_rem == 0u64 {
+                        s.need_chunk_crlf = true
+                    }
+                    return .Ok(.Some(move chunk))
+                }
+                if s.need_chunk_crlf {
+                    match http_stream_read_line(mut s) {
+                        .Ok(_) => { s.need_chunk_crlf = false },
+                        .Err(e) => {
+                            s.reusable = false
+                            return .Err(e)
+                        },
+                    }
+                }
+                let size_line = match http_stream_read_line(mut s) {
+                    .Ok(l) => l,
+                    .Err(e) => {
+                        s.reusable = false
+                        return .Err(e)
+                    },
+                }
+                let sz = match http_parse_hex_u64(size_line) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        s.reusable = false
+                        return .Err(e)
+                    },
+                }
+                if sz == 0u64 {
+                    // Drain optional trailer lines until blank line.
+                    loop {
+                        match http_stream_read_line(mut s) {
+                            .Ok(tl) if tl.is_empty() => break,
+                            .Ok(_) => continue,
+                            .Err(_) => {
+                                s.reusable = false
+                                break
+                            },
+                        }
+                    }
+                    s.done = true
+                    return .Ok(.None)
+                }
+                s.chunk_rem = sz
+            }
+        },
+    }
+}
+
+/// Reads the entire response body up to `max_bytes` (default 16 MiB).
+pub fn UpstreamStream.read_all(mut s: UpstreamStream, max_bytes: u64 = 16_777_216u64) -> Result<Vec<u8>, str> needs { kiro_crypto.Native } {
+    let out = Vec.new<u8>()
+    loop {
+        match s.read_chunk() {
+            .Ok(.None) => return .Ok(move out),
+            .Ok(.Some(chunk)) => {
+                if out.len() + chunk.len() > max_bytes {
+                    s.reusable = false
+                    return .Err("upstream response body exceeded $max_bytes bytes")
+                }
+                for b in chunk { out.push(b) }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+priv struct HttpSendError {
+    message: str,
+    stale_retryable: bool,
+}
+
+/// Returns true if `method` is safe to retry after a write failure on a pooled keep-alive socket.
+priv fn http_is_idempotent_method(method: str) -> bool {
+    let up = kiro_core.to_ascii_upper(method)
+    up == "GET" || up == "HEAD" || up == "OPTIONS" || up == "PUT" || up == "DELETE"
+}
+
+priv fn http_send_on_conn(
+    move conn: UpstreamConn,
+    wire: [u8],
+    method: str,
+    read_timeout_ms: i32,
+) -> Result<(HttpResponseHead, UpstreamStream), HttpSendError> needs { kiro_crypto.Native } {
+    kiro_crypto.tcp_set_timeout(conn.fd, read_timeout_ms)
+    match http_conn_write_all(conn, wire) {
+        .Ok(()) => {},
+        .Err(e) => {
+            conn.close()
+            // Immediate write failure on a pooled socket (RST/broken pipe) is safe to retry
+            // unless it was a write timeout.
+            let timed_out = kiro_core.str_contains(e, "timed out")
+            return .Err(HttpSendError { message: e, stale_retryable: !timed_out })
+        },
+    }
+    let head = match http_read_response_head(mut conn) {
+        .Ok(h) => h,
+        .Err(e) => {
+            let had_partial_bytes = !conn.read_buf.is_empty()
+            conn.close()
+            // Only retry a pooled keep-alive socket on a clean immediate EOF with zero
+            // response bytes received (the server closed an idle keep-alive socket right
+            // before/as we wrote). NEVER retry a read timeout or a partial response on a
+            // non-idempotent POST/PATCH request!
+            let clean_eof = e == "upstream closed connection before sending HTTP headers"
+            let retryable = !had_partial_bytes && clean_eof
+            return .Err(HttpSendError { message: e, stale_retryable: retryable })
+        },
+    }
+    let no_body = method == "HEAD"
+        || (head.status >= 100u16 && head.status < 200u16)
+        || head.status == 204u16
+        || head.status == 304u16
+    let framing: BodyFraming = if no_body {
+        BodyFraming.Empty
+    } else if head.chunked {
+        BodyFraming.Chunked
+    } else if head.content_length is .Some(cl) {
+        if cl == 0u64 { BodyFraming.Empty } else { BodyFraming.FixedLength }
+    } else {
+        BodyFraming.UntilEof
+    }
+    let remaining: u64 = head.content_length ?? 0u64
+    let reusable = !head.connection_close && framing != BodyFraming.UntilEof
+    let done = framing == BodyFraming.Empty
+    let stream = UpstreamStream {
+        conn: move conn,
+        framing,
+        remaining,
+        chunk_rem: 0u64,
+        need_chunk_crlf: false,
+        done,
+        reusable,
+    }
+    .Ok((head, move stream))
+}
+
+/// Sends an HTTP/1.1 request over `HttpPool` and returns `(HttpResponseHead, UpstreamStream)`.
+/// If a pooled keep-alive socket fails with an immediate write error or clean zero-byte EOF
+/// before any response bytes arrive, transparently retries once on a fresh socket. Never retries
+/// a read timeout or partial response on a non-idempotent request.
+pub fn send_request_streaming(
+    pool: HttpPool,
+    req: HttpRequest,
+) -> Result<(HttpResponseHead, UpstreamStream), str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let target = match parse_url(req.url) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e),
+    }
+    if target.scheme != "http" && target.scheme != "https" {
+        return .Err("unsupported request URL scheme '${target.scheme}'")
+    }
+    let eff_proxy_str: Option<str> = match req.proxy_url {
+        .Some(p) if !p.is_empty() => .Some(p.clone()),
+        _ => {
+            let vpn = pool.vpn_proxy_url()
+            if vpn.is_empty() { .None } else { .Some(vpn) }
+        },
+    }
+    let proxy: Option<ParsedUrl> = match eff_proxy_str {
+        .Some(ps) => {
+            let normalized = if kiro_core.str_contains(ps, "://") { ps } else { "http://$ps" }
+            match parse_url(normalized) {
+                .Ok(pu) => .Some(pu),
+                .Err(e) => return .Err("invalid proxy URL: $e"),
+            }
+        },
+        .None => .None,
+    }
+    let proxy_key: str = eff_proxy_str ?? ""
+    let wire = http_build_request_bytes(req.clone(), target.clone(), proxy.clone())
+    let now_ns = kiro_core.mono_ns()
+
+    // Try a pooled keep-alive connection first; only retry on fresh socket when the pooled
+    // socket failed cleanly as stale (immediate write error or clean zero-byte EOF).
+    let pooled = http_pool_take_idle(pool, target.is_https(), target.host, target.port, proxy_key, now_ns)
+    if move pooled is .Some(idle_conn) {
+        match http_send_on_conn(move idle_conn, wire.view_of(), req.method, req.read_timeout_ms) {
+            .Ok(res) => return .Ok(move res),
+            .Err(se) => {
+                let can_retry = se.stale_retryable
+                    || (http_is_idempotent_method(req.method) && !kiro_core.str_contains(se.message, "timed out"))
+                if !can_retry {
+                    return .Err(se.message)
+                }
+                // Stale keep-alive socket; fall through to fresh dial.
+            },
+        }
+    }
+
+    let fresh = match http_dial_fresh(pool, target, proxy, proxy_key, req.connect_timeout_ms, now_ns) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err(e),
+    }
+    match http_send_on_conn(move fresh, wire.view_of(), req.method, req.read_timeout_ms) {
+        .Ok(res) => .Ok(move res),
+        .Err(se) => .Err(se.message),
+    }
+}
+
+/// Sends an HTTP/1.1 request, buffers the entire response body, and returns the connection to `pool`.
+pub fn send_request_buffered(
+    pool: HttpPool,
+    req: HttpRequest,
+    max_bytes: u64 = 16_777_216u64,
+) -> Result<(HttpResponseHead, Vec<u8>), str> needs { kiro_crypto.Native, std.sys.Clock } {
+    match send_request_streaming(pool, req) {
+        .Err(e) => .Err(e),
+        .Ok((head, stream)) => {
+            let body_res = stream.read_all(max_bytes)
+            UpstreamStream.finish(move stream, pool)
+            match body_res {
+                .Ok(bytes) => .Ok((head, move bytes)),
+                .Err(e) => .Err(e),
+            }
+        },
+    }
+}
+
+// ----- Proxy chain --------------------------------------------------------------------------
+
+pub fn proxy_schemes() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("http")
+    out.push("https")
+    out.push("socks5")
+    out.push("socks5h")
+    out.push("socks4")
+    out.push("socks4a")
+    out
+}
+
+/// Masks `scheme://user:pass@host` as `scheme://user:***@host`.
+pub fn mask_proxy(url: str) -> str {
+    let sep = match kiro_core.find_substr(url, "://", 0u64) {
+        .Some(p) => p,
+        .None => return url.clone(),
+    }
+    let rest_start = sep + 3u64
+    let at = match kiro_core.find_substr(url, "@", rest_start) {
+        .Some(p) => p,
+        .None => return url.clone(),
+    }
+    let slash = kiro_core.find_substr(url, "/", rest_start)
+    if slash is .Some(sp) && sp < at {
+        return url.clone()
+    }
+    let colon = match kiro_core.find_substr(url, ":", rest_start) {
+        .Some(c) if c < at => c,
+        _ => return url.clone(),
+    }
+    "${url[0u64..colon]}:***@${url[(at + 1u64)..url.len()]}"
+}
+
+pub fn normalize_proxy(raw: std.json.Value) -> Result<str, str> {
+    let s = match raw.as_str() {
+        .Some(v) => kiro_core.str_trim(v),
+        .None => return .Err("proxy must be a non-empty string"),
+    }
+    if s.is_empty() {
+        return .Err("proxy must be a non-empty string")
+    }
+    let schemes = proxy_schemes()
+    let candidate: str = if kiro_core.str_contains(s, "|") && !kiro_core.str_contains(s, "://") {
+        match kiro_core.str_split_once_byte(s, '|') {
+            .Some((sc, rest)) => {
+                let low = kiro_core.to_ascii_lower(kiro_core.str_trim(sc))
+                if !vec_contains_str(schemes.clone(), low) {
+                    return .Err("unsupported scheme '$low'; use one of http, https, socks5, socks5h, socks4, socks4a")
+                }
+                "$low://${kiro_core.str_trim(rest)}"
+            },
+            .None => s,
+        }
+    } else if !kiro_core.str_contains(s, "://") {
+        "http://$s"
+    } else {
+        s
+    }
+    let sep = match kiro_core.find_substr(candidate, "://", 0u64) {
+        .Some(p) => p,
+        .None => return .Err("could not parse '$candidate'"),
+    }
+    let scheme = kiro_core.to_ascii_lower(candidate[0u64..sep].clone())
+    if !vec_contains_str(schemes, scheme) {
+        return .Err("unsupported scheme '$scheme'; use one of http, https, socks5, socks5h, socks4, socks4a")
+    }
+    let after = candidate[(sep + 3u64)..candidate.len()].clone()
+    let hostpart = match kiro_core.find_substr(after, "@", 0u64) {
+        .Some(at) => after[(at + 1u64)..after.len()].clone(),
+        .None => after,
+    }
+    if hostpart.is_empty() || hostpart.byte(0u64) == '/' || hostpart.byte(0u64) == ':' {
+        return .Err("missing host in '$candidate'")
+    }
+    .Ok(candidate)
+}
+
+pub fn validate_proxies(entries: std.json.Value) -> Result<Vec<str>, str> {
+    if entries.is_null() {
+        return .Ok([])
+    }
+    let list = match entries {
+        .List { items } => items,
+        _ => return .Err("expected a list of proxies"),
+    }
+    let seen = Vec.new<str>()
+    for i in 0u64..list.len() {
+        let e = list.get(i)
+        let u = match normalize_proxy(e) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err),
+        }
+        if !vec_contains_str(seen.clone(), u) {
+            seen.push(u)
+        }
+    }
+    .Ok(seen)
+}
+
+priv struct ProxyChainState {
+    chain: Vec<str>,
+    cooldowns_ns: std.Map<str, u64>,
+}
+
+pub struct ProxyChain {
+    priv inner: std.sync.Shared<std.sync.Mutex<ProxyChainState>>,
+}
+
+pub fn ProxyChain.new() -> ProxyChain {
+    let st = ProxyChainState {
+        chain: [],
+        cooldowns_ns: std.Map.new<str, u64>(),
+    }
+    ProxyChain {
+        inner: std.sync.Shared.new_mutex<ProxyChainState>(move st),
+    }
+}
+
+pub fn ProxyChain.share(pc: ProxyChain) -> ProxyChain {
+    ProxyChain {
+        inner: std.sync.Shared.share<std.sync.Mutex<ProxyChainState>>(pc.inner),
+    }
+}
+
+pub fn ProxyChain.release(move pc: ProxyChain) {
+    let ProxyChain { inner } = move pc
+    std.sync.Shared.release_mutex<ProxyChainState>(move inner)
+}
+
+pub fn ProxyChain.load_from_store(pc: ProxyChain, store: Store) needs { kiro_sqlite.Native } {
+    let urls: Vec<str> = match load_setting(store, "proxy_chain") {
+        .Some(v) => match validate_proxies(v) {
+            .Ok(u) => u,
+            .Err(_) => [],
+        },
+        .None => [],
+    }
+    std.sync.Shared.with_mutex<ProxyChainState, ()>(pc.inner, |mut st| {
+        st.chain = urls.clone()
+        st.cooldowns_ns = std.Map.new<str, u64>()
+    })
+}
+
+pub fn ProxyChain.set_proxies(
+    pc: ProxyChain,
+    store: Store,
+    entries: std.json.Value,
+) -> Result<Vec<str>, str> needs { kiro_sqlite.Native } {
+    let urls = match validate_proxies(entries) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e),
+    }
+    let arr = Vec.with_capacity<std.json.Value>(urls.len())
+    for u in urls { arr.push(kiro_core.json_str(u)) }
+    match save_setting(store, "proxy_chain", kiro_core.json_list(move arr)) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    std.sync.Shared.with_mutex<ProxyChainState, ()>(pc.inner, |mut st| {
+        st.chain = urls.clone()
+        st.cooldowns_ns = std.Map.new<str, u64>()
+    })
+    .Ok(urls)
+}
+
+pub fn ProxyChain.record_failure(pc: ProxyChain, proxy_url: str, now_ns: u64) {
+    let until = now_ns + (PROXY_COOLDOWN_SECONDS * 1_000_000_000.0).to_u64()
+    std.sync.Shared.with_mutex<ProxyChainState, ()>(pc.inner, |mut st| {
+        st.cooldowns_ns.insert(proxy_url.clone(), until)
+    })
+}
+
+pub fn ProxyChain.record_success(pc: ProxyChain, proxy_url: str) {
+    std.sync.Shared.with_mutex<ProxyChainState, ()>(pc.inner, |mut st| {
+        let _ = st.cooldowns_ns.remove(proxy_url)
+    })
+}
+
+pub fn ProxyChain.attempt_order(pc: ProxyChain, now_ns: u64) -> Vec<str> {
+    std.sync.Shared.with_mutex<ProxyChainState, Vec<str>>(pc.inner, |mut st| {
+        let ready = Vec.new<str>()
+        let cooling = Vec.new<str>()
+        for u in st.chain {
+            let is_cool = match st.cooldowns_ns.index_of_opt(u) {
+                .Some(idx) => {
+                    let until = st.cooldowns_ns.values_view()[idx]
+                    if until > now_ns { true } else {
+                        let _ = st.cooldowns_ns.remove(u)
+                        false
+                    }
+                },
+                .None => false,
+            }
+            if is_cool { cooling.push(u.clone()) } else { ready.push(u.clone()) }
+        }
+        for c in cooling { ready.push(c.clone()) }
+        ready
+    })
+}
+
+pub fn ProxyChain.status_json(pc: ProxyChain, now_ns: u64) -> Vec<std.json.Value> {
+    std.sync.Shared.with_mutex<ProxyChainState, Vec<std.json.Value>>(pc.inner, |mut st| {
+        let out = Vec.with_capacity<std.json.Value>(st.chain.len())
+        for u in st.chain {
+            let is_cool = match st.cooldowns_ns.index_of_opt(u) {
+                .Some(idx) => st.cooldowns_ns.values_view()[idx] > now_ns,
+                .None => false,
+            }
+            let obj = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut obj, "url", kiro_core.json_str(mask_proxy(u)))
+            kiro_core.json_obj_set(mut obj, "cooling", kiro_core.json_bool(is_cool))
+            out.push(move obj)
+        }
+        out
+    })
+}
+
+// ----- Concurrency gate ---------------------------------------------------------------------
+
+priv struct ConcurrencyState {
+    max_global: u64,
+    max_per_account: u64,
+    queue_timeout_seconds: i64,
+    global_held: u64,
+    global_waiting: u64,
+    account_held: std.Map<str, u64>,
+    account_waiting: std.Map<str, u64>,
+    account_labels: std.Map<str, str>,
+}
+
+/// Pure-Blood non-cryptographic label fallback (used only if a caller never supplied a SHA-256
+/// label via `try_acquire_labeled` / `acquire_labeled` / `register_account_label`).
+/// Produces a 12-hex-char deterministic FNV-1a/64-like anonymization so raw filesystem paths
+/// or internal account IDs are NEVER exposed in `/api/dashboard/concurrency`.
+priv fn concurrency_fallback_label(id: str) -> str {
+    let lo: u64 = 2166136261u64
+    let hi: u64 = 2216829733u64
+    for i in 0u64..id.len() {
+        let b = id.byte(i).to_u64()
+        lo = ((lo ^ b) * 16777619u64) & 0xffffffffu64
+        hi = ((hi ^ (b + (i & 0xffu64))) * 2654435761u64) & 0xffffffffu64
+    }
+    let h: u64 = (hi << 32u64) | lo
+    let digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    let shift: u64 = 44u64
+    for _ in 0u64..12u64 {
+        let nib = ((h >> shift) & 0x0fu64)
+        out.push_byte(digits[nib])
+        if shift >= 4u64 { shift -= 4u64 }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "000000000000"
+}
+
+/// Thread-safe global + per-account in-flight concurrency limiter with timed queuing
+/// and live `reconfigure` support (`src/upstream/http.rs:ConcurrencyGate`).
+pub struct ConcurrencyGate {
+    priv inner: std.sync.Shared<std.sync.Mutex<ConcurrencyState>>,
+}
+
+pub fn ConcurrencyGate.new(
+    max_global: u64 = 0u64,
+    max_per_account: u64 = 0u64,
+    queue_timeout_seconds: i64 = 60i64,
+) -> ConcurrencyGate {
+    let st = ConcurrencyState {
+        max_global,
+        max_per_account,
+        queue_timeout_seconds,
+        global_held: 0u64,
+        global_waiting: 0u64,
+        account_held: std.Map.new<str, u64>(),
+        account_waiting: std.Map.new<str, u64>(),
+        account_labels: std.Map.new<str, str>(),
+    }
+    ConcurrencyGate {
+        inner: std.sync.Shared.new_mutex<ConcurrencyState>(move st),
+    }
+}
+
+pub fn ConcurrencyGate.share(g: ConcurrencyGate) -> ConcurrencyGate {
+    ConcurrencyGate {
+        inner: std.sync.Shared.share<std.sync.Mutex<ConcurrencyState>>(g.inner),
+    }
+}
+
+pub fn ConcurrencyGate.release(move g: ConcurrencyGate) {
+    let ConcurrencyGate { inner } = move g
+    std.sync.Shared.release_mutex<ConcurrencyState>(move inner)
+}
+
+/// Updates live concurrency limits (`PUT /api/dashboard/tunables`).
+pub fn ConcurrencyGate.reconfigure(
+    g: ConcurrencyGate,
+    max_global: u64,
+    max_per_account: u64,
+    queue_timeout_seconds: i64,
+) {
+    std.sync.Shared.with_mutex<ConcurrencyState, ()>(g.inner, |mut st| {
+        st.max_global = max_global
+        st.max_per_account = max_per_account
+        st.queue_timeout_seconds = queue_timeout_seconds
+    })
+}
+
+/// Registers the SHA-256 `account_label(account_id)` for an account so `status_json`
+/// renders the exact same 12-char label as `pool.blood` without needing `kiro_crypto.Native`
+/// on every status snapshot.
+pub fn ConcurrencyGate.register_label(
+    g: ConcurrencyGate,
+    account_id: str,
+    label: str,
+) {
+    if account_id.is_empty() || label.is_empty() { return }
+    std.sync.Shared.with_mutex<ConcurrencyState, ()>(g.inner, |mut st| {
+        st.account_labels.insert(account_id.clone(), label.clone())
+    })
+}
+
+priv fn concurrency_try_lock_slots(
+    mut st: ConcurrencyState,
+    account_id: str,
+    global_limit: u64,
+    account_limit: u64,
+    label: Option<str>,
+) -> bool {
+    let eff_global = if global_limit > 0u64 { global_limit } else { st.max_global }
+    let eff_acct = if account_limit > 0u64 { account_limit } else { st.max_per_account }
+    if eff_global > 0u64 && st.global_held >= eff_global {
+        return false
+    }
+    let cur_acct: u64 = if !account_id.is_empty() {
+        match st.account_held.index_of_opt(account_id) {
+            .Some(idx) => st.account_held.values_view()[idx],
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    if eff_acct > 0u64 && !account_id.is_empty() && cur_acct >= eff_acct {
+        return false
+    }
+    if eff_global > 0u64 {
+        st.global_held += 1u64
+    }
+    if eff_acct > 0u64 && !account_id.is_empty() {
+        st.account_held.insert(account_id.clone(), cur_acct + 1u64)
+        if label is .Some(lbl) && !lbl.is_empty() {
+            st.account_labels.insert(account_id.clone(), lbl.clone())
+        }
+    }
+    true
+}
+
+/// Attempts to acquire one global and one per-account concurrency slot immediately.
+/// Returns `true` if acquired, `false` if either configured limit is currently full.
+pub fn ConcurrencyGate.try_acquire(
+    g: ConcurrencyGate,
+    account_id: str,
+    global_limit: u64,
+    account_limit: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<ConcurrencyState, bool>(g.inner, |mut st| {
+        concurrency_try_lock_slots(mut st, account_id, global_limit, account_limit, .None)
+    })
+}
+
+/// Acquires one global and one per-account concurrency slot, waiting up to
+/// `queue_timeout_seconds` (falling back to the gate's configured timeout when `< 0`)
+/// while tracking accurate global and per-account `waiting` counters.
+/// Automatically records `account_label(account_id)` for anonymized status reporting.
+pub fn ConcurrencyGate.acquire(
+    g: ConcurrencyGate,
+    account_id: str,
+    global_limit: u64 = 0u64,
+    account_limit: u64 = 0u64,
+    queue_timeout_seconds: i64 = -1i64,
+) -> Result<(), str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let lbl: Option<str> = if !account_id.is_empty() {
+        .Some(account_label(account_id.clone()))
+    } else {
+        .None
+    }
+    // Fast path: acquire immediately without bumping waiting counters.
+    let (got, eff_timeout_s) = std.sync.Shared.with_mutex<ConcurrencyState, (bool, i64)>(g.inner, |mut st| {
+        let to = if queue_timeout_seconds >= 0i64 { queue_timeout_seconds } else { st.queue_timeout_seconds }
+        let ok = concurrency_try_lock_slots(mut st, account_id.clone(), global_limit, account_limit, lbl.clone())
+        (ok, to)
+    })
+    if got {
+        return .Ok(())
+    }
+    if eff_timeout_s <= 0i64 {
+        return .Err("concurrency queue timeout (0s)")
+    }
+
+    // Enter waiting queue with accurate global + per-account counters.
+    std.sync.Shared.with_mutex<ConcurrencyState, ()>(g.inner, |mut st| {
+        st.global_waiting += 1u64
+        if !account_id.is_empty() {
+            let prev: u64 = match st.account_waiting.index_of_opt(account_id) {
+                .Some(idx) => st.account_waiting.values_view()[idx],
+                .None => 0u64,
+            }
+            st.account_waiting.insert(account_id.clone(), prev + 1u64)
+            if lbl is .Some(l) {
+                st.account_labels.insert(account_id.clone(), l.clone())
+            }
+        }
+    })
+
+    let deadline_ns = kiro_core.mono_ns() + eff_timeout_s.to_u64() * 1_000_000_000u64
+    let acquired = false
+    while kiro_core.mono_ns() < deadline_ns {
+        std.sys.Clock.sleep(std.time.millis(10i64))
+        let ok = std.sync.Shared.with_mutex<ConcurrencyState, bool>(g.inner, |mut st| {
+            concurrency_try_lock_slots(mut st, account_id.clone(), global_limit, account_limit, lbl.clone())
+        })
+        if ok {
+            acquired = true
+            break
+        }
+    }
+
+    // Leave waiting queue on every exit path.
+    std.sync.Shared.with_mutex<ConcurrencyState, ()>(g.inner, |mut st| {
+        if st.global_waiting > 0u64 {
+            st.global_waiting -= 1u64
+        }
+        if !account_id.is_empty() {
+            if st.account_waiting.index_of_opt(account_id) is .Some(idx) {
+                let prev = st.account_waiting.values_view()[idx]
+                if prev <= 1u64 {
+                    let _ = st.account_waiting.remove(account_id)
+                } else {
+                    st.account_waiting.insert(account_id.clone(), prev - 1u64)
+                }
+            }
+        }
+    })
+
+    if acquired {
+        .Ok(())
+    } else {
+        .Err("concurrency queue timed out after ${eff_timeout_s}s")
+    }
+}
+
+/// Releases a previously acquired slot.
+pub fn ConcurrencyGate.release_slot(
+    g: ConcurrencyGate,
+    account_id: str,
+    global_limit: u64,
+    account_limit: u64,
+) {
+    std.sync.Shared.with_mutex<ConcurrencyState, ()>(g.inner, |mut st| {
+        let eff_global = if global_limit > 0u64 { global_limit } else { st.max_global }
+        let eff_acct = if account_limit > 0u64 { account_limit } else { st.max_per_account }
+        if (eff_global > 0u64 || st.global_held > 0u64) && st.global_held > 0u64 {
+            st.global_held -= 1u64
+        }
+        if (eff_acct > 0u64 || !account_id.is_empty()) && !account_id.is_empty() {
+            if st.account_held.index_of_opt(account_id) is .Some(idx) {
+                let prev = st.account_held.values_view()[idx]
+                if prev <= 1u64 {
+                    let _ = st.account_held.remove(account_id)
+                } else {
+                    st.account_held.insert(account_id.clone(), prev - 1u64)
+                }
+            }
+        }
+    })
+}
+
+/// Returns `(held, limit)` for `account_id`, or `.None` when account limit is 0 (unlimited).
+pub fn ConcurrencyGate.account_load(
+    g: ConcurrencyGate,
+    account_id: str,
+    account_limit: u64,
+) -> Option<(u64, u64)> {
+    let (held, eff_limit) = std.sync.Shared.with_mutex<ConcurrencyState, (u64, u64)>(g.inner, |mut st| {
+        let lim = if account_limit > 0u64 { account_limit } else { st.max_per_account }
+        let h: u64 = match st.account_held.index_of_opt(account_id) {
+            .Some(idx) => st.account_held.values_view()[idx],
+            .None => 0u64,
+        }
+        (h, lim)
+    })
+    if eff_limit == 0u64 {
+        return .None
+    }
+    .Some((held, eff_limit))
+}
+
+/// Returns a concurrency status snapshot with anonymized account keys (never raw paths/IDs).
+/// Uses `account_label(k)` (SHA-256 12-hex prefix) whenever `register_label`/`acquire` ran,
+/// and falls back to a deterministic anonymized 12-hex label otherwise.
+pub fn ConcurrencyGate.status_json(
+    g: ConcurrencyGate,
+    global_limit: u64,
+    account_limit: u64,
+    queue_timeout_seconds: i64,
+) -> std.json.Value {
+    std.sync.Shared.with_mutex<ConcurrencyState, std.json.Value>(g.inner, |mut st| {
+        let eff_global = if global_limit > 0u64 { global_limit } else { st.max_global }
+        let eff_acct = if account_limit > 0u64 { account_limit } else { st.max_per_account }
+        let eff_timeout = if queue_timeout_seconds > 0i64 { queue_timeout_seconds } else { st.queue_timeout_seconds }
+
+        let gobj = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut gobj, "limit", kiro_core.json_u64(eff_global))
+        kiro_core.json_obj_set(mut gobj, "held", kiro_core.json_u64(st.global_held))
+        kiro_core.json_obj_set(mut gobj, "waiting", kiro_core.json_u64(st.global_waiting))
+
+        let accts = kiro_core.json_empty_obj()
+        let seen = Vec.new<str>()
+        let ks = st.account_held.keys_view()
+        let vs = st.account_held.values_view()
+        for i in 0u64..ks.len() {
+            let raw_id = ks[i]
+            let held = vs[i]
+            let w: u64 = match st.account_waiting.index_of_opt(raw_id) {
+                .Some(wi) => st.account_waiting.values_view()[wi],
+                .None => 0u64,
+            }
+            if held == 0u64 && w == 0u64 { continue }
+            seen.push(raw_id.clone())
+            let anon = match st.account_labels.index_of_opt(raw_id) {
+                .Some(li) => st.account_labels.values_view()[li].clone(),
+                .None => concurrency_fallback_label(raw_id),
+            }
+            let aobj = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut aobj, "limit", kiro_core.json_u64(eff_acct))
+            kiro_core.json_obj_set(mut aobj, "held", kiro_core.json_u64(held))
+            kiro_core.json_obj_set(mut aobj, "waiting", kiro_core.json_u64(w))
+            kiro_core.json_obj_set(mut accts, anon, move aobj)
+        }
+        // Include any account with waiting > 0 even if held == 0.
+        let wks = st.account_waiting.keys_view()
+        let wvs = st.account_waiting.values_view()
+        for i in 0u64..wks.len() {
+            if wvs[i] == 0u64 || vec_contains_str(seen.clone(), wks[i]) { continue }
+            let raw_id = wks[i]
+            let anon = match st.account_labels.index_of_opt(raw_id) {
+                .Some(li) => st.account_labels.values_view()[li].clone(),
+                .None => concurrency_fallback_label(raw_id),
+            }
+            let aobj = kiro_core.json_empty_obj()
+            kiro_core.json_obj_set(mut aobj, "limit", kiro_core.json_u64(eff_acct))
+            kiro_core.json_obj_set(mut aobj, "held", kiro_core.json_u64(0u64))
+            kiro_core.json_obj_set(mut aobj, "waiting", kiro_core.json_u64(wvs[i]))
+            kiro_core.json_obj_set(mut accts, anon, move aobj)
+        }
+        let root = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut root, "global", move gobj)
+        kiro_core.json_obj_set(mut root, "accounts", move accts)
+        kiro_core.json_obj_set(mut root, "queueTimeoutSeconds", kiro_core.json_i64(eff_timeout))
+        root
+    })
+}
+
+/// SHA-256 anonymized variant of `status_json` using `account_label(k)` directly on every key.
+pub fn ConcurrencyGate.status_json_labeled(
+    g: ConcurrencyGate,
+    global_limit: u64 = 0u64,
+    account_limit: u64 = 0u64,
+    queue_timeout_seconds: i64 = 0i64,
+) -> std.json.Value needs { kiro_crypto.Native } {
+    // Populate SHA-256 account_label for all currently active/waiting accounts first.
+    let active_ids = std.sync.Shared.with_mutex<ConcurrencyState, Vec<str>>(g.inner, |mut st| {
+        let out = Vec.new<str>()
+        for k in st.account_held.keys_view() { out.push(k.clone()) }
+        for k in st.account_waiting.keys_view() {
+            if !vec_contains_str(out.clone(), k) { out.push(k.clone()) }
+        }
+        out
+    })
+    for id in active_ids {
+        g.register_label(id.clone(), account_label(id))
+    }
+    g.status_json(global_limit, account_limit, queue_timeout_seconds)
+}
+
+// ----- SOCKS5 (RFC 1928 / RFC 1929) unit tests ----------------------------------------------
+
+test "socks5 scheme detection and proxy url parsing" {
+    assert is_socks5_scheme("socks5")
+    assert is_socks5_scheme("socks5h")
+    assert is_socks5_scheme("SOCKS5")
+    assert is_socks5_scheme("SOCKS5H")
+    assert !is_socks5_scheme("http")
+    assert !is_socks5_scheme("https")
+
+    match parse_url("socks5://user:pass@127.0.0.1:1080") {
+        .Ok(u) => {
+            assert u.scheme == "socks5"
+            assert u.is_socks5()
+            assert !u.is_https()
+            assert u.host == "127.0.0.1"
+            assert u.port == 1080u16
+            assert u.userinfo == .Some("user:pass")
+            assert u.path_and_query == "/"
+        },
+        .Err(_) => assert false,
+    }
+
+    match parse_url("socks5h://proxy.internal") {
+        .Ok(u) => {
+            assert u.scheme == "socks5h"
+            assert u.is_socks5()
+            assert u.host == "proxy.internal"
+            assert u.port == 1080u16
+            assert u.userinfo.is_none()
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "socks5 rfc1928 greeting and rfc1929 userpass framing" {
+    let g_no_auth = socks5_build_greeting(false)
+    assert g_no_auth.len() == 3u64
+    assert g_no_auth[0u64] == 0x05u8
+    assert g_no_auth[1u64] == 0x01u8
+    assert g_no_auth[2u64] == 0x00u8
+
+    let g_auth = socks5_build_greeting(true)
+    assert g_auth.len() == 4u64
+    assert g_auth[0u64] == 0x05u8
+    assert g_auth[1u64] == 0x02u8
+    assert g_auth[2u64] == 0x00u8
+    assert g_auth[3u64] == 0x02u8
+
+    match socks5_build_userpass("alice:p%40ss%3A1") {
+        .Ok(pkt) => {
+            // [0x01, 5, "alice", 6, "p@ss:1"] -> total 14 bytes
+            assert pkt.len() == 14u64
+            assert pkt[0u64] == 0x01u8
+            assert pkt[1u64] == 5u8
+            assert pkt[2u64] == 'a'
+            assert pkt[6u64] == 'e'
+            assert pkt[7u64] == 6u8
+            assert pkt[8u64] == 'p'
+            assert pkt[9u64] == '@'
+            assert pkt[12u64] == ':'
+            assert pkt[13u64] == '1'
+        },
+        .Err(_) => assert false,
+    }
+
+    // Username > 255 bytes must fail.
+    let long_user = std.text.repeat("a", 256u64)
+    assert socks5_build_userpass("$long_user:pw").is_err()
+}
+
+test "socks5 connect framing ipv4 domain ipv6 and reply parsing" {
+    // IPv4 CONNECT
+    match socks5_build_connect("127.0.0.1", 8080u16) {
+        .Ok(pkt) => {
+            assert pkt.len() == 10u64
+            assert pkt[0u64] == 0x05u8
+            assert pkt[1u64] == 0x01u8
+            assert pkt[2u64] == 0x00u8
+            assert pkt[3u64] == 0x01u8
+            assert pkt[4u64] == 127u8
+            assert pkt[5u64] == 0u8
+            assert pkt[6u64] == 0u8
+            assert pkt[7u64] == 1u8
+            assert pkt[8u64] == 0x1fu8
+            assert pkt[9u64] == 0x90u8
+        },
+        .Err(_) => assert false,
+    }
+
+    // DOMAINNAME CONNECT
+    match socks5_build_connect("runtime.us-east-1.kiro.dev", 443u16) {
+        .Ok(pkt) => {
+            assert pkt.len() == 4u64 + 1u64 + 26u64 + 2u64
+            assert pkt[3u64] == 0x03u8
+            assert pkt[4u64] == 26u8
+            assert pkt[5u64] == 'r'
+            assert pkt[30u64] == 'v'
+            assert pkt[31u64] == 0x01u8
+            assert pkt[32u64] == 0xbbu8
+        },
+        .Err(_) => assert false,
+    }
+
+    // IPv6 CONNECT (bare and bracketed)
+    match socks5_build_connect("[::1]", 443u16) {
+        .Ok(pkt) => {
+            assert pkt.len() == 22u64
+            assert pkt[3u64] == 0x04u8
+            assert pkt[18u64] == 0u8
+            assert pkt[19u64] == 1u8
+            assert pkt[20u64] == 0x01u8
+            assert pkt[21u64] == 0xbbu8
+        },
+        .Err(_) => assert false,
+    }
+    match socks5_build_connect("2001:db8::1", 80u16) {
+        .Ok(pkt) => {
+            assert pkt.len() == 22u64
+            assert pkt[3u64] == 0x04u8
+            assert pkt[4u64] == 0x20u8
+            assert pkt[5u64] == 0x01u8
+            assert pkt[6u64] == 0x0du8
+            assert pkt[7u64] == 0xb8u8
+            assert pkt[19u64] == 0x01u8
+            assert pkt[20u64] == 0x00u8
+            assert pkt[21u64] == 80u8
+        },
+        .Err(_) => assert false,
+    }
+
+    // Overlong domain > 255 bytes must fail.
+    let long_host = std.text.repeat("x", 256u64)
+    assert socks5_build_connect(long_host, 443u16).is_err()
+
+    // Reply header parsing & error mapping
+    let ok_v4: [u8; 4] = [0x05u8, 0x00u8, 0x00u8, 0x01u8]
+    assert socks5_parse_reply_head(ok_v4) == .Ok(0x01u8)
+    let ok_dom: [u8; 4] = [0x05u8, 0x00u8, 0x00u8, 0x03u8]
+    assert socks5_parse_reply_head(ok_dom) == .Ok(0x03u8)
+    let ok_v6: [u8; 4] = [0x05u8, 0x00u8, 0x00u8, 0x04u8]
+    assert socks5_parse_reply_head(ok_v6) == .Ok(0x04u8)
+
+    let bad_ver: [u8; 4] = [0x04u8, 0x00u8, 0x00u8, 0x01u8]
+    assert socks5_parse_reply_head(bad_ver).is_err()
+    let refused: [u8; 4] = [0x05u8, 0x05u8, 0x00u8, 0x01u8]
+    match socks5_parse_reply_head(refused) {
+        .Err(msg) => assert kiro_core.str_contains(msg, "connection refused"),
+        .Ok(_) => assert false,
+    }
+    assert socks5_reply_error(0x01u8) == "general SOCKS server failure"
+    assert socks5_reply_error(0x02u8) == "connection not allowed by ruleset"
+    assert socks5_reply_error(0x05u8) == "connection refused"
+    assert socks5_reply_error(0x08u8) == "address type not supported"
+
+    // Plain HTTP request over SOCKS5 uses origin-form path and omits Proxy-Authorization.
+    let target = match parse_url("http://example.test:8080/v1/models?x=1") {
+        .Ok(u) => u,
+        .Err(_) => { assert false; return },
+    }
+    let socks_px = match parse_url("socks5://alice:secret@127.0.0.1:1080") {
+        .Ok(u) => u,
+        .Err(_) => { assert false; return },
+    }
+    let http_px = match parse_url("http://alice:secret@127.0.0.1:3128") {
+        .Ok(u) => u,
+        .Err(_) => { assert false; return },
+    }
+    let req = HttpRequest {
+        method: "GET",
+        url: "http://example.test:8080/v1/models?x=1",
+        headers: [],
+        body: [],
+    }
+    let socks_wire = http_build_request_bytes(req.clone(), target.clone(), .Some(socks_px))
+    let socks_str = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move socks_wire))
+    assert kiro_core.strip_prefix(socks_str, "GET /v1/models?x=1 HTTP/1.1\r\n").is_some()
+    assert !kiro_core.str_contains(socks_str, "Proxy-Authorization:")
+
+    let http_wire = http_build_request_bytes(req, target, .Some(http_px))
+    let http_str = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move http_wire))
+    assert kiro_core.strip_prefix(http_str, "GET http://example.test:8080/v1/models?x=1 HTTP/1.1\r\n").is_some()
+    assert kiro_core.str_contains(http_str, "Proxy-Authorization: Basic ")
+}

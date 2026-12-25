@@ -1,0 +1,146 @@
+/// Kiro CLI 3.6.2 classic engine identity headers and OpenSSL-backed ID generators.
+/// Strictly mirrors `src/utils.rs` without IDE markers (`agentMode`, `machineId`, etc.).
+namespace kiro_core
+
+pub const CLI_VERSION: str = "3.6.2"
+pub const KIRO_CLI_VERSION: str = "3.6.2"
+pub const AWS_SDK_RUST_VERSION: str = "1.6.0"
+priv const SDK_UA: str = "aws-sdk-rust/1.6.0 ua/2.1"
+priv const RUST_LANG_UA: str = "lang/rust/1.94.1"
+pub const KIRO_ORIGIN: str = "KIRO_CLI"
+pub const AUTH_USER_AGENT: str = "Kiro-CLI"
+pub const GENERATE_TARGET: str = "AmazonCodeWhispererStreamingService.GenerateAssistantResponse"
+pub const RUNTIME_API: str = "codewhispererstreaming/0.1.19636"
+pub const CONTROL_PLANE_API: str = "kirocontrolplanebearer/0.1.0"
+pub const CODEWHISPERER_API: str = "codewhispererruntime/0.1.0"
+
+priv fn normalize_api_label(api_label: str) -> str {
+    strip_prefix(api_label, "api/") ?? api_label.clone()
+}
+
+pub fn cli_user_agent(api_label: str) -> str {
+    let api = normalize_api_label(api_label)
+    "$SDK_UA api/$api os/linux $RUST_LANG_UA md/appVersion-$CLI_VERSION app/AmazonQ-For-CLI"
+}
+
+pub fn cli_short_user_agent(api_label: str) -> str {
+    let api = normalize_api_label(api_label)
+    let features = if api == CONTROL_PLANE_API { "F,C" } else { "F" }
+    "$SDK_UA api/$api os/linux $RUST_LANG_UA m/$features app/AmazonQ-For-CLI"
+}
+
+@derive(std.Eq, std.Show)
+pub struct HeaderPair {
+    pub name: str,
+    pub value: str,
+}
+
+priv fn sdk_headers_with_id(
+    token: str,
+    target: Option<str>,
+    api_label: str,
+    attempt: u64,
+    max_attempts: u64,
+    invocation_id: str,
+) -> Vec<HeaderPair> {
+    let api = normalize_api_label(api_label)
+    let att = if attempt < 1u64 { 1u64 } else { attempt }
+    let max_att = if max_attempts < att { att } else { max_attempts }
+    let out = Vec.with_capacity<HeaderPair>(10u64)
+    if target is .Some(t) {
+        out.push(HeaderPair { name: "Content-Type", value: "application/x-amz-json-1.0" })
+        out.push(HeaderPair { name: "x-amz-target", value: t.clone() })
+    }
+    out.push(HeaderPair { name: "User-Agent", value: cli_user_agent(api.clone()) })
+    out.push(HeaderPair { name: "x-amz-user-agent", value: cli_short_user_agent(api.clone()) })
+    out.push(HeaderPair { name: "x-amzn-codewhisperer-optout", value: "true" })
+    if api == RUNTIME_API {
+        out.push(HeaderPair { name: "x-amzn-kiro-attempt", value: "$att;max=$max_att" })
+    }
+    out.push(HeaderPair { name: "Authorization", value: "Bearer $token" })
+    out.push(HeaderPair { name: "amz-sdk-request", value: "attempt=$att; max=$max_att" })
+    out.push(HeaderPair { name: "amz-sdk-invocation-id", value: invocation_id.clone() })
+    out.push(HeaderPair { name: "Accept", value: "*/*" })
+    out
+}
+
+pub fn kiro_headers(token: str) -> Vec<HeaderPair> needs { kiro_crypto.Native } {
+    kiro_headers_for_attempt(token, 1u64, 3u64)
+}
+
+pub fn kiro_headers_for_attempt(
+    token: str,
+    attempt: u64,
+    max_attempts: u64,
+) -> Vec<HeaderPair> needs { kiro_crypto.Native } {
+    let inv_id = conversation_id()
+    sdk_headers_with_id(token, .Some(GENERATE_TARGET), RUNTIME_API, attempt, max_attempts, inv_id)
+}
+
+pub fn kiro_headers_for_retry(
+    token: str,
+    attempt: u64,
+    max_attempts: u64,
+    invocation_id: str,
+) -> Vec<HeaderPair> {
+    let inv_id = if invocation_id.is_empty() {
+        "00000000-0000-4000-8000-000000000000"
+    } else {
+        invocation_id.clone()
+    }
+    sdk_headers_with_id(
+        token,
+        .Some(GENERATE_TARGET),
+        RUNTIME_API,
+        attempt,
+        max_attempts,
+        inv_id,
+    )
+}
+
+pub fn management_headers(
+    token: str,
+    target: Option<str>,
+    api_label: str,
+) -> Vec<HeaderPair> needs { kiro_crypto.Native } {
+    let inv_id = conversation_id()
+    sdk_headers_with_id(token, target, api_label, 1u64, 3u64, inv_id)
+}
+
+/// Deterministic account machine id via OpenSSL SHA-256 of `"kiro-lb-machine-id\0{seed}"`.
+pub fn account_machine_id(seed: str) -> str needs { kiro_crypto.Native } {
+    let prefix = "kiro-lb-machine-id"
+    let buf = Vec.with_capacity<u8>(prefix.len() + 1u64 + seed.len())
+    for i in 0u64..prefix.len() { buf.push(prefix.byte(i)) }
+    buf.push(0u8)
+    for i in 0u64..seed.len() { buf.push(seed.byte(i)) }
+    try {
+        kiro_crypto.sha256_hex(buf.view_of())?
+    } catch {
+        _ => "0000000000000000000000000000000000000000000000000000000000000000",
+    }
+}
+
+pub fn conversation_id() -> str needs { kiro_crypto.Native } {
+    try { kiro_crypto.uuid_v4()? } catch { _ => "00000000-0000-4000-8000-000000000000" }
+}
+
+pub fn completion_id() -> str needs { kiro_crypto.Native } {
+    let s = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "00000000000000000000000000000000" }
+    "chatcmpl-$s"
+}
+
+pub fn tool_call_id() -> str needs { kiro_crypto.Native } {
+    let s = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "00000000000000000000000000000000" }
+    "call_${s[0u64..8u64]}"
+}
+
+pub fn message_id() -> str needs { kiro_crypto.Native } {
+    let s = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "00000000000000000000000000000000" }
+    "msg_${s[0u64..24u64]}"
+}
+
+pub fn response_id() -> str needs { kiro_crypto.Native } {
+    let s = try { kiro_crypto.uuid_v4_simple()? } catch { _ => "00000000000000000000000000000000" }
+    "resp_${s[0u64..24u64]}"
+}

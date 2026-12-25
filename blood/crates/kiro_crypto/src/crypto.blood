@@ -1,0 +1,326 @@
+/// Audited OpenSSL bindings for kiro-lb (SHA-256, HMAC-SHA256, scrypt, CSPRNG, constant-time eq, TLS 1.2/1.3).
+/// Zero `std.Unsafe` in Blood code; zero reliance on pre-alpha `std.crypto`/`pkg/tls`.
+namespace kiro_crypto
+
+pub shareable extern service Native {
+    priv fn raw_sha256(data: [u8], mut out: [u8]) -> i32 = "kiro_sha256"
+    priv fn raw_hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "kiro_hmac_sha256"
+    priv fn raw_scrypt(
+        pass: [u8],
+        salt: [u8],
+        n: u64,
+        r: u64,
+        p: u64,
+        mut out: [u8],
+    ) -> i32 = "kiro_scrypt"
+    priv fn raw_rand_bytes(mut out: [u8]) -> i32 = "kiro_rand_bytes"
+    priv fn raw_ct_eq(a: [u8], b: [u8]) -> i32 = "kiro_ct_eq"
+    priv fn raw_tls_ctx_new(alpn_h2: i32) -> Option<std.ffi.MutPtr<u8>> = "kiro_tls_ctx_new"
+    priv fn raw_tls_ctx_free(ctx: std.ffi.MutPtr<u8>) = "kiro_tls_ctx_free"
+    priv fn raw_tls_connect_fd(ctx: std.ffi.MutPtr<u8>, fd: i32, host: [u8]) -> Option<std.ffi.MutPtr<u8>> = "kiro_tls_connect_fd"
+    priv fn raw_tls_read(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> i64 = "kiro_tls_read"
+    priv fn raw_tls_write(conn: std.ffi.MutPtr<u8>, data: [u8]) -> i64 = "kiro_tls_write"
+    priv fn raw_tls_alpn(conn: std.ffi.MutPtr<u8>) -> i32 = "kiro_tls_alpn"
+    priv fn raw_tls_close(conn: std.ffi.MutPtr<u8>) = "kiro_tls_close"
+    priv fn raw_tcp_connect(host: [u8], port: u16, timeout_ms: i32) -> i32 = "kiro_tcp_connect"
+    priv fn raw_tcp_set_timeout(fd: i32, timeout_ms: i32) -> i32 = "kiro_tcp_set_timeout"
+    priv fn raw_tcp_read(fd: i32, mut out: [u8]) -> i64 = "kiro_tcp_read"
+    priv fn raw_tcp_write(fd: i32, data: [u8]) -> i64 = "kiro_tcp_write"
+    priv fn raw_tcp_close(fd: i32) = "kiro_tcp_close"
+}
+
+@derive(std.Eq, std.Show)
+pub struct CryptoError {
+    pub message: str,
+}
+
+/// Computes SHA-256 digest (32 bytes) using OpenSSL EVP_sha256.
+pub fn sha256(data: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out = std.bytes.Bytes.zeroed(32u64)
+    let rc = Native.raw_sha256(data, mut out.slice_mut(0u64, 32u64))
+    if rc != 0i32 {
+        fail CryptoError { message: "OpenSSL EVP_Digest(SHA-256) failed" }
+    }
+    out.into_vec()
+}
+
+/// Computes lowercase hex SHA-256 digest (64 hex chars).
+pub fn sha256_hex(data: [u8]) -> str needs { Native } fails { CryptoError } {
+    let digest = sha256(data)?
+    hex_encode(digest.view_of())
+}
+
+/// Computes HMAC-SHA256 (32 bytes) using OpenSSL HMAC(EVP_sha256).
+pub fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out = std.bytes.Bytes.zeroed(32u64)
+    let rc = Native.raw_hmac_sha256(key, data, mut out.slice_mut(0u64, 32u64))
+    if rc != 0i32 {
+        fail CryptoError { message: "OpenSSL HMAC-SHA256 failed" }
+    }
+    out.into_vec()
+}
+
+/// Computes lowercase hex HMAC-SHA256 (64 hex chars) using OpenSSL HMAC(EVP_sha256).
+pub fn hmac_sha256_hex(key: [u8], data: [u8]) -> str needs { Native } fails { CryptoError } {
+    let mac = hmac_sha256(key, data)?
+    hex_encode(mac.view_of())
+}
+
+/// Computes scrypt key derivation using OpenSSL EVP_PBE_scrypt.
+/// Default kiro-lb parameters: n=16384 (2^14), r=8, p=1, dk_len=64 (matching Rust dashboard_store).
+pub fn scrypt(
+    pass: [u8],
+    salt: [u8],
+    n: u64 = 16384u64,
+    r: u64 = 8u64,
+    p: u64 = 1u64,
+    dk_len: u64 = 64u64,
+) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out = std.bytes.Bytes.zeroed(dk_len)
+    let rc = Native.raw_scrypt(pass, salt, n, r, p, mut out.slice_mut(0u64, dk_len))
+    if rc != 0i32 {
+        fail CryptoError { message: "OpenSSL EVP_PBE_scrypt failed" }
+    }
+    out.into_vec()
+}
+
+/// Generates `len` cryptographically secure random bytes via OpenSSL RAND_bytes.
+pub fn random_bytes(len: u64) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out = std.bytes.Bytes.zeroed(len)
+    let rc = Native.raw_rand_bytes(mut out.slice_mut(0u64, len))
+    if rc != 0i32 {
+        fail CryptoError { message: "OpenSSL RAND_bytes failed" }
+    }
+    out.into_vec()
+}
+
+/// Constant-time equality via OpenSSL CRYPTO_memcmp.
+pub fn ct_eq(a: [u8], b: [u8]) -> bool needs { Native } {
+    Native.raw_ct_eq(a, b) == 1i32
+}
+
+/// Constant-time string equality.
+pub fn ct_eq_str(a: str, b: str) -> bool needs { Native } {
+    Native.raw_ct_eq(a, b) == 1i32
+}
+
+/// Generates a random UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
+pub fn uuid_v4() -> str needs { Native } fails { CryptoError } {
+    let b = random_bytes(16u64)?
+    b[6u64] = (b[6u64] & 0x0fu8) | 0x40u8
+    b[8u64] = (b[8u64] & 0x3fu8) | 0x80u8
+    let h = hex_encode(b.view_of())
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// Generates a random 32-hex-char simple UUID v4 (no hyphens).
+pub fn uuid_v4_simple() -> str needs { Native } fails { CryptoError } {
+    let b = random_bytes(16u64)?
+    b[6u64] = (b[6u64] & 0x0fu8) | 0x40u8
+    b[8u64] = (b[8u64] & 0x3fu8) | 0x80u8
+    hex_encode(b.view_of())
+}
+
+/// Lowercase hexadecimal encoder.
+pub fn hex_encode(bytes: [u8]) -> str {
+    let digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for b in bytes {
+        out.push_byte(digits[(b >> 4u8).to_u64()])
+        out.push_byte(digits[(b & 0x0fu8).to_u64()])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Hexadecimal decoder.
+pub fn hex_decode(s: str) -> Vec<u8> fails { CryptoError } {
+    let n = s.len()
+    if n % 2u64 != 0u64 {
+        fail CryptoError { message: "odd hex length" }
+    }
+    let out = Vec.with_capacity<u8>(n / 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let hi = hex_nibble(s.byte(i))?
+        let lo = hex_nibble(s.byte(i + 1u64))?
+        out.push((hi << 4u8) | lo)
+        i = i + 2u64
+    }
+    out
+}
+
+priv fn hex_nibble(b: u8) -> u8 fails { CryptoError } {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10u8 }
+    fail CryptoError { message: "invalid hex digit" }
+}
+
+/// URL-safe Base64 without padding (RFC 4648 §5), matching Rust `URL_SAFE_NO_PAD`.
+pub fn base64url_encode_nopad(bytes: [u8]) -> str {
+    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity((n * 4u64 + 2u64) / 3u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let v: u32 = (bytes[i].to_u32() << 16u32) | (bytes[i + 1u64].to_u32() << 8u32) | bytes[i + 2u64].to_u32()
+        out.push_byte(table[((v >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 12u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 6u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[(v & 0x3fu32).to_u64()])
+        i = i + 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let v: u32 = bytes[i].to_u32() << 16u32
+        out.push_byte(table[((v >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 12u32) & 0x3fu32).to_u64()])
+    } else if rem == 2u64 {
+        let v: u32 = (bytes[i].to_u32() << 16u32) | (bytes[i + 1u64].to_u32() << 8u32)
+        out.push_byte(table[((v >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 12u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 6u32) & 0x3fu32).to_u64()])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Linear OpenSSL SSL_CTX wrapper.
+/// `TlsCtx` wraps an immutable-after-creation OpenSSL `SSL_CTX*`, which is thread-safe
+/// for concurrent `SSL_new(ctx)` / `SSL_connect` across threads.
+pub linear struct TlsCtx {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// Initializes an OpenSSL `SSL_CTX` for HTTP/1.1 TLS 1.2/1.3 client connections.
+/// The `alpn_h2` parameter is accepted for API compatibility but `h2` ALPN is never
+/// negotiated while writing HTTP/1.1 bytes.
+pub fn TlsCtx.new(alpn_h2: bool = false) -> TlsCtx needs { Native } fails { CryptoError } {
+    let flag: i32 = if alpn_h2 { 1i32 } else { 0i32 }
+    match Native.raw_tls_ctx_new(flag) {
+        .Some(ptr) => TlsCtx { ptr },
+        .None => fail CryptoError { message: "OpenSSL SSL_CTX initialization failed" },
+    }
+}
+
+pub fn TlsCtx.close(move ctx: TlsCtx) needs { Native } {
+    let TlsCtx { ptr } = move ctx
+    Native.raw_tls_ctx_free(ptr)
+}
+
+/// Linear OpenSSL TLS connection wrapper.
+pub linear struct TlsConn {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// Connects OpenSSL TLS over an already-connected blocking TCP socket fd.
+pub fn TlsConn.connect_fd(ctx: TlsCtx, fd: i32, host: str) -> TlsConn needs { Native } fails { CryptoError } {
+    match Native.raw_tls_connect_fd(ctx.ptr, fd, host) {
+        .Some(ptr) => TlsConn { ptr },
+        .None => fail CryptoError { message: "OpenSSL TLS handshake or certificate verification failed for $host" },
+    }
+}
+
+/// Connects OpenSSL TLS over an already-connected blocking TCP socket fd using a
+/// caller-owned `Shared<Mutex<TlsCtx>>`. Copies the thread-safe `SSL_CTX*` pointer
+/// under the mutex and releases it immediately so the blocking TLS handshake runs
+/// completely unlocked.
+pub fn TlsConn.connect_fd_shared(
+    ctx: std.sync.Shared<std.sync.Mutex<TlsCtx>>,
+    fd: i32,
+    host: str,
+) -> TlsConn needs { Native } fails { CryptoError } {
+    let ctx_ptr = std.sync.Shared.with_mutex<TlsCtx, std.ffi.MutPtr<u8>>(ctx, |mut c| {
+        c.ptr
+    })
+    match Native.raw_tls_connect_fd(ctx_ptr, fd, host) {
+        .Some(ptr) => TlsConn { ptr },
+        .None => fail CryptoError { message: "OpenSSL TLS handshake or certificate verification failed for $host" },
+    }
+}
+
+/// Reads plaintext bytes into `buf` (returns 0 on clean EOF, -2 on would-block, >0 bytes read).
+pub fn TlsConn.read_into(conn: TlsConn, mut buf: [u8]) -> i64 needs { Native } fails { CryptoError } {
+    let n = Native.raw_tls_read(conn.ptr, mut buf)
+    if n == -1i64 {
+        fail CryptoError { message: "OpenSSL SSL_read failed" }
+    }
+    n
+}
+
+/// Writes plaintext bytes (returns >0 bytes written, -2 on would-block).
+pub fn TlsConn.write_some(conn: TlsConn, data: [u8]) -> i64 needs { Native } fails { CryptoError } {
+    let n = Native.raw_tls_write(conn.ptr, data)
+    if n == -1i64 {
+        fail CryptoError { message: "OpenSSL SSL_write failed" }
+    }
+    n
+}
+
+pub fn TlsConn.alpn(conn: TlsConn) -> i32 needs { Native } {
+    Native.raw_tls_alpn(conn.ptr)
+}
+
+pub fn TlsConn.close(move conn: TlsConn) needs { Native } {
+    let TlsConn { ptr } = move conn
+    Native.raw_tls_close(ptr)
+}
+
+/// Opens a blocking TCP socket to `host:port` with connect/IO timeout `timeout_ms`.
+pub fn tcp_connect(host: str, port: u16, timeout_ms: i32 = 30_000i32) -> i32 needs { Native } fails { CryptoError } {
+    let fd = Native.raw_tcp_connect(host, port, timeout_ms)
+    if fd < 0i32 {
+        fail CryptoError { message: "TCP connect failed for $host:$port" }
+    }
+    fd
+}
+
+pub fn tcp_set_timeout(fd: i32, timeout_ms: i32) needs { Native } {
+    let _ = Native.raw_tcp_set_timeout(fd, timeout_ms)
+}
+
+pub fn tcp_read_into(fd: i32, mut buf: [u8]) -> i64 needs { Native } fails { CryptoError } {
+    let n = Native.raw_tcp_read(fd, mut buf)
+    if n == -1i64 {
+        fail CryptoError { message: "TCP read failed" }
+    }
+    n
+}
+
+pub fn tcp_write_some(fd: i32, data: [u8]) -> i64 needs { Native } fails { CryptoError } {
+    let n = Native.raw_tcp_write(fd, data)
+    if n == -1i64 {
+        fail CryptoError { message: "TCP write failed" }
+    }
+    n
+}
+
+pub fn tcp_close(fd: i32) needs { Native } {
+    Native.raw_tcp_close(fd)
+}
+
+test "openssl sha256 hmac scrypt ct_eq base64url" {
+    provide { Native } {
+        let digest = sha256_hex("hello")?
+        assert digest == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+        let mac = hmac_sha256("secret", "1700000000")?
+        assert mac.len() == 32u64
+        let sig = base64url_encode_nopad(mac.view_of())
+        assert sig.len() == 43u64
+        assert ct_eq_str(sig, sig)
+        assert !ct_eq_str(sig, "wrong")
+
+        let salt = b"0123456789abcdef"
+        let dk = scrypt("klb_test_key", salt)?
+        assert dk.len() == 64u64
+        let dk2 = scrypt("klb_test_key", salt)?
+        assert ct_eq(dk.view_of(), dk2.view_of())
+        let dk3 = scrypt("klb_other_key", salt)?
+        assert !ct_eq(dk.view_of(), dk3.view_of())
+
+        let id = uuid_v4()?
+        assert id.len() == 36u64
+        let ctx = TlsCtx.new(false)?
+        TlsCtx.close(move ctx)
+    }
+}

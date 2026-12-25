@@ -1,0 +1,10 @@
+Package {
+    name: "kiro_pool"
+    src: "src"
+    caps: [.Env, .Fs, .Clock, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "kiro_crypto", allow_ffi: true }
+        Dep { name: "kiro_sqlite", allow_ffi: true }
+        Dep { name: "kiro_core", caps: [.Env, .Fs, .Clock], allow_ffi: true }
+    ]
+}

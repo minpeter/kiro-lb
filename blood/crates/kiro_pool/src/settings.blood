@@ -1,0 +1,646 @@
+/// Dashboard-adjustable runtime settings (`src/settings.rs`):
+/// environment defaults, SQLite overrides, and in-memory hot-path cache.
+namespace kiro_pool
+
+pub const LOAD_BALANCING_WEIGHTED: str = "weighted"
+pub const LOAD_BALANCING_STICKY: str = "sticky"
+pub const LOAD_BALANCING_MOST_CREDITS: str = "most_credits"
+pub const LOAD_BALANCING_SESSION: str = "session"
+
+pub const PROBE_INTERVAL_MIN: i64 = 5i64
+pub const PROBE_INTERVAL_MAX: i64 = 1440i64
+pub const RELEASE_DEFAULTS_VERSION: str = "0.2.8"
+
+pub fn load_balancing_strategies() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(LOAD_BALANCING_WEIGHTED.clone())
+    out.push(LOAD_BALANCING_STICKY.clone())
+    out.push(LOAD_BALANCING_MOST_CREDITS.clone())
+    out.push(LOAD_BALANCING_SESSION.clone())
+    out
+}
+
+@derive(std.Eq, std.Show)
+pub struct Tunables {
+    pub token_refresh_seconds: i64,
+    pub load_balancing: str,
+    pub max_concurrency: i64,
+    pub max_account_concurrency: i64,
+    pub queue_timeout_seconds: i64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TunableKey {
+    TokenRefreshSeconds,
+    LoadBalancing,
+    MaxConcurrency,
+    MaxAccountConcurrency,
+    QueueTimeoutSeconds,
+}
+
+pub fn TunableKey.store_key(k: TunableKey) -> str {
+    match k {
+        .TokenRefreshSeconds => "token_refresh_seconds",
+        .LoadBalancing => "load_balancing",
+        .MaxConcurrency => "max_concurrency",
+        .MaxAccountConcurrency => "max_account_concurrency",
+        .QueueTimeoutSeconds => "queue_timeout_seconds",
+    }
+}
+
+pub fn TunableKey.api_key(k: TunableKey) -> str {
+    match k {
+        .TokenRefreshSeconds => "tokenRefreshSeconds",
+        .LoadBalancing => "loadBalancing",
+        .MaxConcurrency => "maxConcurrency",
+        .MaxAccountConcurrency => "maxAccountConcurrency",
+        .QueueTimeoutSeconds => "queueTimeoutSeconds",
+    }
+}
+
+pub fn all_tunable_keys() -> Vec<TunableKey> {
+    let out = Vec.new<TunableKey>()
+    out.push(TunableKey.TokenRefreshSeconds)
+    out.push(TunableKey.LoadBalancing)
+    out.push(TunableKey.MaxConcurrency)
+    out.push(TunableKey.MaxAccountConcurrency)
+    out.push(TunableKey.QueueTimeoutSeconds)
+    out
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct PromptFilterFlags {
+    pub shorten_tools: bool,
+    pub write_hint: bool,
+}
+
+pub struct EndpointSettings {
+    pub rotation: bool,
+    pub order: Vec<str>,
+    pub cooldown_seconds: f64,
+    pub strategy: str,
+    pub probe_model: str,
+    pub probe_interval_minutes: i64,
+}
+
+pub fn EndpointSettings.as_json(s: EndpointSettings) -> std.json.Value {
+    let order_arr = Vec.with_capacity<std.json.Value>(s.order.len())
+    for k in s.order {
+        order_arr.push(kiro_core.json_str(k))
+    }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "rotation", kiro_core.json_bool(s.rotation))
+    kiro_core.json_obj_set(mut obj, "order", kiro_core.json_list(move order_arr))
+    kiro_core.json_obj_set(mut obj, "cooldownSeconds", kiro_core.json_f64(s.cooldown_seconds))
+    kiro_core.json_obj_set(mut obj, "strategy", kiro_core.json_str(s.strategy))
+    kiro_core.json_obj_set(mut obj, "probeModel", kiro_core.json_str(s.probe_model))
+    kiro_core.json_obj_set(mut obj, "probeIntervalMinutes", kiro_core.json_i64(s.probe_interval_minutes))
+    obj
+}
+
+priv fn set_bounded_int(raw: std.json.Value, low: i64, high: i64) -> Result<i64, str> {
+    if raw.as_bool() is .Some(_) {
+        return .Err("expected a number, got a boolean")
+    }
+    let num: Option<i64> = match raw.as_i64() {
+        .Some(n) => .Some(n),
+        .None => match raw.as_f64() {
+            .Some(f) => {
+                let trunc = if f >= 0.0 {
+                    std.f64.floor(f).to_i64()
+                } else {
+                    0i64 - std.f64.floor(0.0 - f).to_i64()
+                }
+                .Some(trunc)
+            },
+            .None => match raw.as_str() {
+                .Some(s) => kiro_core.parse_i64(kiro_core.str_trim(s)),
+                .None => .None,
+            },
+        },
+    }
+    let n = match num {
+        .Some(v) => v,
+        .None => return .Err("expected a whole number, got ${raw.encode()}"),
+    }
+    if n < low || n > high {
+        return .Err("must be between $low and $high")
+    }
+    .Ok(n)
+}
+
+pub fn coerce_tunable(key: TunableKey, raw: std.json.Value) -> Result<std.json.Value, str> {
+    match key {
+        .TokenRefreshSeconds => match set_bounded_int(raw, 60i64, 1800i64) {
+            .Ok(n) => .Ok(kiro_core.json_i64(n)),
+            .Err(e) => .Err(e),
+        },
+        .MaxConcurrency => match set_bounded_int(raw, 0i64, 512i64) {
+            .Ok(n) => .Ok(kiro_core.json_i64(n)),
+            .Err(e) => .Err(e),
+        },
+        .MaxAccountConcurrency => match set_bounded_int(raw, 0i64, 128i64) {
+            .Ok(n) => .Ok(kiro_core.json_i64(n)),
+            .Err(e) => .Err(e),
+        },
+        .QueueTimeoutSeconds => match set_bounded_int(raw, 1i64, 600i64) {
+            .Ok(n) => .Ok(kiro_core.json_i64(n)),
+            .Err(e) => .Err(e),
+        },
+        .LoadBalancing => {
+            let s = match raw.as_str() {
+                .Some(v) => kiro_core.str_trim(v),
+                .None => return .Err("expected a string"),
+            }
+            if !vec_contains_str(load_balancing_strategies(), s) {
+                return .Err("must be one of 'weighted', 'sticky', 'most_credits', 'session'")
+            }
+            .Ok(kiro_core.json_str(s))
+        },
+    }
+}
+
+priv fn set_apply_tunable(mut t: Tunables, key: TunableKey, val: std.json.Value) {
+    match key {
+        .TokenRefreshSeconds => {
+            if val.as_i64() is .Some(n) { t.token_refresh_seconds = n }
+        },
+        .LoadBalancing => {
+            if val.as_str() is .Some(s) { t.load_balancing = s }
+        },
+        .MaxConcurrency => {
+            if val.as_i64() is .Some(n) { t.max_concurrency = n }
+        },
+        .MaxAccountConcurrency => {
+            if val.as_i64() is .Some(n) { t.max_account_concurrency = n }
+        },
+        .QueueTimeoutSeconds => {
+            if val.as_i64() is .Some(n) { t.queue_timeout_seconds = n }
+        },
+    }
+}
+
+priv fn set_known_endpoint_keys(keys: [str]) -> Vec<str> {
+    let seen = Vec.new<str>()
+    for i in 0u64..keys.len() {
+        let k = kiro_core.str_trim(keys[i])
+        if !k.is_empty() && endpoint_by_key(k).is_some() && !vec_contains_str(seen.clone(), k) {
+            seen.push(k)
+        }
+    }
+    seen
+}
+
+pub fn validate_endpoints(
+    rotation: std.json.Value,
+    order: std.json.Value,
+    cooldown: std.json.Value,
+) -> Result<EndpointSettings, str> {
+    let rot = match rotation.as_bool() {
+        .Some(b) => b,
+        .None => return .Err("rotation must be a boolean"),
+    }
+    let list = match order {
+        .List { items } => items,
+        _ => return .Err("order must be a list of endpoint keys"),
+    }
+    let raw_keys = Vec.with_capacity<str>(list.len())
+    for i in 0u64..list.len() {
+        let item = list.get(i)
+        match item.as_str() {
+            .Some(s) => {
+                let t = kiro_core.str_trim(s)
+                if endpoint_by_key(t).is_none() {
+                    return .Err("unknown endpoint key: $t; known keys are amazonq, codewhisperer, runtime")
+                }
+                raw_keys.push(t)
+            },
+            .None => return .Err("unknown endpoint key: ${item.encode()}; known keys are amazonq, codewhisperer, runtime"),
+        }
+    }
+    let resolved = set_known_endpoint_keys(raw_keys.view_of())
+    if resolved.is_empty() {
+        return .Err("at least one endpoint must stay enabled")
+    }
+    let cd_opt: Option<f64> = match cooldown.as_f64() {
+        .Some(f) => .Some(f),
+        .None => match cooldown.as_str() {
+            .Some(s) => kiro_core.parse_f64(kiro_core.str_trim(s)),
+            .None => .None,
+        },
+    }
+    let cd = match cd_opt {
+        .Some(f) if std.f64.is_finite(f) => f,
+        _ => return .Err("cooldownSeconds must be a number"),
+    }
+    if cd < 0.0 || cd > 3600.0 {
+        return .Err("cooldownSeconds must be between 0.0 and 3600.0")
+    }
+    .Ok(EndpointSettings {
+        rotation: rot,
+        order: resolved,
+        cooldown_seconds: cd,
+        strategy: ENDPOINT_ORDERED,
+        probe_model: "",
+        probe_interval_minutes: 0i64,
+    })
+}
+
+pub fn validate_endpoint_extras(
+    base: EndpointSettings,
+    strategy: std.json.Value,
+    probe_model: std.json.Value,
+    interval: std.json.Value,
+) -> Result<EndpointSettings, str> {
+    let strat = match strategy.as_str() {
+        .Some(s) => {
+            let t = kiro_core.str_trim(s)
+            if t == ENDPOINT_ORDERED || t == ENDPOINT_FASTEST { t } else {
+                return .Err("strategy must be 'ordered' or 'fastest'")
+            }
+        },
+        .None => return .Err("strategy must be 'ordered' or 'fastest'"),
+    }
+    let pm: str = if probe_model.is_null() {
+        ""
+    } else {
+        match probe_model.as_str() {
+            .Some(s) => kiro_core.str_trim(s),
+            .None => return .Err("probeModel must be a string"),
+        }
+    }
+    let iv = match interval.as_i64() {
+        .Some(n) => n,
+        .None => return .Err("probeIntervalMinutes must be an integer"),
+    }
+    if iv != 0i64 && (iv < PROBE_INTERVAL_MIN || iv > PROBE_INTERVAL_MAX) {
+        return .Err("probeIntervalMinutes must be 0 (off) or between $PROBE_INTERVAL_MIN and $PROBE_INTERVAL_MAX")
+    }
+    .Ok(EndpointSettings {
+        rotation: base.rotation,
+        order: base.order.clone(),
+        cooldown_seconds: base.cooldown_seconds,
+        strategy: strat,
+        probe_model: pm,
+        probe_interval_minutes: iv,
+    })
+}
+
+priv struct RuntimeSettingsState {
+    default_tunables: Tunables,
+    tunables: Tunables,
+    default_prompt_flags: PromptFilterFlags,
+    prompt_flags: PromptFilterFlags,
+    default_endpoints: EndpointSettings,
+    endpoints: EndpointSettings,
+    unlisted_models: Vec<str>,
+}
+
+/// Thread-safe runtime settings cache backed by SQLite `settings` table.
+pub struct RuntimeSettings {
+    priv inner: std.sync.Shared<std.sync.Mutex<RuntimeSettingsState>>,
+}
+
+priv fn set_default_tunables(cfg: kiro_core.Config) -> Tunables {
+    Tunables {
+        token_refresh_seconds: cfg.token_refresh_threshold,
+        load_balancing: if cfg.quota_weighted_routing { LOAD_BALANCING_SESSION } else { LOAD_BALANCING_STICKY },
+        max_concurrency: 0i64,
+        max_account_concurrency: 0i64,
+        queue_timeout_seconds: 30i64,
+    }
+}
+
+priv fn set_default_endpoints(cfg: kiro_core.Config) -> EndpointSettings {
+    let order = set_known_endpoint_keys(cfg.endpoint_order.view_of())
+    if order.is_empty() {
+        for ep in all_endpoints() {
+            order.push(ep.key.clone())
+        }
+    }
+    EndpointSettings {
+        rotation: cfg.endpoint_rotation,
+        order,
+        cooldown_seconds: cfg.endpoint_cooldown_seconds,
+        strategy: ENDPOINT_FASTEST,
+        probe_model: "",
+        probe_interval_minutes: 0i64,
+    }
+}
+
+pub fn RuntimeSettings.from_config(cfg: kiro_core.Config) -> RuntimeSettings {
+    let dt = set_default_tunables(cfg.clone())
+    let dp = PromptFilterFlags {
+        shorten_tools: cfg.shorten_claude_tools,
+        write_hint: cfg.claude_write_hint,
+    }
+    let de = set_default_endpoints(cfg)
+    let st = RuntimeSettingsState {
+        default_tunables: dt.clone(),
+        tunables: dt,
+        default_prompt_flags: dp,
+        prompt_flags: dp,
+        default_endpoints: de.clone(),
+        endpoints: de,
+        unlisted_models: [],
+    }
+    RuntimeSettings {
+        inner: std.sync.Shared.new_mutex<RuntimeSettingsState>(move st),
+    }
+}
+
+pub fn RuntimeSettings.share(s: RuntimeSettings) -> RuntimeSettings {
+    RuntimeSettings {
+        inner: std.sync.Shared.share<std.sync.Mutex<RuntimeSettingsState>>(s.inner),
+    }
+}
+
+pub fn RuntimeSettings.release(move s: RuntimeSettings) {
+    let RuntimeSettings { inner } = move s
+    std.sync.Shared.release_mutex<RuntimeSettingsState>(move inner)
+}
+
+pub fn RuntimeSettings.tunables(s: RuntimeSettings) -> Tunables {
+    std.sync.Shared.with_mutex<RuntimeSettingsState, Tunables>(s.inner, |mut st| { st.tunables.clone() })
+}
+
+pub fn RuntimeSettings.prompt_flags(s: RuntimeSettings) -> PromptFilterFlags {
+    std.sync.Shared.with_mutex<RuntimeSettingsState, PromptFilterFlags>(s.inner, |mut st| { st.prompt_flags })
+}
+
+pub fn RuntimeSettings.endpoint_settings(s: RuntimeSettings) -> EndpointSettings {
+    std.sync.Shared.with_mutex<RuntimeSettingsState, EndpointSettings>(s.inner, |mut st| { st.endpoints.clone() })
+}
+
+pub fn RuntimeSettings.unlisted_models(s: RuntimeSettings) -> Vec<str> {
+    let raw = std.sync.Shared.with_mutex<RuntimeSettingsState, Vec<str>>(s.inner, |mut st| {
+        st.unlisted_models.clone()
+    })
+    let out = Vec.new<str>()
+    for m in raw {
+        let key = kiro_core.listing_key(m)
+        if !vec_contains_str(out.clone(), key) {
+            out.push(key)
+        }
+    }
+    out
+}
+
+pub fn RuntimeSettings.is_listed(s: RuntimeSettings, model: str) -> bool {
+    let key = kiro_core.listing_key(model)
+    std.sync.Shared.with_mutex<RuntimeSettingsState, bool>(s.inner, |mut st| {
+        for h in st.unlisted_models {
+            if kiro_core.listing_key(h) == key {
+                return false
+            }
+        }
+        true
+    })
+}
+
+pub fn RuntimeSettings.tunables_snapshot(s: RuntimeSettings) -> std.json.Value {
+    let t = s.tunables()
+    let opts = Vec.new<std.json.Value>()
+    for st in load_balancing_strategies() {
+        opts.push(kiro_core.json_str(st))
+    }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "tokenRefreshSeconds", kiro_core.json_i64(t.token_refresh_seconds))
+    kiro_core.json_obj_set(mut obj, "loadBalancing", kiro_core.json_str(t.load_balancing))
+    kiro_core.json_obj_set(mut obj, "loadBalancingOptions", kiro_core.json_list(move opts))
+    kiro_core.json_obj_set(mut obj, "maxConcurrency", kiro_core.json_i64(t.max_concurrency))
+    kiro_core.json_obj_set(mut obj, "maxAccountConcurrency", kiro_core.json_i64(t.max_account_concurrency))
+    kiro_core.json_obj_set(mut obj, "queueTimeoutSeconds", kiro_core.json_i64(t.queue_timeout_seconds))
+    obj
+}
+
+/// Applies release defaults once on first start, then reloads all settings from SQLite.
+pub fn RuntimeSettings.load_all(
+    s: RuntimeSettings,
+    store: Store,
+) needs { kiro_sqlite.Native, std.sys.Env } {
+    s.apply_release_defaults(store)
+    s.load_unlisted_models(store)
+    s.load_endpoint_settings(store)
+    s.load_prompt_flags(store)
+    s.load_tunables(store)
+}
+
+priv fn RuntimeSettings.apply_release_defaults(
+    s: RuntimeSettings,
+    store: Store,
+) needs { kiro_sqlite.Native, std.sys.Env } {
+    if load_setting(store, "release_defaults") is .Some(v) {
+        if v.as_str() == .Some(RELEASE_DEFAULTS_VERSION) {
+            return
+        }
+    }
+    let ok = true
+    if std.sys.Env.var("SHORTEN_CLAUDE_TOOLS") is .None {
+        if save_setting(store, "shorten_claude_tools", kiro_core.json_bool(true)) is .Err(_) {
+            ok = false
+        }
+    }
+    if std.sys.Env.var("CLAUDE_WRITE_HINT") is .None {
+        if save_setting(store, "claude_write_hint", kiro_core.json_bool(true)) is .Err(_) {
+            ok = false
+        }
+    }
+    let def_ep = std.sync.Shared.with_mutex<RuntimeSettingsState, EndpointSettings>(s.inner, |mut st| {
+        st.default_endpoints.clone()
+    })
+    let ep_obj: std.json.Value = match load_setting(store, "endpoints") {
+        .Some(v) if v.is_object() => v,
+        _ => def_ep.as_json(),
+    }
+    if std.sys.Env.var("KIRO_ENDPOINT_ROTATION") is .None {
+        kiro_core.json_obj_set(mut ep_obj, "rotation", kiro_core.json_bool(true))
+    }
+    kiro_core.json_obj_set(mut ep_obj, "strategy", kiro_core.json_str(ENDPOINT_FASTEST))
+    if save_setting(store, "endpoints", ep_obj) is .Err(_) {
+        ok = false
+    }
+    if ok {
+        let _ = save_setting(store, "release_defaults", kiro_core.json_str(RELEASE_DEFAULTS_VERSION))
+    }
+}
+
+pub fn RuntimeSettings.load_tunables(s: RuntimeSettings, store: Store) needs { kiro_sqlite.Native } {
+    let t = std.sync.Shared.with_mutex<RuntimeSettingsState, Tunables>(s.inner, |mut st| {
+        st.default_tunables.clone()
+    })
+    for key in all_tunable_keys() {
+        if load_setting(store, key.store_key()) is .Some(stored) {
+            if coerce_tunable(key, stored) is .Ok(v) {
+                set_apply_tunable(mut t, key, v)
+            }
+        }
+    }
+    std.sync.Shared.with_mutex<RuntimeSettingsState, ()>(s.inner, |mut st| {
+        st.tunables = t.clone()
+    })
+}
+
+pub fn RuntimeSettings.set_tunable(
+    s: RuntimeSettings,
+    store: Store,
+    key: TunableKey,
+    raw: std.json.Value,
+) -> Result<(), str> needs { kiro_sqlite.Native } {
+    let val = match coerce_tunable(key, raw) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match save_setting(store, key.store_key(), val.clone()) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    std.sync.Shared.with_mutex<RuntimeSettingsState, ()>(s.inner, |mut st| {
+        set_apply_tunable(mut st.tunables, key, val.clone())
+    })
+    .Ok(())
+}
+
+pub fn RuntimeSettings.load_prompt_flags(s: RuntimeSettings, store: Store) needs { kiro_sqlite.Native } {
+    let flags = std.sync.Shared.with_mutex<RuntimeSettingsState, PromptFilterFlags>(s.inner, |mut st| {
+        st.default_prompt_flags
+    })
+    if load_setting(store, "shorten_claude_tools") is .Some(v) {
+        if v.as_bool() is .Some(b) { flags.shorten_tools = b }
+    }
+    if load_setting(store, "claude_write_hint") is .Some(v) {
+        if v.as_bool() is .Some(b) { flags.write_hint = b }
+    }
+    std.sync.Shared.with_mutex<RuntimeSettingsState, ()>(s.inner, |mut st| {
+        st.prompt_flags = flags
+    })
+}
+
+pub fn RuntimeSettings.set_prompt_flag(
+    s: RuntimeSettings,
+    store: Store,
+    key: str,
+    value: bool,
+) -> Result<(), str> needs { kiro_sqlite.Native } {
+    match save_setting(store, key, kiro_core.json_bool(value)) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    std.sync.Shared.with_mutex<RuntimeSettingsState, ()>(s.inner, |mut st| {
+        if key == "shorten_claude_tools" {
+            st.prompt_flags.shorten_tools = value
+        } else if key == "claude_write_hint" {
+            st.prompt_flags.write_hint = value
+        }
+    })
+    .Ok(())
+}
+
+pub fn RuntimeSettings.load_endpoint_settings(s: RuntimeSettings, store: Store) needs { kiro_sqlite.Native } {
+    let defaults = std.sync.Shared.with_mutex<RuntimeSettingsState, EndpointSettings>(s.inner, |mut st| {
+        st.default_endpoints.clone()
+    })
+    let settings = defaults.clone()
+    if load_setting(store, "endpoints") is .Some(p) && p.is_object() {
+        let def_json = defaults.as_json()
+        let rot = kiro_core.json_get(p.clone(), "rotation") ?? (kiro_core.json_get(def_json.clone(), "rotation") ?? kiro_core.json_bool(defaults.rotation))
+        let ord = kiro_core.json_get(p.clone(), "order") ?? (kiro_core.json_get(def_json.clone(), "order") ?? kiro_core.json_empty_list())
+        let cd = kiro_core.json_get(p.clone(), "cooldownSeconds") ?? kiro_core.json_f64(defaults.cooldown_seconds)
+        let strat = kiro_core.json_get(p.clone(), "strategy") ?? kiro_core.json_str(defaults.strategy)
+        let pm = kiro_core.json_get(p.clone(), "probeModel") ?? kiro_core.json_str(defaults.probe_model)
+        let iv = kiro_core.json_get(p.clone(), "probeIntervalMinutes") ?? kiro_core.json_i64(defaults.probe_interval_minutes)
+        if validate_endpoints(rot, ord, cd) is .Ok(base) {
+            if validate_endpoint_extras(base, strat, pm, iv) is .Ok(full) {
+                settings = full
+            }
+        }
+    }
+    std.sync.Shared.with_mutex<RuntimeSettingsState, ()>(s.inner, |mut st| {
+        st.endpoints = settings.clone()
+    })
+}
+
+pub fn RuntimeSettings.update_endpoints(
+    s: RuntimeSettings,
+    store: Store,
+    rotation: std.json.Value,
+    order: std.json.Value,
+    cooldown: std.json.Value,
+    strategy: std.json.Value,
+    probe_model: std.json.Value,
+    interval: std.json.Value,
+) -> Result<EndpointSettings, str> needs { kiro_sqlite.Native } {
+    let base = match validate_endpoints(rotation, order, cooldown) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let full = match validate_endpoint_extras(base, strategy, probe_model, interval) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match save_setting(store, "endpoints", full.as_json()) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    std.sync.Shared.with_mutex<RuntimeSettingsState, ()>(s.inner, |mut st| {
+        st.endpoints = full.clone()
+    })
+    .Ok(full)
+}
+
+pub fn RuntimeSettings.load_unlisted_models(s: RuntimeSettings, store: Store) needs { kiro_sqlite.Native } {
+    let out = Vec.new<str>()
+    if load_setting(store, "unlisted_models") is .Some(v) {
+        if v is .List { items } {
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                if item.as_str() is .Some(id) && !id.is_empty() {
+                    out.push(id)
+                }
+            }
+        }
+    }
+    std.sync.Shared.with_mutex<RuntimeSettingsState, ()>(s.inner, |mut st| {
+        st.unlisted_models = out.clone()
+    })
+}
+
+pub fn RuntimeSettings.set_unlisted_models(
+    s: RuntimeSettings,
+    store: Store,
+    value: std.json.Value,
+) -> Result<Vec<str>, str> needs { kiro_sqlite.Native } {
+    let list = match value {
+        .List { items } => items,
+        _ => return .Err("hidden must be a list of model ids"),
+    }
+    let out = Vec.new<str>()
+    for i in 0u64..list.len() {
+        let item = list.get(i)
+        let id = match item.as_str() {
+            .Some(v) => {
+                let t = kiro_core.str_trim(v)
+                if t.is_empty() { return .Err("hidden must be a list of model ids") }
+                t
+            },
+            .None => return .Err("hidden must be a list of model ids"),
+        }
+        let key = kiro_core.listing_key(id)
+        if !vec_contains_str(out.clone(), key) {
+            out.push(key)
+        }
+    }
+    sort_strings(mut out)
+    let json_arr = Vec.with_capacity<std.json.Value>(out.len())
+    for k in out {
+        json_arr.push(kiro_core.json_str(k))
+    }
+    match save_setting(store, "unlisted_models", kiro_core.json_list(move json_arr)) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    std.sync.Shared.with_mutex<RuntimeSettingsState, ()>(s.inner, |mut st| {
+        st.unlisted_models = out.clone()
+    })
+    .Ok(out)
+}

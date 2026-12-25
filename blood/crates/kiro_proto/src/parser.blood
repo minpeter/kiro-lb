@@ -1,0 +1,1238 @@
+/// Resumable AWS event-stream parser matching `src/parser.rs`.
+/// Scans decoded text for known Kiro JSON frame prefixes rather than trusting
+/// binary preludes, tolerating malformed framing while keeping large tool-input
+/// chunks linear in time.
+namespace kiro_proto
+
+/// A validated Kiro `meteringEvent` payload.
+pub struct MeteringEvent {
+    pub unit: str,
+    pub usage: f64,
+    pub raw: std.json.Value,
+}
+
+pub fn MeteringEvent.parse(raw: std.json.Value) -> Option<MeteringEvent> {
+    if !raw.is_object() { return .None }
+    let unit = match kiro_core.json_get_str(raw.clone(), "unit") {
+        .Some(u) => u,
+        .None => return .None,
+    }
+    if kiro_core.json_get(raw.clone(), "unitPlural") is .Some(up) {
+        if !up.is_str() { return .None }
+    }
+    let usage_opt: Option<f64> = match kiro_core.json_get_f64(raw.clone(), "usage") {
+        .Some(v) => .Some(v),
+        .None => kiro_core.json_get_f64(raw.clone(), "amount"),
+    }
+    let usage = match usage_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !std.f64.is_finite(usage) || usage < 0.0 {
+        return .None
+    }
+    .Some(MeteringEvent { unit, usage, raw: raw.clone() })
+}
+
+pub fn MeteringEvent.credits(m: MeteringEvent) -> Option<f64> {
+    if m.unit == "credit" || m.unit == "credits" {
+        .Some(m.usage)
+    } else {
+        .None
+    }
+}
+
+pub fn MeteringEvent.raw_value(m: MeteringEvent) -> std.json.Value {
+    m.raw.clone()
+}
+
+pub enum ParsedEvent {
+    Content(str),
+    Reasoning(str),
+    ToolUse(std.json.Value),
+    Usage(std.json.Value),
+    Metering(MeteringEvent),
+    ContextUsage(f64),
+    StopReason(str),
+    Signature(str),
+    RedactedThinking(str),
+    UpstreamError { reason: str, message: str },
+}
+
+pub fn ParsedEvent.to_json(ev: ParsedEvent) -> std.json.Value {
+    match ev {
+        .Content(c) => json_obj2("type", kiro_core.json_str("content"), "data", kiro_core.json_str(c)),
+        .Reasoning(r) => json_obj2("type", kiro_core.json_str("native_thinking"), "data", kiro_core.json_str(r)),
+        .ToolUse(t) => json_obj2("type", kiro_core.json_str("tool_use"), "data", t.clone()),
+        .Usage(u) => json_obj2("type", kiro_core.json_str("usage"), "data", u.clone()),
+        .Metering(m) => json_obj2("type", kiro_core.json_str("usage"), "data", m.raw.clone()),
+        .ContextUsage(p) => json_obj2("type", kiro_core.json_str("context_usage"), "data", kiro_core.json_f64(p)),
+        .StopReason(r) => json_obj2("type", kiro_core.json_str("stop_reason"), "data", kiro_core.json_str(r)),
+        .Signature(s) => json_obj2("type", kiro_core.json_str("native_thinking_signature"), "data", kiro_core.json_str(s)),
+        .RedactedThinking(d) => json_obj2("type", kiro_core.json_str("native_thinking_redacted"), "data", kiro_core.json_str(d)),
+        .UpstreamError { reason, message } => json_obj3(
+            "type", kiro_core.json_str("upstream_error"),
+            "reason", kiro_core.json_str(reason),
+            "message", kiro_core.json_str(message),
+        ),
+    }
+}
+
+priv struct ParserPattern {
+    needle: str,
+    kind: str,
+}
+
+priv fn parser_patterns() -> Vec<ParserPattern> {
+    let p = Vec.with_capacity<ParserPattern>(24u64)
+    p.push(ParserPattern { needle: "{\"content\":", kind: "content" })
+    p.push(ParserPattern { needle: "{\"name\":", kind: "tool_start" })
+    p.push(ParserPattern { needle: "{\"input\":", kind: "tool_input" })
+    p.push(ParserPattern { needle: "{\"stop\":", kind: "tool_stop" })
+    p.push(ParserPattern { needle: "{\"toolUseId\":", kind: "tool_frame" })
+    p.push(ParserPattern { needle: "{\"followupPrompt\":", kind: "followup" })
+    p.push(ParserPattern { needle: "{\"supplementaryWebLinks\":", kind: "web_links" })
+    p.push(ParserPattern { needle: "{\"invalidStateEvent\":", kind: "invalid_state" })
+    p.push(ParserPattern { needle: "{\"unit\":", kind: "metering" })
+    p.push(ParserPattern { needle: "{\"usage\":", kind: "metering" })
+    p.push(ParserPattern { needle: "{\"amount\":", kind: "metering" })
+    p.push(ParserPattern { needle: "{\"contextUsagePercentage\":", kind: "context_usage" })
+    p.push(ParserPattern { needle: "{\"stopReason\":", kind: "stop_reason" })
+    p.push(ParserPattern { needle: "{\"text\":", kind: "native_thinking" })
+    p.push(ParserPattern { needle: "{\"signature\":", kind: "native_thinking_signature" })
+    p.push(ParserPattern { needle: "{\"redactedContent\":", kind: "native_thinking_redacted" })
+    p.push(ParserPattern { needle: "{\"tokenUsage\":", kind: "token_usage" })
+    p.push(ParserPattern { needle: "{\"uncachedInputTokens\":", kind: "token_usage" })
+    p.push(ParserPattern { needle: "{\"cacheReadInputTokens\":", kind: "token_usage" })
+    p.push(ParserPattern { needle: "{\"cacheWriteInputTokens\":", kind: "token_usage" })
+    p.push(ParserPattern { needle: "{\"inputTokens\":", kind: "token_usage" })
+    p.push(ParserPattern { needle: "{\"outputTokens\":", kind: "token_usage" })
+    p.push(ParserPattern { needle: "{\"totalTokens\":", kind: "token_usage" })
+    p.push(ParserPattern { needle: "{\"reason\":", kind: "upstream_error" })
+    p
+}
+
+priv struct BraceScan {
+    end: Option<u64>,
+    resume: u64,
+    depth: u64,
+    in_string: bool,
+}
+
+priv fn parser_scan_braces(
+    text: str,
+    start_pos: u64,
+    start_depth: u64,
+    start_in_string: bool,
+) -> BraceScan {
+    let n = text.len()
+    let pos = start_pos
+    let depth = start_depth
+    let in_string = start_in_string
+    while pos < n {
+        let b = text.byte(pos)
+        if b == '\\' {
+            if in_string {
+                pos += 2u64
+                if pos > n {
+                    return BraceScan { end: .None, resume: pos, depth, in_string }
+                }
+            } else {
+                pos += 1u64
+            }
+            continue
+        }
+        if b == '"' {
+            in_string = !in_string
+        } else if b == '{' && !in_string {
+            depth += 1u64
+        } else if b == '}' && !in_string && depth > 0u64 {
+            depth -= 1u64
+            if depth == 0u64 {
+                return BraceScan { end: .Some(pos), resume: pos + 1u64, depth: 0u64, in_string: false }
+            }
+        }
+        pos += 1u64
+    }
+    BraceScan { end: .None, resume: pos, depth, in_string }
+}
+
+/// Finds the byte index of the closing `}` matching the `{` at `start`.
+pub fn find_matching_brace(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() || text.byte(start) != '{' {
+        return .None
+    }
+    parser_scan_braces(text, start, 0u64, false).end
+}
+
+priv fn parser_input_to_string(input: Option<std.json.Value>) -> str {
+    match input {
+        .None => "",
+        .Some(v) => {
+            if v.is_null() {
+                ""
+            } else if v.as_bool() is .Some(b) {
+                if b { "True" } else { "" }
+            } else if v.as_str() is .Some(s) {
+                s
+            } else if v.is_array() {
+                if v.len() == 0u64 { "" } else { v.encode() }
+            } else if v.is_object() {
+                if v.len() == 0u64 { "" } else { kiro_core.pyjson_dumps(v) }
+            } else {
+                match v.as_f64() {
+                    .Some(n) if n == 0.0 => "",
+                    _ => v.encode(),
+                }
+            }
+        },
+    }
+}
+
+priv fn parser_enclosing_object_start(text: str, pos: u64, target: u64) -> Option<u64> {
+    if target <= pos { return .None }
+    let seg_start = pos
+    let scan = target
+    while scan > pos {
+        scan -= 1u64
+        let b = text.byte(scan)
+        if b < 0x20u8 && b != '\t' && b != '\n' && b != '\r' {
+            seg_start = scan + 1u64
+            break
+        }
+    }
+    let stack = Vec.new<u64>()
+    let in_string = false
+    let escape = false
+    for i in seg_start..target {
+        let b = text.byte(i)
+        if escape {
+            escape = false
+            continue
+        }
+        if in_string {
+            if b == '\\' {
+                escape = true
+            } else if b == '"' {
+                in_string = false
+            }
+            continue
+        }
+        if b == '"' {
+            in_string = true
+        } else if b == '{' {
+            stack.push(i)
+        } else if b == '}' {
+            if stack.len() > 0u64 {
+                stack.truncate(stack.len() - 1u64)
+            }
+        }
+    }
+    if in_string || stack.is_empty() {
+        return .None
+    }
+    let outer = stack[0u64]
+    let k = outer + 1u64
+    while k < target && kiro_core.is_ascii_ws(text.byte(k)) {
+        k += 1u64
+    }
+    if k < target && text.byte(k) == '"' {
+        .Some(outer)
+    } else {
+        .None
+    }
+}
+
+priv fn parser_is_json_container_prefix(text: str, start: u64, target: u64) -> bool {
+    if target <= start { return false }
+    let i = target
+    while i > start {
+        i -= 1u64
+        let b = text.byte(i)
+        if !kiro_core.is_ascii_ws(b) {
+            return b == ':' || b == ',' || b == '['
+        }
+    }
+    false
+}
+
+priv fn parser_has_non_metadata_keys(data: std.json.Value) -> bool {
+    json_obj_has(data.clone(), "toolUseId")
+        || json_obj_has(data.clone(), "name")
+        || json_obj_has(data.clone(), "input")
+        || json_obj_has(data.clone(), "content")
+        || json_obj_has(data.clone(), "toolUse")
+        || json_obj_has(data.clone(), "toolUses")
+}
+
+priv fn parser_extract_token_usage(data: std.json.Value) -> Option<std.json.Value> {
+    if parser_has_non_metadata_keys(data.clone()) {
+        return .None
+    }
+    let usage = match kiro_core.json_get(data.clone(), "tokenUsage") {
+        .Some(v) if v.is_object() => v,
+        _ => match kiro_core.json_pointer(data.clone(), "/messageMetadataEvent/tokenUsage") {
+            .Some(v) if v.is_object() => v,
+            _ => data.clone(),
+        },
+    }
+    if !usage.is_object() { return .None }
+    let keys: [str; 12] = [
+        "uncachedInputTokens",
+        "uncached_input_tokens",
+        "inputTokens",
+        "outputTokens",
+        "output_tokens",
+        "totalTokens",
+        "cacheReadInputTokens",
+        "cache_read_input_tokens",
+        "cacheWriteInputTokens",
+        "cache_write_input_tokens",
+        "cacheCreationInputTokens",
+        "cache_creation_input_tokens",
+    ]
+    for i in 0u64..12u64 {
+        if kiro_core.json_get(usage.clone(), keys[i]) is .Some(v) && v.is_number() {
+            return .Some(usage)
+        }
+    }
+    .None
+}
+
+priv fn parser_read_stop_reason_obj(obj: std.json.Value) -> Option<str> {
+    if kiro_core.json_get(obj.clone(), "stopReason") is .Some(v) {
+        if json_value_truthy(v.clone()) {
+            if v.as_str() is .Some(s) && !s.is_empty() {
+                return .Some(s)
+            }
+        }
+    }
+    if kiro_core.json_get_str(obj, "stop_reason") is .Some(s) && !s.is_empty() {
+        return .Some(s)
+    }
+    .None
+}
+
+priv fn parser_extract_stop_reason(data: std.json.Value) -> Option<str> {
+    if parser_has_non_metadata_keys(data.clone()) {
+        return .None
+    }
+    match parser_read_stop_reason_obj(data.clone()) {
+        .Some(s) => .Some(s),
+        .None => match kiro_core.json_get(data, "messageMetadataEvent") {
+            .Some(m) => parser_read_stop_reason_obj(m),
+            .None => .None,
+        },
+    }
+}
+
+priv fn parser_is_cont(b: u8) -> bool {
+    (b & 0xc0u8) == 0x80u8
+}
+
+/// Resumable AWS event-stream parser.
+pub struct AwsEventStreamParser {
+    priv buffer: str,
+    priv pending_utf8: Vec<u8>,
+    priv has_pending_frame: bool,
+    priv pending_kind: str,
+    priv pending_resume: u64,
+    priv pending_depth: u64,
+    priv pending_in_string: bool,
+    priv current_tool_call: Option<std.json.Value>,
+    pub tool_calls: Vec<std.json.Value>,
+    priv emitted: u64,
+    priv thinking_started: bool,
+    priv id_seq: u64,
+}
+
+pub fn AwsEventStreamParser.new() -> AwsEventStreamParser {
+    AwsEventStreamParser {
+        buffer: "",
+        pending_utf8: Vec.new<u8>(),
+        has_pending_frame: false,
+        pending_kind: "",
+        pending_resume: 0u64,
+        pending_depth: 0u64,
+        pending_in_string: false,
+        current_tool_call: .None,
+        tool_calls: Vec.new<std.json.Value>(),
+        emitted: 0u64,
+        thinking_started: false,
+        id_seq: 0u64,
+    }
+}
+
+pub fn AwsEventStreamParser.buffer(p: AwsEventStreamParser) -> str {
+    p.buffer.clone()
+}
+
+priv fn parser_decode_utf8(mut p: AwsEventStreamParser, chunk: [u8]) -> str {
+    let total = p.pending_utf8.len() + chunk.len()
+    let data = Vec.with_capacity<u8>(total)
+    for b in p.pending_utf8 { data.push(b) }
+    p.pending_utf8 = Vec.new<u8>()
+    for b in chunk { data.push(b) }
+
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let n = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = data[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+            continue
+        }
+        let need: u64 = if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+            2u64
+        } else if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+            3u64
+        } else if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+            4u64
+        } else {
+            0u64
+        }
+        if need == 0u64 {
+            out.push_byte(0xefu8)
+            out.push_byte(0xbfu8)
+            out.push_byte(0xbdu8)
+            i += 1u64
+            continue
+        }
+        let rem = n - i
+        let bad = false
+        let bad_len: u64 = 1u64
+        if rem >= 2u64 {
+            let b1 = data[i + 1u64]
+            let b1_ok = if need == 2u64 {
+                parser_is_cont(b1)
+            } else if need == 3u64 {
+                if b0 == 0xe0u8 { b1 >= 0xa0u8 && b1 <= 0xbfu8 }
+                else if b0 == 0xedu8 { b1 >= 0x80u8 && b1 <= 0x9fu8 }
+                else { parser_is_cont(b1) }
+            } else {
+                if b0 == 0xf0u8 { b1 >= 0x90u8 && b1 <= 0xbfu8 }
+                else if b0 == 0xf4u8 { b1 >= 0x80u8 && b1 <= 0x8fu8 }
+                else { parser_is_cont(b1) }
+            }
+            if !b1_ok {
+                bad = true
+                bad_len = 1u64
+            }
+        }
+        if !bad && need >= 3u64 && rem >= 3u64 {
+            if !parser_is_cont(data[i + 2u64]) {
+                bad = true
+                bad_len = 2u64
+            }
+        }
+        if !bad && need == 4u64 && rem >= 4u64 {
+            if !parser_is_cont(data[i + 3u64]) {
+                bad = true
+                bad_len = 3u64
+            }
+        }
+        if bad {
+            out.push_byte(0xefu8)
+            out.push_byte(0xbfu8)
+            out.push_byte(0xbdu8)
+            i += bad_len
+            continue
+        }
+        if rem < need {
+            let carry = Vec.with_capacity<u8>(rem)
+            for k in i..n { carry.push(data[k]) }
+            p.pending_utf8 = carry
+            break
+        }
+        for k in 0u64..need {
+            out.push_byte(data[i + k])
+        }
+        i += need
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn parser_random_tool_call_id() -> str needs { kiro_crypto.Native } {
+    kiro_core.tool_call_id()
+}
+
+priv fn parser_next_fallback_id(mut p: AwsEventStreamParser) -> str needs { kiro_crypto.Native } {
+    p.id_seq += 1u64
+    parser_random_tool_call_id()
+}
+
+priv fn parser_finalize(mut p: AwsEventStreamParser) {
+    let tc_opt = p.current_tool_call.clone()
+    p.current_tool_call = .None
+    let tc = match tc_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let args = match kiro_core.json_pointer(tc.clone(), "/function/arguments") {
+        .Some(.Str { value }) => value.clone(),
+        _ => "",
+    }
+    let func = kiro_core.json_get(tc.clone(), "function") ?? kiro_core.json_empty_obj()
+    if kiro_core.str_trim(args).is_empty() {
+        kiro_core.json_obj_set(mut func, "arguments", kiro_core.json_str("{}"))
+        kiro_core.json_obj_set(mut tc, "function", move func)
+    } else {
+        match json_parse_opt(args.clone()) {
+            .Some(parsed) if parsed.is_object() => {
+                kiro_core.json_obj_set(mut func, "arguments", kiro_core.json_str(kiro_core.pyjson_dumps(parsed)))
+                kiro_core.json_obj_set(mut tc, "function", move func)
+            },
+            .Some(_) => {
+                kiro_core.json_obj_set(
+                    mut tc,
+                    "_parse_error",
+                    json_obj2(
+                        "type", kiro_core.json_str("invalid_tool_arguments"),
+                        "message", kiro_core.json_str("Tool call arguments must be a JSON object"),
+                    ),
+                )
+            },
+            .None => {
+                let info = diagnose_truncation(args.clone())
+                if kiro_core.json_get_bool(info.clone(), "is_truncated") == .Some(true) {
+                    kiro_core.json_obj_set(mut tc, "_truncation_detected", kiro_core.json_bool(true))
+                    kiro_core.json_obj_set(mut tc, "_truncation_info", move info)
+                }
+                kiro_core.json_obj_set(
+                    mut tc,
+                    "_parse_error",
+                    json_obj2(
+                        "type", kiro_core.json_str("invalid_tool_arguments"),
+                        "message", kiro_core.json_str("Malformed tool call JSON arguments"),
+                    ),
+                )
+            },
+        }
+    }
+    p.tool_calls.push(move tc)
+}
+
+priv fn parser_start_tool(mut p: AwsEventStreamParser, data: std.json.Value) -> Option<ParsedEvent> needs { kiro_crypto.Native } {
+    let completed: Option<std.json.Value> = .None
+    if p.current_tool_call is .Some(_) {
+        parser_finalize(mut p)
+        if p.tool_calls.len() > 0u64 {
+            completed = .Some(p.tool_calls[p.tool_calls.len() - 1u64].clone())
+        }
+        p.emitted += 1u64
+    }
+    let id_val = match kiro_core.json_get(data.clone(), "toolUseId") {
+        .Some(v) if !v.is_null() => v,
+        _ => kiro_core.json_str(parser_next_fallback_id(mut p)),
+    }
+    let name_val = kiro_core.json_get(data.clone(), "name") ?? kiro_core.json_str("")
+    let args_str = parser_input_to_string(kiro_core.json_get(data.clone(), "input"))
+    let func_obj = json_obj2("name", move name_val, "arguments", kiro_core.json_str(args_str))
+    let tc = json_obj3("id", move id_val, "type", kiro_core.json_str("function"), "function", move func_obj)
+    p.current_tool_call = .Some(move tc)
+    if json_is_truthy(kiro_core.json_get(data, "stop")) {
+        parser_finalize(mut p)
+        p.emitted += 1u64
+        if p.tool_calls.len() > 0u64 {
+            return .Some(ParsedEvent.ToolUse(p.tool_calls[p.tool_calls.len() - 1u64].clone()))
+        }
+        return .None
+    }
+    match completed {
+        .Some(c) => .Some(ParsedEvent.ToolUse(move c)),
+        .None => .None,
+    }
+}
+
+priv fn parser_append_input(mut p: AwsEventStreamParser, data: std.json.Value) {
+    let tc = match p.current_tool_call.clone() {
+        .Some(v) => v,
+        .None => return,
+    }
+    let piece = parser_input_to_string(kiro_core.json_get(data, "input"))
+    if piece.is_empty() { return }
+    let func = kiro_core.json_get(tc.clone(), "function") ?? kiro_core.json_empty_obj()
+    let prev = kiro_core.json_get_str(func.clone(), "arguments") ?? ""
+    let combined = "$prev$piece"
+    kiro_core.json_obj_set(mut func, "arguments", kiro_core.json_str(combined))
+    kiro_core.json_obj_set(mut tc, "function", move func)
+    p.current_tool_call = .Some(move tc)
+}
+
+priv fn parser_stop_tool(mut p: AwsEventStreamParser, data: std.json.Value) -> Option<ParsedEvent> {
+    if p.current_tool_call is .Some(_) && json_is_truthy(kiro_core.json_get(data, "stop")) {
+        parser_finalize(mut p)
+        p.emitted += 1u64
+        if p.tool_calls.len() > 0u64 {
+            return .Some(ParsedEvent.ToolUse(p.tool_calls[p.tool_calls.len() - 1u64].clone()))
+        }
+    }
+    .None
+}
+
+priv fn parser_thinking_events(mut p: AwsEventStreamParser, data: std.json.Value) -> Vec<ParsedEvent> {
+    let out = Vec.new<ParsedEvent>()
+    if parser_has_non_metadata_keys(data.clone()) {
+        return out
+    }
+    if kiro_core.json_get_str(data.clone(), "text") is .Some(text) {
+        p.thinking_started = true
+        out.push(ParsedEvent.Reasoning(text))
+    }
+    if kiro_core.json_get_str(data.clone(), "signature") is .Some(sig) {
+        p.thinking_started = false
+        out.push(ParsedEvent.Signature(sig))
+    }
+    let redacted_opt: Option<str> = match kiro_core.json_get_str(data.clone(), "redactedContent") {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => match kiro_core.json_pointer(data, "/reasoningContent/redactedContent") {
+            .Some(.Str { value }) if !value.is_empty() => .Some(value.clone()),
+            _ => .None,
+        },
+    }
+    if redacted_opt is .Some(redacted) {
+        p.thinking_started = false
+        out.push(ParsedEvent.RedactedThinking(redacted))
+    }
+    out
+}
+
+priv fn parser_process_event(mut p: AwsEventStreamParser, data: std.json.Value, kind: str) -> Vec<ParsedEvent> needs { kiro_crypto.Native } {
+    let out = Vec.new<ParsedEvent>()
+    let current_id: Option<std.json.Value> = match p.current_tool_call.clone() {
+        .Some(tc) => kiro_core.json_get(tc, "id"),
+        .None => .None,
+    }
+    let frame_id = kiro_core.json_get(data.clone(), "toolUseId")
+    let frame_matches = if !json_is_truthy(frame_id.clone()) {
+        true
+    } else {
+        match (frame_id, current_id) {
+            (.Some(a), .Some(b)) => json_eq(a, b),
+            _ => false,
+        }
+    }
+    if json_obj_has(data.clone(), "input") && p.current_tool_call is .Some(_) && frame_matches {
+        parser_append_input(mut p, data.clone())
+        if json_is_truthy(kiro_core.json_get(data.clone(), "stop")) {
+            if parser_stop_tool(mut p, data) is .Some(ev) {
+                out.push(move ev)
+            }
+        }
+        return out
+    }
+    if json_is_truthy(kiro_core.json_get(data.clone(), "stop")) && p.current_tool_call is .Some(_) && frame_matches {
+        if parser_stop_tool(mut p, data) is .Some(ev) {
+            out.push(move ev)
+        }
+        return out
+    }
+
+    if kind == "content" {
+        if json_is_truthy(kiro_core.json_get(data.clone(), "followupPrompt")) {
+            return out
+        }
+        let c = kiro_core.json_get_str(data, "content") ?? ""
+        out.push(ParsedEvent.Content(c))
+        return out
+    }
+    if kind == "tool_start" {
+        if parser_start_tool(mut p, data) is .Some(ev) {
+            out.push(move ev)
+        }
+        return out
+    }
+    if kind == "tool_frame" {
+        let keys = json_obj_keys(data.clone())
+        let known_only = keys.len() > 0u64
+        for k in keys {
+            if k != "toolUseId" && k != "name" && k != "input" && k != "stop" {
+                known_only = false
+                break
+            }
+        }
+        let has_name = match kiro_core.json_get_str(data.clone(), "name") {
+            .Some(s) => !s.is_empty(),
+            .None => false,
+        }
+        if known_only && has_name {
+            if parser_start_tool(mut p, data) is .Some(ev) {
+                out.push(move ev)
+            }
+        }
+        return out
+    }
+    if kind == "tool_input" {
+        if !frame_matches { return out }
+        parser_append_input(mut p, data.clone())
+        if json_is_truthy(kiro_core.json_get(data.clone(), "stop")) {
+            if parser_stop_tool(mut p, data) is .Some(ev) {
+                out.push(move ev)
+            }
+        }
+        return out
+    }
+    if kind == "tool_stop" {
+        if !frame_matches { return out }
+        if parser_stop_tool(mut p, data) is .Some(ev) {
+            out.push(move ev)
+        }
+        return out
+    }
+    if kind == "metering" {
+        let unit_bearing = json_obj_has(data.clone(), "unit")
+            || json_obj_has(data.clone(), "unitPlural")
+            || json_obj_has(data.clone(), "amount")
+        match MeteringEvent.parse(data.clone()) {
+            .Some(me) => out.push(ParsedEvent.Metering(move me)),
+            .None => {
+                if !unit_bearing {
+                    let u = kiro_core.json_get(data, "usage") ?? kiro_core.json_i64(0i64)
+                    out.push(ParsedEvent.Usage(move u))
+                }
+            },
+        }
+        return out
+    }
+    if kind == "context_usage" {
+        let pct = kiro_core.json_get_f64(data.clone(), "contextUsagePercentage") ?? 0.0
+        out.push(ParsedEvent.ContextUsage(pct))
+        if parser_extract_token_usage(data.clone()) is .Some(u) {
+            out.push(ParsedEvent.Usage(move u))
+        }
+        if parser_extract_stop_reason(data) is .Some(sr) {
+            out.push(ParsedEvent.StopReason(sr))
+        }
+        return out
+    }
+    if kind == "stop_reason" || kind == "token_usage" {
+        if !parser_has_non_metadata_keys(data.clone()) {
+            let pct_opt: Option<f64> = match kiro_core.json_get_f64(data.clone(), "contextUsagePercentage") {
+                .Some(v) => .Some(v),
+                .None => match kiro_core.json_pointer(data.clone(), "/messageMetadataEvent/contextUsagePercentage") {
+                    .Some(v) => v.as_f64(),
+                    .None => .None,
+                },
+            }
+            if pct_opt is .Some(pct) {
+                out.push(ParsedEvent.ContextUsage(pct))
+            }
+        }
+        if parser_extract_token_usage(data.clone()) is .Some(u) {
+            out.push(ParsedEvent.Usage(move u))
+        }
+        if parser_extract_stop_reason(data) is .Some(sr) {
+            out.push(ParsedEvent.StopReason(sr))
+        }
+        return out
+    }
+    if kind == "invalid_state" {
+        let inner = kiro_core.json_get(data.clone(), "invalidStateEvent") ?? data
+        let reason = kiro_core.json_get_str(inner.clone(), "reason") ?? "INVALID_STATE"
+        let msg = kiro_core.json_get_str(inner, "message") ?? ""
+        out.push(ParsedEvent.UpstreamError { reason, message: msg })
+        return out
+    }
+    if kind == "upstream_error" {
+        let reason = kiro_core.json_get_str(data.clone(), "reason") ?? ""
+        let msg = kiro_core.json_get_str(data, "message") ?? ""
+        out.push(ParsedEvent.UpstreamError { reason, message: msg })
+        return out
+    }
+    out
+}
+
+priv fn parser_dispatch(mut p: AwsEventStreamParser, data: std.json.Value, kind: str, mut events: Vec<ParsedEvent>) needs { kiro_crypto.Native } {
+    if str_starts_with(kind, "native_thinking") {
+        let evs = parser_thinking_events(mut p, data)
+        for ev in move evs { events.push(move ev) }
+    } else {
+        let evs = parser_process_event(mut p, data, kind)
+        for ev in move evs { events.push(move ev) }
+    }
+}
+
+/// Feeds a raw byte chunk into the resumable parser and returns any completed events.
+pub fn AwsEventStreamParser.feed(mut p: AwsEventStreamParser, chunk: [u8]) -> Vec<ParsedEvent> needs { kiro_crypto.Native } {
+    let decoded = parser_decode_utf8(mut p, chunk)
+    let buf = p.buffer.clone()
+    buf.push(decoded)
+    p.buffer = ""
+
+    let patterns = parser_patterns()
+    let num_pat = patterns.len()
+    // next_hit_state: 0 = uncomputed, 1 = found, 2 = none
+    let hit_state = Vec.with_capacity<u8>(num_pat)
+    let hit_pos = Vec.with_capacity<u64>(num_pat)
+    for _ in 0u64..num_pat {
+        hit_state.push(0u8)
+        hit_pos.push(0u64)
+    }
+
+    let events = Vec.new<ParsedEvent>()
+    let pos: u64 = 0u64
+    let keep_from: Option<u64> = .None
+
+    loop {
+        let earliest_pos: u64 = 0u64
+        let kind: str = ""
+        let scan_from: u64 = 0u64
+        let depth: u64 = 0u64
+        let in_string: bool = false
+        let fallback_pos: Option<u64> = .None
+
+        if p.has_pending_frame {
+            p.has_pending_frame = false
+            earliest_pos = pos
+            kind = p.pending_kind.clone()
+            scan_from = pos + p.pending_resume
+            depth = p.pending_depth
+            in_string = p.pending_in_string
+        } else {
+            let found_any = false
+            let best_pos: u64 = 0u64
+            let best_kind: str = ""
+            for i in 0u64..num_pat {
+                let st = hit_state[i]
+                let h_opt: Option<u64> = if st == 1u8 && hit_pos[i] >= pos {
+                    .Some(hit_pos[i])
+                } else if st == 2u8 {
+                    .None
+                } else {
+                    match kiro_core.find_substr(buf, patterns[i].needle, pos) {
+                        .Some(h) => {
+                            hit_state.set(i, 1u8) ?? ()
+                            hit_pos.set(i, h) ?? ()
+                            .Some(h)
+                        },
+                        .None => {
+                            hit_state.set(i, 2u8) ?? ()
+                            .None
+                        },
+                    }
+                }
+                if h_opt is .Some(h) {
+                    if !found_any || h < best_pos {
+                        found_any = true
+                        best_pos = h
+                        best_kind = patterns[i].kind.clone()
+                    }
+                }
+            }
+            if !found_any { break }
+            let preserve_enclosing = best_kind == "token_usage"
+                || best_kind == "stop_reason"
+                || best_kind == "native_thinking_redacted"
+            if preserve_enclosing {
+                match parser_enclosing_object_start(buf, pos, best_pos) {
+                    .Some(outer) => {
+                        earliest_pos = outer
+                        fallback_pos = .Some(best_pos)
+                    },
+                    .None => {
+                        earliest_pos = best_pos
+                    },
+                }
+            } else {
+                earliest_pos = best_pos
+            }
+            kind = best_kind
+            scan_from = earliest_pos
+            depth = 0u64
+            in_string = false
+        }
+
+        let scan = parser_scan_braces(buf, scan_from, depth, in_string)
+        match scan.end {
+            .None => {
+                if fallback_pos is .Some(inner) {
+                    if !parser_is_json_container_prefix(buf, earliest_pos, inner) {
+                        earliest_pos = inner
+                        let inner_scan = parser_scan_braces(buf, inner, 0u64, false)
+                        match inner_scan.end {
+                            .Some(inner_end) => {
+                                let json_str = buf[earliest_pos..(inner_end + 1u64)].clone()
+                                pos = inner_end + 1u64
+                                if json_parse_opt(json_str) is .Some(data) {
+                                    parser_dispatch(mut p, data, kind, mut events)
+                                }
+                                continue
+                            },
+                            .None => {
+                                p.has_pending_frame = true
+                                p.pending_kind = kind
+                                p.pending_resume = inner_scan.resume - earliest_pos
+                                p.pending_depth = inner_scan.depth
+                                p.pending_in_string = inner_scan.in_string
+                                keep_from = .Some(earliest_pos)
+                                break
+                            },
+                        }
+                    }
+                }
+                p.has_pending_frame = true
+                p.pending_kind = kind
+                p.pending_resume = scan.resume - earliest_pos
+                p.pending_depth = scan.depth
+                p.pending_in_string = scan.in_string
+                keep_from = .Some(earliest_pos)
+                break
+            },
+            .Some(end_idx) => {
+                let final_end = end_idx
+                let json_str = buf[earliest_pos..(final_end + 1u64)].clone()
+                let parsed = json_parse_opt(json_str)
+                if parsed is .None {
+                    if fallback_pos is .Some(inner) {
+                        let inner_scan = parser_scan_braces(buf, inner, 0u64, false)
+                        match inner_scan.end {
+                            .None => {
+                                p.has_pending_frame = true
+                                p.pending_kind = kind
+                                p.pending_resume = inner_scan.resume - inner
+                                p.pending_depth = inner_scan.depth
+                                p.pending_in_string = inner_scan.in_string
+                                keep_from = .Some(inner)
+                                break
+                            },
+                            .Some(inner_end) => {
+                                earliest_pos = inner
+                                final_end = inner_end
+                                let inner_str = buf[earliest_pos..(final_end + 1u64)].clone()
+                                parsed = json_parse_opt(inner_str)
+                            },
+                        }
+                    }
+                }
+                pos = final_end + 1u64
+                if parsed is .Some(data) {
+                    parser_dispatch(mut p, data, kind, mut events)
+                }
+            },
+        }
+    }
+
+    match keep_from {
+        .Some(k) => { p.buffer = buf[k..buf.len()].clone() },
+        .None => {
+            if pos > 0u64 {
+                p.buffer = buf[pos..buf.len()].clone()
+            } else {
+                p.buffer = buf
+            }
+        },
+    }
+    events
+}
+
+/// Name of an in-flight tool call that has not been finalized yet.
+pub fn AwsEventStreamParser.pending_tool_name(p: AwsEventStreamParser) -> Option<str> {
+    match p.current_tool_call.clone() {
+        .Some(tc) => {
+            let name = match kiro_core.json_pointer(tc, "/function/name") {
+                .Some(.Str { value }) if !value.is_empty() => value.clone(),
+                _ => "unknown",
+            }
+            .Some(name)
+        },
+        .None => .None,
+    }
+}
+
+/// Drops any pending in-flight tool call so an upstream cut never emits partial arguments.
+pub fn AwsEventStreamParser.discard_pending_tool(mut p: AwsEventStreamParser) {
+    p.current_tool_call = .None
+}
+
+/// Finalizes any remaining tool call and returns deduplicated tool calls.
+pub fn AwsEventStreamParser.get_tool_calls(mut p: AwsEventStreamParser) -> Vec<std.json.Value> {
+    if p.current_tool_call is .Some(_) {
+        parser_finalize(mut p)
+    }
+    deduplicate_tool_calls(p.tool_calls.view_of())
+}
+
+/// Finalizes any remaining tool call and returns only unemitted deduplicated tool calls.
+pub fn AwsEventStreamParser.get_unemitted_tool_calls(mut p: AwsEventStreamParser) -> Vec<std.json.Value> {
+    if p.current_tool_call is .Some(_) {
+        parser_finalize(mut p)
+    }
+    let start = std.num.min<u64>(p.emitted, p.tool_calls.len())
+    let slice = Vec.new<std.json.Value>()
+    for i in start..p.tool_calls.len() {
+        slice.push(p.tool_calls[i].clone())
+    }
+    deduplicate_tool_calls(slice.view_of())
+}
+
+/// Diagnoses whether malformed tool JSON appears truncated by Kiro's output limit.
+pub fn diagnose_truncation(s: str) -> std.json.Value {
+    let size = s.len()
+    let t = kiro_core.str_trim(s)
+    if t.is_empty() {
+        return json_obj3(
+            "is_truncated", kiro_core.json_bool(false),
+            "reason", kiro_core.json_str("empty string"),
+            "size_bytes", kiro_core.json_u64(size),
+        )
+    }
+    let ob: u64 = 0u64
+    let cb: u64 = 0u64
+    let os: u64 = 0u64
+    let cs: u64 = 0u64
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b == '{' { ob += 1u64 }
+        else if b == '}' { cb += 1u64 }
+        else if b == '[' { os += 1u64 }
+        else if b == ']' { cs += 1u64 }
+    }
+    if t.byte(0u64) == '{' && t.byte(t.len() - 1u64) != '}' {
+        let diff = ob.to_i64() - cb.to_i64()
+        let diff_s = i64_to_str(diff)
+        return json_obj3(
+            "is_truncated", kiro_core.json_bool(true),
+            "reason", kiro_core.json_str("missing $diff_s closing brace(s)"),
+            "size_bytes", kiro_core.json_u64(size),
+        )
+    }
+    if t.byte(0u64) == '[' && t.byte(t.len() - 1u64) != ']' {
+        let diff = os.to_i64() - cs.to_i64()
+        let diff_s = i64_to_str(diff)
+        return json_obj3(
+            "is_truncated", kiro_core.json_bool(true),
+            "reason", kiro_core.json_str("missing $diff_s closing bracket(s)"),
+            "size_bytes", kiro_core.json_u64(size),
+        )
+    }
+    if ob != cb {
+        let obs = u64_to_str(ob)
+        let cbs = u64_to_str(cb)
+        return json_obj3(
+            "is_truncated", kiro_core.json_bool(true),
+            "reason", kiro_core.json_str("unbalanced braces ($obs open, $cbs close)"),
+            "size_bytes", kiro_core.json_u64(size),
+        )
+    }
+    if os != cs {
+        let oss = u64_to_str(os)
+        let css = u64_to_str(cs)
+        return json_obj3(
+            "is_truncated", kiro_core.json_bool(true),
+            "reason", kiro_core.json_str("unbalanced brackets ($oss open, $css close)"),
+            "size_bytes", kiro_core.json_u64(size),
+        )
+    }
+    let quotes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '\\' && i + 1u64 < t.len() {
+            i += 2u64
+            continue
+        }
+        if b == '"' {
+            quotes += 1u64
+        }
+        i += 1u64
+    }
+    if quotes % 2u64 != 0u64 {
+        return json_obj3(
+            "is_truncated", kiro_core.json_bool(true),
+            "reason", kiro_core.json_str("unclosed string literal"),
+            "size_bytes", kiro_core.json_u64(size),
+        )
+    }
+    json_obj3(
+        "is_truncated", kiro_core.json_bool(false),
+        "reason", kiro_core.json_str("malformed JSON"),
+        "size_bytes", kiro_core.json_u64(size),
+    )
+}
+
+priv fn parser_is_tool_name_byte(b: u8) -> bool {
+    kiro_core.is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn parser_match_ci_at(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    for i in 0u64..word.len() {
+        let ca = s.byte(at + i)
+        let cb = word.byte(i)
+        if ca >= 'A' && ca <= 'Z' { ca += 32u8 }
+        if cb >= 'A' && cb <= 'Z' { cb += 32u8 }
+        if ca != cb { return false }
+    }
+    true
+}
+
+/// Recovers inline bracket tool calls of the form `[Called <name> with args: {...}]`.
+pub fn parse_bracket_tool_calls(text: str) -> Vec<std.json.Value> needs { kiro_crypto.Native } {
+    let out = Vec.new<std.json.Value>()
+    if text.is_empty() || !kiro_core.str_contains_ci(text, "[called") {
+        return out
+    }
+    let n = text.len()
+    let pos: u64 = 0u64
+    let seq: u64 = 0u64
+    while pos < n {
+        if text.byte(pos) != '[' || !parser_match_ci_at(text, pos, "[called") {
+            pos += 1u64
+            continue
+        }
+        let i = pos + 7u64
+        let ws1 = i
+        while i < n && kiro_core.is_ascii_ws(text.byte(i)) { i += 1u64 }
+        if i == ws1 {
+            pos += 1u64
+            continue
+        }
+        let name_start = i
+        while i < n && parser_is_tool_name_byte(text.byte(i)) { i += 1u64 }
+        if i == name_start {
+            pos += 1u64
+            continue
+        }
+        let name = text[name_start..i].clone()
+        let ws2 = i
+        while i < n && kiro_core.is_ascii_ws(text.byte(i)) { i += 1u64 }
+        if i == ws2 || !parser_match_ci_at(text, i, "with") {
+            pos += 1u64
+            continue
+        }
+        i += 4u64
+        let ws3 = i
+        while i < n && kiro_core.is_ascii_ws(text.byte(i)) { i += 1u64 }
+        if i == ws3 || !parser_match_ci_at(text, i, "args:") {
+            pos += 1u64
+            continue
+        }
+        i += 5u64
+        while i < n && text.byte(i) != '{' {
+            i += 1u64
+        }
+        if i >= n { break }
+        match find_matching_brace(text, i) {
+            .None => {
+                pos = i + 1u64
+                continue
+            },
+            .Some(end_idx) => {
+                let raw_json = text[i..(end_idx + 1u64)].clone()
+                if json_parse_opt(raw_json) is .Some(parsed) && parsed.is_object() {
+                    seq += 1u64
+                    let call_id = parser_random_tool_call_id()
+                    let func = json_obj2(
+                        "name", kiro_core.json_str(name),
+                        "arguments", kiro_core.json_str(kiro_core.pyjson_dumps(parsed)),
+                    )
+                    let tc = json_obj4(
+                        "id", kiro_core.json_str(call_id),
+                        "type", kiro_core.json_str("function"),
+                        "_bracket", kiro_core.json_bool(true),
+                        "function", move func,
+                    )
+                    out.push(move tc)
+                }
+                pos = end_idx + 1u64
+            },
+        }
+    }
+    out
+}
+
+/// Canonical deduplication signature `<name>-<sorted_json>` for a tool call.
+pub fn tool_call_signature(tc: std.json.Value) -> str {
+    let f = kiro_core.json_get(tc, "function") ?? kiro_core.json_empty_obj()
+    let name = kiro_core.json_get_str(f.clone(), "name") ?? ""
+    let raw = match kiro_core.json_get(f, "arguments") {
+        .Some(.Str { value }) => value.clone(),
+        .None => "{}",
+        .Some(.Null) => "{}",
+        .Some(v) => kiro_core.pyjson_dumps_sorted(v),
+    }
+    let canonical = match json_parse_opt(raw.clone()) {
+        .Some(v) => kiro_core.pyjson_dumps_sorted(v),
+        .None => raw,
+    }
+    "$name-$canonical"
+}
+
+/// Deduplicates tool calls by ID (preferring valid, longer arguments) and strips
+/// bracket-recovered calls whose signature already appears among native tool calls.
+pub fn deduplicate_tool_calls(calls: [std.json.Value]) -> Vec<std.json.Value> {
+    let order = Vec.new<str>()
+    let by_id = std.Map.new<str, std.json.Value>()
+
+    for tc in calls {
+        let id = kiro_core.json_get_str(tc.clone(), "id") ?? ""
+        if id.is_empty() { continue }
+        match by_id.index_of_opt(id) {
+            .None => {
+                order.push(id.clone())
+                by_id.insert(id.clone(), tc.clone())
+            },
+            .Some(idx) => {
+                let existing = by_id.values_view()[idx].clone()
+                let ea = match kiro_core.json_pointer(existing.clone(), "/function/arguments") {
+                    .Some(.Str { value }) => value.clone(),
+                    _ => "{}",
+                }
+                let ca = match kiro_core.json_pointer(tc.clone(), "/function/arguments") {
+                    .Some(.Str { value }) => value.clone(),
+                    _ => "{}",
+                }
+                let eb = json_is_truthy(kiro_core.json_get(existing, "_parse_error"))
+                let cb = json_is_truthy(kiro_core.json_get(tc.clone(), "_parse_error"))
+                let replace = if eb != cb {
+                    eb
+                } else {
+                    ca != "{}" && (ea == "{}" || str_char_count(ca) > str_char_count(ea))
+                }
+                if replace {
+                    by_id.insert(id.clone(), tc.clone())
+                }
+            },
+        }
+    }
+
+    let unique = Vec.new<std.json.Value>()
+    for id in order {
+        if by_id.index_of_opt(id) is .Some(idx) {
+            unique.push(by_id.values_view()[idx].clone())
+        }
+    }
+
+    let seen_no_id = std.Set.new<str>()
+    for tc in calls {
+        let id = kiro_core.json_get_str(tc.clone(), "id") ?? ""
+        if !id.is_empty() { continue }
+        let sig = tool_call_signature(tc.clone())
+        if seen_no_id.insert(move sig) {
+            unique.push(tc.clone())
+        }
+    }
+
+    let native_sigs = std.Set.new<str>()
+    for tc in unique {
+        if !json_is_truthy(kiro_core.json_get(tc.clone(), "_bracket")) {
+            let _ = native_sigs.insert(tool_call_signature(tc.clone()))
+        }
+    }
+
+    if native_sigs.is_empty() {
+        return unique
+    }
+
+    let filtered = Vec.with_capacity<std.json.Value>(unique.len())
+    for tc in move unique {
+        let is_bracket = json_is_truthy(kiro_core.json_get(tc.clone(), "_bracket"))
+        if is_bracket && native_sigs.contains(tool_call_signature(tc.clone())) {
+            continue
+        }
+        filtered.push(move tc)
+    }
+    filtered
+}

@@ -1,0 +1,328 @@
+/// OpenAI Chat Completions request conversion to Kiro payloads (`src/convert_openai.rs`).
+namespace kiro_proto
+
+pub const RAW_JSON_DIRECTIVE: str =
+    "Respond with ONLY a valid JSON object. Do not wrap the output in markdown code fences and do not add any text before or after the JSON."
+
+priv fn oa_user_tool_results(content: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if !content.is_array() { return out }
+    let items = json_list_items(content)
+    for item in move items {
+        if kiro_core.json_get_str(item.clone(), "type") != .Some("tool_result") {
+            continue
+        }
+        let raw_c = kiro_core.json_get(item.clone(), "content") ?? kiro_core.json_str("")
+        let text = extract_text_content(raw_c)
+        let final_text = if text.is_empty() { "(empty result)" } else { text }
+        let is_err = kiro_core.json_get_bool(item.clone(), "is_error") == .Some(true)
+        let tid = kiro_core.json_get(item, "tool_use_id") ?? kiro_core.json_str("")
+        out.push(json_obj4(
+            "type", kiro_core.json_str("tool_result"),
+            "tool_use_id", move tid,
+            "content", kiro_core.json_str(final_text),
+            "is_error", kiro_core.json_bool(is_err),
+        ))
+    }
+    out
+}
+
+priv fn oa_assistant_tool_calls(msg: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let arr = match kiro_core.json_get(msg, "tool_calls") {
+        .Some(v) if v.is_array() => json_list_items(v),
+        _ => return out,
+    }
+    for tc in move arr {
+        if !tc.is_object() { continue }
+        let f = kiro_core.json_get(tc.clone(), "function") ?? kiro_core.json_empty_obj()
+        let name = kiro_core.json_get(f.clone(), "name") ?? kiro_core.json_str("")
+        let args = kiro_core.json_get(f, "arguments") ?? kiro_core.json_str("{}")
+        let id = kiro_core.json_get(tc, "id") ?? kiro_core.json_str("")
+        let func = json_obj2("name", move name, "arguments", move args)
+        out.push(json_obj3(
+            "id", move id,
+            "type", kiro_core.json_str("function"),
+            "function", move func,
+        ))
+    }
+    out
+}
+
+priv fn oa_flush_pending_tools(
+    mut processed: Vec<UnifiedMessage>,
+    mut results: Vec<std.json.Value>,
+    mut images: Vec<std.json.Value>,
+) {
+    if results.is_empty() { return }
+    let r = Vec.new<std.json.Value>()
+    for item in results { r.push(item.clone()) }
+    results.clear()
+    let imgs_opt: Option<Vec<std.json.Value>> = if images.is_empty() {
+        .None
+    } else {
+        let copy = Vec.new<std.json.Value>()
+        for im in images { copy.push(im.clone()) }
+        images.clear()
+        .Some(move copy)
+    }
+    processed.push(UnifiedMessage {
+        role: "user",
+        content: kiro_core.json_str(""),
+        tool_calls: .None,
+        tool_results: .Some(move r),
+        images: move imgs_opt,
+        reasoning: .None,
+        reasoning_signature: .None,
+        redacted_reasoning: .None,
+    })
+}
+
+/// Converts OpenAI `messages` into `(leading_system_prompt, unified_messages)`.
+/// Leading `system`/`developer` messages become the system prompt; mid-conversation
+/// `system`/`developer` messages stay in place as `<system-reminder>` user messages.
+pub fn openai_convert_messages(messages: [std.json.Value]) -> (str, Vec<UnifiedMessage>) {
+    let sys_buf = std.text.with_capacity(64u64)
+    let ordered = Vec.new<std.json.Value>()
+
+    for m in messages {
+        let role = kiro_core.json_get_str(m.clone(), "role") ?? ""
+        if role == "system" || role == "developer" {
+            let text = extract_text_content(kiro_core.json_get(m.clone(), "content") ?? kiro_core.json_null())
+            if ordered.is_empty() {
+                sys_buf.push(text)
+                sys_buf.push("\n")
+            } else if !text.is_empty() {
+                ordered.push(in_place_system_message(text))
+            }
+        } else {
+            ordered.push(m.clone())
+        }
+    }
+
+    let system = kiro_core.str_trim(sys_buf)
+    let processed = Vec.new<UnifiedMessage>()
+    let pending_results = Vec.new<std.json.Value>()
+    let pending_images = Vec.new<std.json.Value>()
+
+    for m in move ordered {
+        let content = kiro_core.json_get(m.clone(), "content") ?? kiro_core.json_null()
+        let role = kiro_core.json_get_str(m.clone(), "role") ?? "user"
+        if role == "tool" {
+            let text = extract_text_content(content.clone())
+            let final_text = if text.is_empty() { "(empty result)" } else { text }
+            let tid = kiro_core.json_get_str(m.clone(), "tool_call_id") ?? ""
+            let is_err = kiro_core.json_get_bool(m.clone(), "is_error") ?? false
+            pending_results.push(json_obj4(
+                "type", kiro_core.json_str("tool_result"),
+                "tool_use_id", kiro_core.json_str(tid),
+                "content", kiro_core.json_str(final_text),
+                "is_error", kiro_core.json_bool(is_err),
+            ))
+            if content.is_array() {
+                let imgs = extract_images_from_content(content)
+                for im in move imgs { pending_images.push(move im) }
+            }
+            continue
+        }
+        oa_flush_pending_tools(mut processed, mut pending_results, mut pending_images)
+        let msg = UnifiedMessage.text(role.clone(), extract_text_content(content.clone()))
+        if role == "assistant" {
+            let tcs = oa_assistant_tool_calls(m.clone())
+            if !tcs.is_empty() { msg.tool_calls = .Some(move tcs) }
+            // Accept both `reasoning` and legacy `reasoning_content`.
+            let r_opt: Option<str> = match kiro_core.json_get_str(m.clone(), "reasoning") {
+                .Some(s) if !s.is_empty() => .Some(s),
+                _ => match kiro_core.json_get_str(m.clone(), "reasoning_content") {
+                    .Some(s) if !s.is_empty() => .Some(s),
+                    _ => .None,
+                },
+            }
+            msg.reasoning = r_opt
+        } else if role == "user" {
+            let trs = oa_user_tool_results(content.clone())
+            if !trs.is_empty() { msg.tool_results = .Some(move trs) }
+            let imgs = extract_images_from_content(content)
+            if !imgs.is_empty() { msg.images = .Some(move imgs) }
+        }
+        processed.push(move msg)
+    }
+    oa_flush_pending_tools(mut processed, mut pending_results, mut pending_images)
+    (system, processed)
+}
+
+/// Converts OpenAI `tools` declarations into `UnifiedTool` entries.
+pub fn openai_convert_tools(tools: Option<std.json.Value>) -> Option<Vec<UnifiedTool>> {
+    let list_val = match tools {
+        .Some(v) if v.is_array() => v,
+        _ => return .None,
+    }
+    let items = json_list_items(list_val)
+    if items.is_empty() { return .None }
+    let out = Vec.new<UnifiedTool>()
+    for t in move items {
+        let ty = kiro_core.json_get_str(t.clone(), "type") ?? "function"
+        if ty != "function" { continue }
+        if kiro_core.json_get(t.clone(), "function") is .Some(f) && f.is_object() {
+            let name = kiro_core.json_get_str(f.clone(), "name") ?? ""
+            let desc = kiro_core.json_get_str(f.clone(), "description")
+            let schema: Option<std.json.Value> = match kiro_core.json_get(f.clone(), "parameters") {
+                .Some(v) if !v.is_null() => .Some(v),
+                _ => .None,
+            }
+            let strict = kiro_core.json_get_bool(f, "strict")
+            out.push(UnifiedTool { name, description: desc, input_schema: schema, strict })
+        } else if kiro_core.json_get_str(t.clone(), "name") is .Some(name) {
+            let desc = kiro_core.json_get_str(t.clone(), "description")
+            let schema: Option<std.json.Value> = match kiro_core.json_get(t.clone(), "input_schema") {
+                .Some(v) if !v.is_null() => .Some(v),
+                _ => .None,
+            }
+            let strict = kiro_core.json_get_bool(t, "strict")
+            out.push(UnifiedTool { name, description: desc, input_schema: schema, strict })
+        }
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+/// True when `response_format` asks for `json_object` or `json_schema`.
+pub fn response_format_requests_json(rf: Option<std.json.Value>) -> bool {
+    match rf {
+        .Some(r) => match kiro_core.json_get_str(r, "type") {
+            .Some("json_object") => true,
+            .Some("json_schema") => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Returns the system directive enforcing `response_format` JSON / JSON schema output.
+pub fn response_format_directive(rf: Option<std.json.Value>) -> str {
+    if !response_format_requests_json(rf.clone()) {
+        return ""
+    }
+    let r = rf ?? kiro_core.json_empty_obj()
+    if kiro_core.json_get_str(r.clone(), "type") == .Some("json_schema") {
+        let spec = match kiro_core.json_get(r, "json_schema") {
+            .Some(v) if v.is_object() => v,
+            _ => kiro_core.json_empty_obj(),
+        }
+        let name = match kiro_core.json_get_str(spec.clone(), "name") {
+            .Some(s) if !s.is_empty() => s,
+            _ => "response",
+        }
+        let schema_str = match kiro_core.json_get(spec, "schema") {
+            .Some(s) if !s.is_null() => canonical_json_string(s),
+            _ => "{}",
+        }
+        return "$RAW_JSON_DIRECTIVE The JSON object MUST conform to the following JSON schema named \"$name\":\n$schema_str"
+    }
+    RAW_JSON_DIRECTIVE
+}
+
+/// Converts an OpenAI Chat Completions request to a Kiro payload with explicit conversation context.
+/// Never applies Claude Code tool shortening or Write/Edit hints (matches `src/convert_openai.rs`).
+pub fn openai_to_kiro_with_context(
+    req: std.json.Value,
+    model: str,
+    conversation_id: str,
+    profile_arn: str,
+    max_input_tokens: u64,
+    shorten_tools: bool,
+    write_hint: bool,
+    shorten_threshold: u64,
+    max_payload_tokens: i64,
+    max_payload_bytes: i64,
+    auto_trim: bool,
+    tool_description_max_length: u64 = 10_000u64,
+) -> Result<KiroPayloadResult, str> needs { kiro_tiktoken.Native } {
+    let _ = max_input_tokens
+    let _ = shorten_tools
+    let _ = write_hint
+    let _ = shorten_threshold
+
+    let msgs_val = kiro_core.json_get(req.clone(), "messages") ?? kiro_core.json_empty_list()
+    let msgs = json_list_items(msgs_val)
+    let (system, unified) = openai_convert_messages(msgs.view_of())
+
+    let directive = response_format_directive(kiro_core.json_get(req.clone(), "response_format"))
+    if !directive.is_empty() {
+        system = if system.is_empty() { directive } else { "$system\n\n$directive" }
+    }
+
+    // Match `src/convert_openai.rs`: never drop `tools` on `tool_choice: "none"`
+    // (dropping `tools` would trigger `cc_strip_all_tool_content` and wipe historical tool calls/results).
+    let tools = openai_convert_tools(kiro_core.json_get(req.clone(), "tools"))
+
+    let raw_model = if !model.is_empty() {
+        model
+    } else {
+        kiro_core.json_get_str(req.clone(), "model") ?? ""
+    }
+    let model_id = kiro_core.get_model_id_for_kiro(raw_model)
+
+    // `max_payload_tokens == 0` disables the token guard (do NOT fall back to `max_input_tokens`).
+    let eff_token_cap = if max_payload_tokens > 0i64 {
+        max_payload_tokens
+    } else {
+        0i64
+    }
+
+    let res = match build_kiro_payload(
+        unified,
+        system,
+        model_id.clone(),
+        tools,
+        conversation_id,
+        profile_arn,
+        false,
+        false,
+        0u64,
+        eff_token_cap,
+        max_payload_bytes,
+        auto_trim,
+        tool_description_max_length,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return Result.Err(e),
+    }
+
+    let effort = kiro_core.json_get_str(req.clone(), "reasoning_effort")
+    if effort is .Some(_) && supports_native_thinking(model_id.clone()) {
+        apply_native_thinking(mut res.payload, model_id, effort)
+        res.serialized = res.payload.encode()
+    }
+    Result.Ok(move res)
+}
+
+/// Converts an OpenAI Chat Completions request to a Kiro payload.
+pub fn openai_to_kiro(
+    req: std.json.Value,
+    model: str,
+    max_input_tokens: u64,
+    shorten_tools: bool,
+    write_hint: bool,
+    shorten_threshold: u64,
+    max_payload_tokens: i64,
+    max_payload_bytes: i64,
+    auto_trim: bool,
+    tool_description_max_length: u64 = 10_000u64,
+) -> Result<KiroPayloadResult, str> needs { kiro_tiktoken.Native } {
+    let conv_id = kiro_core.json_get_str(req.clone(), "conversation_id")
+        ?? "00000000-0000-4000-8000-000000000000"
+    openai_to_kiro_with_context(
+        req,
+        model,
+        conv_id,
+        "",
+        max_input_tokens,
+        shorten_tools,
+        write_hint,
+        shorten_threshold,
+        max_payload_tokens,
+        max_payload_bytes,
+        auto_trim,
+        tool_description_max_length,
+    )
+}

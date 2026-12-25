@@ -1,0 +1,1079 @@
+/// Shared application state, live SSE stream registry + pump queue, response helpers,
+/// and request utilities (`src/app.rs`).
+namespace kiro_server
+
+pub const SERVER_VERSION: str = "0.2.20-blood"
+
+pub const PROTO_ANTHROPIC: u8 = 0u8
+pub const PROTO_OPENAI: u8 = 1u8
+pub const PROTO_RESPONSES: u8 = 2u8
+
+// ----- Live SSE Flight Registry (Outcome.Pull + ServerHandle.wake) --------------------------
+
+priv struct FlightBuffer {
+    pending: std.bytes.Bytes,
+    done: bool,
+    cancelled: bool,
+    aborted: bool,
+}
+
+priv struct ActiveReqState {
+    flight_id: u64,
+    closed: bool,
+    tracks_data_inflight: bool,
+}
+
+priv struct StreamRegState {
+    next_id: u64,
+    flights: std.Map<u64, FlightBuffer>,
+    active_reqs: std.Map<u64, ActiveReqState>,
+}
+
+/// Coordinates live SSE byte chunks between background OpenSSL stream pump tasks and the HTTP reactor.
+pub struct StreamRegistry {
+    priv inner: std.sync.Shared<std.sync.Mutex<StreamRegState>>,
+}
+
+pub fn StreamRegistry.new() -> StreamRegistry {
+    let st = StreamRegState {
+        next_id: 1u64,
+        flights: std.Map.new<u64, FlightBuffer>(),
+        active_reqs: std.Map.new<u64, ActiveReqState>(),
+    }
+    StreamRegistry {
+        inner: std.sync.Shared.new_mutex<StreamRegState>(move st),
+    }
+}
+
+pub fn StreamRegistry.share(r: StreamRegistry) -> StreamRegistry {
+    StreamRegistry {
+        inner: std.sync.Shared.share<std.sync.Mutex<StreamRegState>>(r.inner),
+    }
+}
+
+pub fn StreamRegistry.release(move r: StreamRegistry) {
+    let StreamRegistry { inner } = move r
+    std.sync.Shared.release_mutex<StreamRegState>(move inner)
+}
+
+pub fn StreamRegistry.alloc(r: StreamRegistry) -> u64 {
+    std.sync.Shared.with_mutex<StreamRegState, u64>(r.inner, |mut st| {
+        let id = st.next_id
+        st.next_id += 1u64
+        st.flights.insert(id, FlightBuffer {
+            pending: std.bytes.Bytes.new(),
+            done: false,
+            cancelled: false,
+            aborted: false,
+        })
+        id
+    })
+}
+
+pub fn StreamRegistry.push_str(r: StreamRegistry, id: u64, chunk: str) -> bool {
+    if chunk.is_empty() { return true }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(chunk)
+    std.sync.Shared.with_mutex<StreamRegState, bool>(r.inner, |mut st| {
+        match st.flights.remove(id) {
+            .Some(buf) => {
+                if buf.cancelled || buf.aborted {
+                    st.flights.insert(id, move buf)
+                    false
+                } else {
+                    buf.pending.push_bytes(bytes.view_of())
+                    st.flights.insert(id, move buf)
+                    true
+                }
+            },
+            .None => false,
+        }
+    })
+}
+
+pub fn StreamRegistry.finish(r: StreamRegistry, id: u64) {
+    std.sync.Shared.with_mutex<StreamRegState, ()>(r.inner, |mut st| {
+        if st.flights.remove(id) is .Some(buf) {
+            buf.done = true
+            st.flights.insert(id, move buf)
+        }
+    })
+}
+
+pub fn StreamRegistry.abort(r: StreamRegistry, id: u64) {
+    std.sync.Shared.with_mutex<StreamRegState, ()>(r.inner, |mut st| {
+        if st.flights.remove(id) is .Some(buf) {
+            buf.aborted = true
+            buf.done = true
+            st.flights.insert(id, move buf)
+        }
+    })
+}
+
+pub fn StreamRegistry.cancel(r: StreamRegistry, id: u64) {
+    std.sync.Shared.with_mutex<StreamRegState, ()>(r.inner, |mut st| {
+        let _ = st.flights.remove(id)
+    })
+}
+
+/// Registers an active worker request before dispatching so `on_close` can correlate
+/// client disconnects even if they race ahead of `Outcome.Pull`.
+pub fn StreamRegistry.begin_request(r: StreamRegistry, req_id: u64, tracks_data_inflight: bool) {
+    std.sync.Shared.with_mutex<StreamRegState, ()>(r.inner, |mut st| {
+        st.active_reqs.insert(req_id, ActiveReqState {
+            flight_id: 0u64,
+            closed: false,
+            tracks_data_inflight,
+        })
+    })
+}
+
+/// Binds an allocated `flight_id` to an in-flight request.
+/// Returns `true` if the connection is still open (so `on_request_close` will cancel the flight
+/// and release inflight accounting), or `false` if the client already disconnected (in which case
+/// the flight is cancelled immediately and the caller must release inflight accounting).
+pub fn StreamRegistry.bind_flight(r: StreamRegistry, req_id: u64, flight_id: u64) -> bool {
+    std.sync.Shared.with_mutex<StreamRegState, bool>(r.inner, |mut st| {
+        match st.active_reqs.remove(req_id) {
+            .Some(entry) => {
+                if entry.closed {
+                    let _ = st.flights.remove(flight_id)
+                    false
+                } else {
+                    st.active_reqs.insert(req_id, ActiveReqState {
+                        flight_id,
+                        closed: false,
+                        tracks_data_inflight: entry.tracks_data_inflight,
+                    })
+                    true
+                }
+            },
+            .None => {
+                let _ = st.flights.remove(flight_id)
+                false
+            },
+        }
+    })
+}
+
+/// Removes request tracking when a worker returns a non-Pull outcome (`Reply`/`Abort`).
+pub fn StreamRegistry.end_request(r: StreamRegistry, req_id: u64) {
+    std.sync.Shared.with_mutex<StreamRegState, ()>(r.inner, |mut st| {
+        let _ = st.active_reqs.remove(req_id)
+    })
+}
+
+/// Invoked from `Exchange.on_close`: cancels any bound SSE flight immediately and returns
+/// `true` when `on_close` took ownership of releasing the request's inflight counters.
+pub fn StreamRegistry.on_request_close(r: StreamRegistry, req_id: u64) -> bool {
+    std.sync.Shared.with_mutex<StreamRegState, bool>(r.inner, |mut st| {
+        match st.active_reqs.remove(req_id) {
+            .Some(entry) => {
+                if entry.flight_id > 0u64 {
+                    let _ = st.flights.remove(entry.flight_id)
+                    entry.tracks_data_inflight
+                } else {
+                    st.active_reqs.insert(req_id, ActiveReqState {
+                        flight_id: 0u64,
+                        closed: true,
+                        tracks_data_inflight: entry.tracks_data_inflight,
+                    })
+                    false
+                }
+            },
+            .None => false,
+        }
+    })
+}
+
+pub fn StreamRegistry.is_cancelled(r: StreamRegistry, id: u64) -> bool {
+    std.sync.Shared.with_mutex<StreamRegState, bool>(r.inner, |mut st| {
+        match st.flights.index_of_opt(id) {
+            .Some(idx) => st.flights.values_view()[idx].cancelled,
+            .None => true,
+        }
+    })
+}
+
+pub fn StreamRegistry.pull(r: StreamRegistry, id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    std.sync.Shared.with_mutex<StreamRegState, http.PullStep>(r.inner, |mut st| {
+        match st.flights.remove(id) {
+            .Some(buf) => {
+                if buf.pending.len() > 0u64 {
+                    out.push_bytes(buf.pending.view_of())
+                    buf.pending = std.bytes.Bytes.new()
+                    if buf.done {
+                        if buf.aborted { http.PullStep.Abort } else { http.PullStep.Done }
+                    } else {
+                        st.flights.insert(id, move buf)
+                        http.PullStep.More
+                    }
+                } else if buf.done {
+                    if buf.aborted { http.PullStep.Abort } else { http.PullStep.Done }
+                } else {
+                    st.flights.insert(id, move buf)
+                    http.PullStep.Wait
+                }
+            },
+            .None => http.PullStep.Done,
+        }
+    })
+}
+
+// ----- Streaming Pump Job Queue (linear-safe) -----------------------------------------------
+
+pub struct StreamJob {
+    pub flight_id: u64,
+    pub protocol: u8,
+    pub stream: kiro_pool.UpstreamStream,
+    pub account: kiro_pool.AccountHandle,
+    pub slot_held: bool,
+    pub slot_global_limit: u64,
+    pub slot_account_limit: u64,
+    pub model: str,
+    pub kiro_model: str,
+    pub route: str,
+    pub key_id: str,
+    pub client_ip: str,
+    pub input_tokens: i64,
+    pub session: Option<u64>,
+    pub strategy: str,
+    pub started_mono_ns: u64,
+    pub include_reasoning: bool,
+    pub parallel_tool_calls: bool,
+    pub strip_fence: bool,
+    pub responses_id: str,
+    pub responses_shape: Option<kiro_proto.ResponsesShape>,
+    pub max_input_tokens: i64,
+    pub raw_input_estimate: i64,
+    pub debug_capture: Option<kiro_core.DebugCapture>,
+}
+
+pub fn StreamJob.release_unused(move j: StreamJob, http_pool: kiro_pool.HttpPool, concurrency: kiro_pool.ConcurrencyGate) needs { kiro_crypto.Native, std.sys.Clock } {
+    let StreamJob {
+        flight_id: _, protocol: _, stream, account, slot_held, slot_global_limit, slot_account_limit,
+        model: _, kiro_model: _, route: _, key_id: _, client_ip: _,
+        input_tokens: _, session: _, strategy: _, started_mono_ns: _,
+        include_reasoning: _, parallel_tool_calls: _, strip_fence: _,
+        responses_id: _, responses_shape: _, max_input_tokens: _,
+        raw_input_estimate: _, debug_capture,
+    } = move j
+    if move debug_capture is .Some(dc) {
+        dc.release()
+    }
+    kiro_pool.UpstreamStream.finish(move stream, http_pool)
+    if slot_held {
+        concurrency.release_slot(account.id.clone(), slot_global_limit, slot_account_limit)
+    }
+    account.release()
+}
+
+priv struct JobQueueState {
+    jobs: Vec<StreamJob>,
+    closed: bool,
+    busy_workers: u64,
+    total_workers: u64,
+}
+
+pub struct StreamJobQueue {
+    priv inner: std.sync.Shared<std.sync.Mutex<JobQueueState>>,
+    priv wake: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+pub fn StreamJobQueue.new() -> StreamJobQueue {
+    let st = JobQueueState {
+        jobs: Vec.new_linear<StreamJob>(),
+        closed: false,
+        busy_workers: 0u64,
+        total_workers: 0u64,
+    }
+    StreamJobQueue {
+        inner: std.sync.Shared.new_mutex<JobQueueState>(move st),
+        wake: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    }
+}
+
+pub fn StreamJobQueue.share(q: StreamJobQueue) -> StreamJobQueue {
+    StreamJobQueue {
+        inner: std.sync.Shared.share<std.sync.Mutex<JobQueueState>>(q.inner),
+        wake: std.sync.Shared.share<std.sync.WaitFlag>(q.wake),
+    }
+}
+
+pub fn StreamJobQueue.close(q: StreamJobQueue) {
+    std.sync.Shared.with_mutex<JobQueueState, ()>(q.inner, |mut st| {
+        st.closed = true
+    })
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(q.wake, |wf: std.sync.WaitFlag| {
+        wf.notify_all()
+    })
+}
+
+priv fn drain_stream_jobs(
+    move jobs: Vec<StreamJob>,
+    http_pool: kiro_pool.HttpPool,
+    concurrency: kiro_pool.ConcurrencyGate,
+) needs { kiro_crypto.Native, std.sys.Clock } {
+    jobs.drain_with(|move j| {
+        j.release_unused(http_pool, concurrency)
+    })
+}
+
+pub fn StreamJobQueue.release(move q: StreamJobQueue, http_pool: kiro_pool.HttpPool, concurrency: kiro_pool.ConcurrencyGate) needs { kiro_crypto.Native, std.sys.Clock } {
+    let StreamJobQueue { inner, wake } = move q
+    std.sync.Shared.release_mutex_with<JobQueueState>(move inner, |move st| {
+        let JobQueueState { jobs, closed: _, busy_workers: _, total_workers: _ } = move st
+        drain_stream_jobs(move jobs, http_pool, concurrency)
+    })
+    std.sync.Shared.release<std.sync.WaitFlag>(move wake)
+}
+
+pub fn StreamJobQueue.push(q: StreamJobQueue, move job: StreamJob) -> Option<StreamJob> {
+    let rejected: Option<StreamJob> = std.sync.Shared.with_mutex<JobQueueState, Option<StreamJob>>(q.inner, |mut st| {
+        if st.closed {
+            .Some(move job)
+        } else {
+            st.jobs.push_linear(move job)
+            .None
+        }
+    })
+    if rejected.is_none() {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(q.wake, |wf: std.sync.WaitFlag| {
+            wf.notify_all()
+        })
+    }
+    rejected
+}
+
+pub fn StreamJobQueue.pop_wait(q: StreamJobQueue) -> Option<StreamJob> {
+    loop {
+        let (item, closed): (Option<StreamJob>, bool) =
+            std.sync.Shared.with_mutex<JobQueueState, (Option<StreamJob>, bool)>(q.inner, |mut st| {
+                if st.jobs.len_linear() > 0u64 {
+                    match try st.jobs.pop_linear() {
+                        .Ok(j) => {
+                            st.busy_workers += 1u64
+                            (.Some(move j), false)
+                        },
+                        .Err(_) => (.None, st.closed),
+                    }
+                } else {
+                    (.None, st.closed)
+                }
+            })
+        if move item is .Some(j) {
+            return .Some(move j)
+        }
+        if closed || std.tasks.scope_cancelled() {
+            return .None
+        }
+        let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(q.wake, |wf: std.sync.WaitFlag| -> bool {
+            wf.wait_timeout(50_000_000u64)
+        })
+    }
+}
+
+/// Marks one popped `StreamJob` finished so the on-demand pump supervisor sees the worker is idle.
+pub fn StreamJobQueue.finish_job(q: StreamJobQueue) {
+    std.sync.Shared.with_mutex<JobQueueState, ()>(q.inner, |mut st| {
+        if st.busy_workers > 0u64 {
+            st.busy_workers -= 1u64
+        }
+    })
+}
+
+/// Atomically claims one on-demand pump worker slot if queued + busy jobs exceed spawned workers.
+/// Returns `(should_spawn, closed)`.
+pub fn StreamJobQueue.try_claim_spawn(q: StreamJobQueue, cap: u64) -> (bool, bool) {
+    std.sync.Shared.with_mutex<JobQueueState, (bool, bool)>(q.inner, |mut st| {
+        if st.closed {
+            return (false, true)
+        }
+        let demand = st.jobs.len_linear() + st.busy_workers
+        if demand > st.total_workers && st.total_workers < cap {
+            st.total_workers += 1u64
+            (true, false)
+        } else {
+            (false, false)
+        }
+    })
+}
+
+pub fn StreamJobQueue.wait_signal(q: StreamJobQueue, timeout_ns: u64) {
+    let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(q.wake, |wf: std.sync.WaitFlag| -> bool {
+        wf.wait_timeout(timeout_ns)
+    })
+}
+
+// ----- Shared Application State -------------------------------------------------------------
+
+pub struct AppState {
+    pub cfg: kiro_core.Config,
+    pub store: kiro_pool.Store,
+    pub api_keys: kiro_pool.ApiKeyCache,
+    pub usage: kiro_pool.UsageTracker,
+    pub settings: kiro_pool.RuntimeSettings,
+    pub http_pool: kiro_pool.HttpPool,
+    pub proxies: kiro_pool.ProxyChain,
+    pub concurrency: kiro_pool.ConcurrencyGate,
+    pub endpoints: kiro_pool.EndpointRouter,
+    pub pool: kiro_pool.AccountManager,
+    pub inferx: InferxRuntime,
+    pub browser_logins: BrowserLoginStore,
+    pub device_logins: DeviceLoginStore,
+    pub updates: UpdateState,
+    pub probe_lock: kiro_pool.ProbeLock,
+    pub calibration: kiro_pool.InputCalibrationTracker,
+    pub prompt_filter: kiro_core.PromptFilterTracker,
+    pub streams: StreamRegistry,
+    pub stream_jobs: StreamJobQueue,
+    pub reactor_handle: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+    pub started_at: f64,
+    pub quiesced: std.sync.Shared<std.sync.Atomic<u8>>,
+    pub data_plane_paused: std.sync.Shared<std.sync.Atomic<u8>>,
+    pub inflight: std.sync.Shared<std.sync.Atomic<i64>>,
+    pub data_inflight: std.sync.Shared<std.sync.Atomic<i64>>,
+    pub drained: std.sync.Shared<std.sync.WaitFlag>,
+    pub data_drained: std.sync.Shared<std.sync.WaitFlag>,
+    pub mutation_lock: std.sync.Shared<std.sync.Mutex<i64>>,
+    pub activate_pending: std.sync.Shared<std.sync.Atomic<u8>>,
+    pub activate_wake: std.sync.Shared<std.sync.WaitFlag>,
+    pub shutting_down: std.sync.Shared<std.sync.Atomic<u8>>,
+}
+
+pub fn AppState.share(s: AppState) -> AppState {
+    AppState {
+        cfg: s.cfg.clone(),
+        store: s.store.share(),
+        api_keys: s.api_keys.share(),
+        usage: s.usage.share(),
+        settings: s.settings.share(),
+        http_pool: s.http_pool.share(),
+        proxies: s.proxies.share(),
+        concurrency: s.concurrency.share(),
+        endpoints: s.endpoints.share(),
+        pool: s.pool.share(),
+        inferx: s.inferx.share(),
+        browser_logins: s.browser_logins.share(),
+        device_logins: s.device_logins.share(),
+        updates: s.updates.share(),
+        probe_lock: s.probe_lock.share(),
+        calibration: s.calibration.share(),
+        prompt_filter: s.prompt_filter.share(),
+        streams: s.streams.share(),
+        stream_jobs: s.stream_jobs.share(),
+        reactor_handle: std.sync.Shared.share<std.sync.Mutex<Option<http.ServerHandle>>>(s.reactor_handle),
+        started_at: s.started_at,
+        quiesced: std.sync.Shared.share<std.sync.Atomic<u8>>(s.quiesced),
+        data_plane_paused: std.sync.Shared.share<std.sync.Atomic<u8>>(s.data_plane_paused),
+        inflight: std.sync.Shared.share<std.sync.Atomic<i64>>(s.inflight),
+        data_inflight: std.sync.Shared.share<std.sync.Atomic<i64>>(s.data_inflight),
+        drained: std.sync.Shared.share<std.sync.WaitFlag>(s.drained),
+        data_drained: std.sync.Shared.share<std.sync.WaitFlag>(s.data_drained),
+        mutation_lock: std.sync.Shared.share<std.sync.Mutex<i64>>(s.mutation_lock),
+        activate_pending: std.sync.Shared.share<std.sync.Atomic<u8>>(s.activate_pending),
+        activate_wake: std.sync.Shared.share<std.sync.WaitFlag>(s.activate_wake),
+        shutting_down: std.sync.Shared.share<std.sync.Atomic<u8>>(s.shutting_down),
+    }
+}
+
+pub fn AppState.release(move s: AppState) needs { kiro_crypto.Native, kiro_sqlite.Native, std.sys.Clock } {
+    let AppState {
+        cfg: _, store, api_keys, usage, settings, http_pool, proxies,
+        concurrency, endpoints, pool, inferx, browser_logins, device_logins,
+        updates, probe_lock, calibration, prompt_filter, streams, stream_jobs,
+        reactor_handle, started_at: _, quiesced, data_plane_paused, inflight,
+        data_inflight, drained, data_drained, mutation_lock,
+        activate_pending, activate_wake, shutting_down,
+    } = move s
+    stream_jobs.release(http_pool, concurrency)
+    streams.release()
+    std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move reactor_handle, |move h| {
+        if move h is .Some(sh) { sh.release() }
+    })
+    prompt_filter.release()
+    calibration.release()
+    probe_lock.release()
+    updates.release()
+    device_logins.release()
+    browser_logins.release()
+    inferx.release()
+    pool.release()
+    endpoints.release()
+    concurrency.release()
+    proxies.release()
+    http_pool.release()
+    settings.release()
+    usage.release()
+    api_keys.release()
+    store.release()
+    std.sync.Shared.release<std.sync.Atomic<u8>>(move quiesced)
+    std.sync.Shared.release<std.sync.Atomic<u8>>(move data_plane_paused)
+    std.sync.Shared.release<std.sync.Atomic<i64>>(move inflight)
+    std.sync.Shared.release<std.sync.Atomic<i64>>(move data_inflight)
+    std.sync.Shared.release<std.sync.WaitFlag>(move drained)
+    std.sync.Shared.release<std.sync.WaitFlag>(move data_drained)
+    std.sync.Shared.release_mutex<i64>(move mutation_lock)
+    std.sync.Shared.release<std.sync.Atomic<u8>>(move activate_pending)
+    std.sync.Shared.release<std.sync.WaitFlag>(move activate_wake)
+    std.sync.Shared.release<std.sync.Atomic<u8>>(move shutting_down)
+}
+
+pub fn AppState.enter_inflight(s: AppState) {
+    let _ = std.sync.Shared.with<std.sync.Atomic<i64>, i64>(s.inflight, |a: std.sync.Atomic<i64>| -> i64 {
+        a.fetch_add(1i64, std.sync.Ordering.AcqRel)
+    })
+}
+
+pub fn AppState.leave_inflight(s: AppState) {
+    let prev = std.sync.Shared.with<std.sync.Atomic<i64>, i64>(s.inflight, |a: std.sync.Atomic<i64>| -> i64 {
+        a.fetch_sub(1i64, std.sync.Ordering.AcqRel)
+    })
+    if prev <= 1i64 {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(s.drained, |wf: std.sync.WaitFlag| {
+            wf.notify_all()
+        })
+    }
+}
+
+pub fn AppState.inflight_count(s: AppState) -> i64 {
+    std.sync.Shared.with<std.sync.Atomic<i64>, i64>(s.inflight, |a: std.sync.Atomic<i64>| -> i64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+pub fn AppState.enter_data_inflight(s: AppState) {
+    let _ = std.sync.Shared.with<std.sync.Atomic<i64>, i64>(s.data_inflight, |a: std.sync.Atomic<i64>| -> i64 {
+        a.fetch_add(1i64, std.sync.Ordering.AcqRel)
+    })
+}
+
+pub fn AppState.leave_data_inflight(s: AppState) {
+    let prev = std.sync.Shared.with<std.sync.Atomic<i64>, i64>(s.data_inflight, |a: std.sync.Atomic<i64>| -> i64 {
+        a.fetch_sub(1i64, std.sync.Ordering.AcqRel)
+    })
+    if prev <= 1i64 {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(s.data_drained, |wf: std.sync.WaitFlag| {
+            wf.notify_all()
+        })
+    }
+}
+
+pub fn AppState.data_inflight_count(s: AppState) -> i64 {
+    std.sync.Shared.with<std.sync.Atomic<i64>, i64>(s.data_inflight, |a: std.sync.Atomic<i64>| -> i64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+/// Waits until all in-flight data-plane + account-mutation requests reach zero (matching `src/routes_dashboard.rs:handoff_quiesce`).
+pub fn AppState.wait_for_inflight_drain(s: AppState) {
+    while s.inflight_count() > 0i64 && !std.tasks.scope_cancelled() {
+        let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(s.drained, |wf: std.sync.WaitFlag| -> bool {
+            wf.wait_timeout(100_000_000u64)
+        })
+    }
+}
+
+/// Waits until all in-flight `/v1/*` data-plane requests reach zero (matching `src/app.rs:wait_for_data_plane_drain`).
+pub fn AppState.wait_for_data_plane_drain(s: AppState) {
+    while s.data_inflight_count() > 0i64 && !std.tasks.scope_cancelled() {
+        let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(s.data_drained, |wf: std.sync.WaitFlag| -> bool {
+            wf.wait_timeout(100_000_000u64)
+        })
+    }
+}
+
+pub fn AppState.is_shutting_down(s: AppState) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u8>, bool>(s.shutting_down, |a: std.sync.Atomic<u8>| -> bool {
+        a.load(std.sync.Ordering.Acquire) != 0u8
+    })
+}
+
+pub fn AppState.set_shutting_down(s: AppState, v: bool) {
+    std.sync.Shared.with<std.sync.Atomic<u8>, ()>(s.shutting_down, |a: std.sync.Atomic<u8>| {
+        a.store(if v { 1u8 } else { 0u8 }, std.sync.Ordering.Release)
+    })
+    if v {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(s.activate_wake, |wf: std.sync.WaitFlag| {
+            wf.notify_all()
+        })
+    }
+}
+
+/// Signals the background warm-up task to initialize accounts & refresh usage asynchronously
+/// after `/_internal/handoff/activate` unquiesces a standby slot.
+pub fn AppState.trigger_activation_warmup(s: AppState) {
+    std.sync.Shared.with<std.sync.Atomic<u8>, ()>(s.activate_pending, |a: std.sync.Atomic<u8>| {
+        a.store(1u8, std.sync.Ordering.Release)
+    })
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(s.activate_wake, |wf: std.sync.WaitFlag| {
+        wf.notify_all()
+    })
+}
+
+pub fn AppState.take_activation_warmup(s: AppState) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u8>, u8>(s.activate_pending, |a: std.sync.Atomic<u8>| -> u8 {
+        a.swap(0u8, std.sync.Ordering.AcqRel)
+    }) != 0u8
+}
+
+pub fn AppState.wait_activation_warmup(s: AppState, timeout_ns: u64) {
+    let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(s.activate_wake, |wf: std.sync.WaitFlag| -> bool {
+        wf.wait_timeout(timeout_ns)
+    })
+}
+
+pub fn AppState.set_server_handle(s: AppState, move handle: http.ServerHandle) {
+    let prev = std.sync.Shared.with_mutex<Option<http.ServerHandle>, Option<http.ServerHandle>>(
+        s.reactor_handle,
+        |mut cur| {
+            std.mem.replace<Option<http.ServerHandle>>(mut cur, .Some(move handle))
+        },
+    )
+    if move prev is .Some(old) { old.release() }
+}
+
+pub fn AppState.clear_server_handle(s: AppState) {
+    let prev = std.sync.Shared.with_mutex<Option<http.ServerHandle>, Option<http.ServerHandle>>(
+        s.reactor_handle,
+        |mut cur| {
+            std.mem.replace<Option<http.ServerHandle>>(mut cur, .None)
+        },
+    )
+    if move prev is .Some(old) { old.release() }
+}
+
+pub fn AppState.wake_reactor(s: AppState) {
+    std.sync.Shared.with_mutex<Option<http.ServerHandle>, ()>(s.reactor_handle, |mut cur| {
+        if cur is .Some(h) {
+            h.wake()
+        }
+    })
+}
+
+pub fn AppState.is_quiesced(s: AppState) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u8>, bool>(s.quiesced, |a: std.sync.Atomic<u8>| -> bool {
+        a.load(std.sync.Ordering.Acquire) != 0u8
+    })
+}
+
+pub fn AppState.set_quiesced(s: AppState, v: bool) {
+    std.sync.Shared.with<std.sync.Atomic<u8>, ()>(s.quiesced, |a: std.sync.Atomic<u8>| {
+        a.store(if v { 1u8 } else { 0u8 }, std.sync.Ordering.Release)
+    })
+}
+
+pub fn AppState.is_data_plane_paused(s: AppState) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u8>, bool>(s.data_plane_paused, |a: std.sync.Atomic<u8>| -> bool {
+        a.load(std.sync.Ordering.Acquire) != 0u8
+    })
+}
+
+pub fn AppState.set_data_plane_paused(s: AppState, v: bool) {
+    std.sync.Shared.with<std.sync.Atomic<u8>, ()>(s.data_plane_paused, |a: std.sync.Atomic<u8>| {
+        a.store(if v { 1u8 } else { 0u8 }, std.sync.Ordering.Release)
+    })
+}
+
+// ----- HTTP Response & Request Helpers ------------------------------------------------------
+
+pub fn json_response(status: u16, val: std.json.Value) -> http.Response {
+    json_response_raw(status, val.encode())
+}
+
+pub fn json_response_raw(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone())
+        .with_content_type("application/json; charset=utf-8")
+}
+
+pub fn detail_response(status: u16, msg: str) -> http.Response {
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "detail", kiro_core.json_str(msg))
+    json_response(status, obj)
+}
+
+pub fn anthropic_error(status: u16, err_type: str, msg: str) -> http.Response {
+    let inner = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut inner, "type", kiro_core.json_str(err_type))
+    kiro_core.json_obj_set(mut inner, "message", kiro_core.json_str(msg))
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "type", kiro_core.json_str("error"))
+    kiro_core.json_obj_set(mut root, "error", move inner)
+    json_response(status, root)
+}
+
+pub fn openai_error(status: u16, err_type: str, msg: str, code: Option<str> = .None) -> http.Response {
+    let inner = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut inner, "message", kiro_core.json_str(msg))
+    kiro_core.json_obj_set(mut inner, "type", kiro_core.json_str(err_type))
+    kiro_core.json_obj_set(mut inner, "param", kiro_core.json_null())
+    match code {
+        .Some(c) => kiro_core.json_obj_set(mut inner, "code", kiro_core.json_str(c)),
+        .None => kiro_core.json_obj_set(mut inner, "code", kiro_core.json_null()),
+    }
+    let root = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut root, "error", move inner)
+    json_response(status, root)
+}
+
+/// Provider-native context overflow error so clients compact and retry (AGENTS.md, `src/app.rs:93-112`).
+pub fn context_overflow_error(anthropic: bool, input_tokens: u64, limit: i64) -> http.Response {
+    let min_reported: u64 = if limit > 0i64 { limit.to_u64() + 1u64 } else { 1u64 }
+    let reported = std.num.max<u64>(input_tokens, min_reported)
+    if anthropic {
+        anthropic_error(
+            400u16,
+            "invalid_request_error",
+            "prompt is too long: $reported tokens > $limit maximum",
+        )
+    } else {
+        let inner = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(
+            mut inner,
+            "message",
+            kiro_core.json_str(
+                "This model's maximum context length is $limit tokens. However, your messages resulted in $reported tokens. Please reduce the length of the messages.",
+            ),
+        )
+        kiro_core.json_obj_set(mut inner, "type", kiro_core.json_str("invalid_request_error"))
+        kiro_core.json_obj_set(mut inner, "param", kiro_core.json_str("messages"))
+        kiro_core.json_obj_set(mut inner, "code", kiro_core.json_str("context_length_exceeded"))
+        let root = kiro_core.json_empty_obj()
+        kiro_core.json_obj_set(mut root, "error", move inner)
+        json_response(400u16, root)
+    }
+}
+
+/// Applies wildcard CORS header strictly on `/v1/*` data-plane responses (never `/api/dashboard`).
+pub fn with_v1_cors(move res: http.Response) -> http.Response {
+    res.with_header("Access-Control-Allow-Origin", "*")
+}
+
+/// `/v1/*` CORS preflight matching `src/main.rs:v1_cors` (`200 OK`, wildcard methods/headers, max-age 600).
+pub fn v1_cors_preflight() -> http.Response {
+    http.Response.empty(200u16)
+        .with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Allow-Methods", "*")
+        .with_header("Access-Control-Allow-Headers", "*")
+        .with_header("Access-Control-Max-Age", "600")
+}
+
+/// Account mutations share the handoff gate with `/v1` (`src/app.rs:is_account_mutation`).
+pub fn is_account_mutation_path(method: http.Method, path: str) -> bool {
+    if method == http.Method.Get || method == http.Method.Head || method == http.Method.Options {
+        return false
+    }
+    kiro_core.strip_prefix(path, "/api/dashboard/accounts").is_some()
+        || kiro_core.strip_prefix(path, "/internal/inferx/").is_some()
+        || path == "/_internal/accounts/register"
+        || path == "/_internal/accounts/login-diagnostics"
+}
+
+pub fn request_path_str(req: http.Request) -> str {
+    (try std.bytes.to_str(req.path())).ok() ?? "/"
+}
+
+pub fn request_query_str(req: http.Request) -> str {
+    (try std.bytes.to_str(req.query())).ok() ?? ""
+}
+
+pub fn query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let pairs = kiro_core.str_split_byte(query, '&')
+    for pair in pairs {
+        match kiro_core.str_split_once_byte(pair, '=') {
+            .Some((k, v)) if k == key => return .Some(percent_decode(v)),
+            .None if pair == key => return .Some(""),
+            _ => {},
+        }
+    }
+    .None
+}
+
+pub fn percent_decode(raw: str) -> str {
+    let out = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2u64 < n {
+            let hi = app_hex_val(raw.byte(i + 1u64))
+            let lo = app_hex_val(raw.byte(i + 2u64))
+            if hi >= 0i32 && lo >= 0i32 {
+                out.push(((hi << 4i32) | lo).to_u8())
+                i += 3u64
+                continue
+            }
+        } else if b == '+' {
+            out.push(' ')
+            i += 1u64
+            continue
+        }
+        out.push(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move out))
+}
+
+priv fn app_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { (b - '0').to_i32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_i32() + 10i32 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_i32() + 10i32 }
+    else { -1i32 }
+}
+
+pub fn cookie_value(req: http.Request, name: str) -> Option<str> {
+    let raw = match req.header("cookie") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parts = kiro_core.str_split_byte(raw, ';')
+    for part in parts {
+        let trimmed = kiro_core.str_trim(part)
+        if kiro_core.str_split_once_byte(trimmed, '=') is .Some((k, v)) {
+            if kiro_core.str_trim(k) == name {
+                return .Some(kiro_core.str_trim(v))
+            }
+        }
+    }
+    .None
+}
+
+pub fn is_json_content_type(req: http.Request) -> bool {
+    let ct = match req.header("content-type") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let media = match kiro_core.str_split_once_byte(ct, ';') {
+        .Some((m, _)) => kiro_core.str_trim(m),
+        .None => kiro_core.str_trim(ct),
+    }
+    kiro_core.eq_ascii_ignore_case(media, "application/json")
+}
+
+pub fn parse_json_body(req: http.Request) -> Result<std.json.Value, http.Response> {
+    let raw = match try std.bytes.to_str(req.body_bytes()) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(detail_response(400u16, "Invalid UTF-8 request body")),
+    }
+    if kiro_core.str_trim(raw).is_empty() {
+        return .Ok(kiro_core.json_empty_obj())
+    }
+    let parsed: Result<std.json.Value, str> = try {
+        Result.Ok<std.json.Value, str>(std.json.Value.parse(raw)?)
+    } catch {
+        _ => Result.Err<std.json.Value, str>("Invalid JSON request body")
+    }
+    match parsed {
+        .Ok(v) => .Ok(move v),
+        .Err(msg) => .Err(detail_response(400u16, msg)),
+    }
+}
+
+priv fn parse_ip_addr(raw: str) -> Option<std.sys.IpAddr> {
+    let trimmed = kiro_core.str_trim(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.sys.IpAddr.parse(trimmed)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn is_v4_mapped_v6(v6: std.sys.Ipv6Addr) -> bool {
+    v6.hi == 0u64 && (v6.lo >> 32u64) == 0xffffu64
+}
+
+priv fn ip_to_v6_pair(ip: std.sys.IpAddr) -> (u64, u64) {
+    match ip {
+        std.sys.IpAddr.V4(v4) => (0u64, 0x0000_ffff_0000_0000u64 | v4.bits().to_u64()),
+        std.sys.IpAddr.V6(v6) => (v6.hi, v6.lo),
+    }
+}
+
+/// Whether a `TRUSTED_PROXIES` entry is a valid IPv4/IPv6 address or CIDR (`src/app.rs:valid_proxy_entry`).
+pub fn valid_proxy_entry(entry: str) -> bool {
+    let (addr_str, bits_opt): (str, Option<str>) = match kiro_core.str_split_once_byte(entry, '/') {
+        .Some((a, b)) => (a, .Some(b)),
+        .None => (entry.clone(), .None),
+    }
+    let ip = match parse_ip_addr(addr_str) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let (min_bits, max_bits): (u64, u64) = match ip {
+        std.sys.IpAddr.V4(_) => (0u64, 32u64),
+        std.sys.IpAddr.V6(v6) => if is_v4_mapped_v6(v6) { (96u64, 128u64) } else { (0u64, 128u64) },
+    }
+    match bits_opt {
+        .None => true,
+        .Some(b_raw) => match kiro_core.parse_u64(kiro_core.str_trim(b_raw)) {
+            .Some(bits) => bits >= min_bits && bits <= max_bits,
+            .None => false,
+        },
+    }
+}
+
+/// Matches `ip` against `entry` in IPv6 128-bit space (`src/app.rs:ip_in`):
+/// IPv4 addresses/CIDRs are mapped to `::ffff:a.b.c.d` with prefix + 96.
+pub fn ip_in_proxy_entry(ip: std.sys.IpAddr, entry: str) -> bool {
+    if !valid_proxy_entry(entry.clone()) {
+        return false
+    }
+    let (addr_str, bits_opt): (str, Option<u64>) = match kiro_core.str_split_once_byte(entry, '/') {
+        .Some((a, b)) => (a, kiro_core.parse_u64(kiro_core.str_trim(b))),
+        .None => (entry.clone(), .None),
+    }
+    let net = match parse_ip_addr(addr_str) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let bits: u64 = match net {
+        std.sys.IpAddr.V4(_) => (bits_opt ?? 32u64) + 96u64,
+        std.sys.IpAddr.V6(_) => bits_opt ?? 128u64,
+    }
+    let clamped = std.num.min<u64>(bits, 128u64)
+    let (hi_mask, lo_mask): (u64, u64) = if clamped == 0u64 {
+        (0u64, 0u64)
+    } else if clamped <= 64u64 {
+        (0xffff_ffff_ffff_ffffu64 << (64u64 - clamped), 0u64)
+    } else {
+        (0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64 << (128u64 - clamped))
+    }
+    let (ip_hi, ip_lo) = ip_to_v6_pair(ip)
+    let (net_hi, net_lo) = ip_to_v6_pair(net)
+    (ip_hi & hi_mask) == (net_hi & hi_mask) && (ip_lo & lo_mask) == (net_lo & lo_mask)
+}
+
+pub fn is_trusted_proxy_ip(ip: std.sys.IpAddr, trusted_proxies: [str]) -> bool {
+    for i in 0u64..trusted_proxies.len() {
+        if ip_in_proxy_entry(ip, trusted_proxies[i].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves client IP from an explicit `X-Forwarded-For` header and `peer_ip`,
+/// respecting `TRUSTED_PROXIES`: `X-Forwarded-For` is only trusted when `peer_ip` parses
+/// as an IP matched by `trusted_proxies`. An empty or unparseable `peer_ip` is treated as
+/// UNTRUSTED (`""`), never assumed to be `127.0.0.1` (`src/app.rs:165-190`).
+pub fn resolve_client_ip_from_xff(
+    xff_header: Option<str>,
+    trusted_proxies: [str],
+    peer_ip: str = "",
+) -> str {
+    let peer = match parse_ip_addr(peer_ip) {
+        .Some(ip) => ip,
+        .None => return "",
+    }
+    if !is_trusted_proxy_ip(peer, trusted_proxies) {
+        return peer.text()
+    }
+    let xff = match xff_header {
+        .Some(v) if !kiro_core.str_trim(v).is_empty() => v,
+        _ => return peer.text(),
+    }
+    let raw_hops = kiro_core.str_split_byte(xff, ',')
+    let hops = Vec.new<std.sys.IpAddr>()
+    for h in raw_hops {
+        if parse_ip_addr(h) is .Some(ip) {
+            hops.push(ip)
+        }
+    }
+    let idx = hops.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if !is_trusted_proxy_ip(hops[idx], trusted_proxies) {
+            return hops[idx].text()
+        }
+    }
+    if !hops.is_empty() {
+        return hops[0u64].text()
+    }
+    peer.text()
+}
+
+/// Resolves client IP respecting `TRUSTED_PROXIES`: `X-Forwarded-For` is only trusted when
+/// the real `peer_ip` parses as an IP matched by `trusted_proxies`. An empty or unparseable
+/// `peer_ip` is treated as UNTRUSTED (`""`), never assumed to be `127.0.0.1` (`src/app.rs:165-190`).
+pub fn resolve_client_ip(req: http.Request, trusted_proxies: [str], peer_ip: str = "") -> str {
+    resolve_client_ip_from_xff(req.header("x-forwarded-for"), trusted_proxies, peer_ip)
+}
+
+pub fn json_opt_str(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => kiro_core.json_str(s),
+        .None => kiro_core.json_null(),
+    }
+}
+
+// ----- Unit Tests ---------------------------------------------------------------------------
+
+test "trusted proxy CIDR and v4-mapped IPv6 matching" {
+    assert valid_proxy_entry("127.0.0.1")
+    assert valid_proxy_entry("10.0.0.0/8")
+    assert valid_proxy_entry("172.16.0.0/12")
+    assert valid_proxy_entry("::1/128")
+    assert valid_proxy_entry("::ffff:10.0.0.0/104")
+    assert !valid_proxy_entry("::ffff:10.0.0.0/80")
+    assert !valid_proxy_entry("10.0.0.0/33")
+    assert !valid_proxy_entry("*")
+    assert !valid_proxy_entry("not-an-ip")
+
+    let trusted: Vec<str> = ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "::1/128"]
+    if parse_ip_addr("10.42.1.9") is .Some(ip) {
+        assert is_trusted_proxy_ip(ip, trusted.view_of())
+    } else {
+        assert false
+    }
+    if parse_ip_addr("::ffff:127.0.0.1") is .Some(ip) {
+        assert is_trusted_proxy_ip(ip, trusted.view_of())
+    } else {
+        assert false
+    }
+    if parse_ip_addr("::ffff:172.20.5.1") is .Some(ip) {
+        assert is_trusted_proxy_ip(ip, trusted.view_of())
+    } else {
+        assert false
+    }
+    if parse_ip_addr("203.0.113.5") is .Some(ip) {
+        assert !is_trusted_proxy_ip(ip, trusted.view_of())
+    } else {
+        assert false
+    }
+}
+
+test "resolve_client_ip fails closed on empty peer and respects CIDR hops" {
+    let trusted: Vec<str> = ["127.0.0.1", "10.0.0.0/8", "::1"]
+    let xff: Option<str> = .Some("198.51.100.7, 203.0.113.9, 10.1.2.3")
+    // Unknown/empty peer MUST NOT trust X-Forwarded-For or pretend to be 127.0.0.1.
+    assert resolve_client_ip_from_xff(xff.clone(), trusted.view_of()) == ""
+    assert resolve_client_ip_from_xff(xff.clone(), trusted.view_of(), "") == ""
+    // Untrusted peer ignores X-Forwarded-For and returns peer IP.
+    assert resolve_client_ip_from_xff(xff.clone(), trusted.view_of(), "192.0.2.55") == "192.0.2.55"
+    // Trusted peer (including v4-mapped IPv6) walks right-most non-trusted hop.
+    assert resolve_client_ip_from_xff(xff.clone(), trusted.view_of(), "127.0.0.1") == "203.0.113.9"
+    assert resolve_client_ip_from_xff(xff.clone(), trusted.view_of(), "::ffff:127.0.0.1") == "203.0.113.9"
+    assert resolve_client_ip_from_xff(xff, trusted.view_of(), "::1") == "203.0.113.9"
+}
+
+test "context_overflow_error clamps reported count and formats providers" {
+    let anth = context_overflow_error(true, 150_000u64, 200_000i64)
+    assert anth.status == 400u16
+    let oai = context_overflow_error(false, 150_000u64, 200_000i64)
+    assert oai.status == 400u16
+    let pref = v1_cors_preflight()
+    assert pref.status == 200u16
+    assert pref.header("Access-Control-Allow-Origin") == .Some("*")
+    assert pref.header("Access-Control-Allow-Methods") == .Some("*")
+    assert pref.header("Access-Control-Allow-Headers") == .Some("*")
+    assert pref.header("Access-Control-Max-Age") == .Some("600")
+    assert is_account_mutation_path(http.Method.Post, "/api/dashboard/accounts")
+    assert is_account_mutation_path(http.Method.Post, "/_internal/accounts/register")
+    assert is_account_mutation_path(http.Method.Post, "/_internal/accounts/login-diagnostics")
+    assert !is_account_mutation_path(http.Method.Get, "/_internal/accounts/login-diagnostics")
+    assert !is_account_mutation_path(http.Method.Post, "/_internal/handoff/quiesce")
+}

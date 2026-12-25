@@ -1,0 +1,1194 @@
+/// Browser PKCE sign-in for Kiro Google and GitHub accounts (`src/browser_login.rs`).
+///
+/// Opens `https://app.kiro.dev/signin` with PKCE S256 (`code_challenge`, `state`,
+/// `redirect_from=KiroIDE`, `signin_methods=<option>`) and receives the OAuth authorization code
+/// either via the on-demand dual-stack loopback callback listener (`127.0.0.1:3128` + `[::1]:3128`)
+/// or via manual callback URL paste (`POST /api/dashboard/accounts/browser-login/{id}/callback`).
+/// Uses audited OpenSSL `kiro_crypto` and `kiro_pool.send_request_buffered` exclusively.
+namespace kiro_server
+
+pub const BROWSER_SIGNIN_URL: str = "https://app.kiro.dev/signin"
+pub const BROWSER_TOKEN_URL: str = "https://prod.us-east-1.auth.desktop.kiro.dev/oauth/token"
+pub const BROWSER_REDIRECT_URI: str = "http://localhost:3128"
+pub const BROWSER_CALLBACK_PATH: str = "/oauth/callback"
+pub const BROWSER_CALLBACK_PORT: u16 = 3128u16
+pub const BROWSER_REDIRECT_FROM: str = "KiroIDE"
+pub const BROWSER_SOCIAL_REGION: str = "us-east-1"
+pub const BROWSER_FLOW_TTL_SECS: f64 = 600.0
+pub const BROWSER_FLOW_GRACE_SECS: f64 = 60.0
+pub const BROWSER_MAX_FLOWS: u64 = 16u64
+pub const BROWSER_EXCHANGE_TIMEOUT_MS: i32 = 20_000i32
+pub const BROWSER_MAX_RESPONSE_BYTES: u64 = 1_048_576u64
+
+pub const BROWSER_DONE_PAGE: str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Kiro-LB</title></head><body style=\"font-family:sans-serif;padding:2rem\"><p>Sign-in received. You can close this tab and return to the Kiro-LB dashboard.</p></body></html>"
+pub const BROWSER_FAILED_PAGE: str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Kiro-LB</title></head><body style=\"font-family:sans-serif;padding:2rem\"><p>Kiro-LB could not finish this sign-in. Return to the dashboard for details and try again.</p></body></html>"
+
+// ----- URL Encoding, Timestamps & PKCE Helpers ----------------------------------------------
+
+/// RFC 3986 percent-encoding for URL query parameter values.
+pub fn url_encode_component(raw: str) -> str {
+    let digits = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if kiro_core.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits[(b >> 4u8).to_u64()])
+            out.push_byte(digits[(b & 0x0fu8).to_u64()])
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn browser_iso_utc_z(epoch_secs: f64) -> str {
+    let iso = kiro_pool.iso_from_epoch(std.f64.floor(epoch_secs))
+    match kiro_core.strip_suffix(iso.clone(), "+00:00") {
+        .Some(prefix) => "${prefix}Z",
+        .None => iso,
+    }
+}
+
+/// Resolves a requested browser provider name to canonical `"Google"` or `"Github"`.
+pub fn resolve_browser_provider(raw: str) -> Result<str, str> {
+    let low = kiro_core.to_ascii_lower(kiro_core.str_trim(raw))
+    if low == "google" { return .Ok("Google") }
+    if low == "github" { return .Ok("Github") }
+    .Err("browser sign-in supports google or github")
+}
+
+/// Maps canonical browser provider to Kiro's `signin_methods` / `login_option` query value.
+pub fn browser_login_option(provider: str) -> str {
+    if provider == "Github" { "github" } else { "google" }
+}
+
+/// Builds the exact `redirect_uri` sent to the token endpoint during code exchange.
+pub fn browser_exchange_redirect_uri(option: str) -> str {
+    "$BROWSER_REDIRECT_URI$BROWSER_CALLBACK_PATH?login_option=$option"
+}
+
+/// Computes RFC 7636 S256 PKCE `code_challenge = BASE64URL-NOPAD(SHA256(verifier))`.
+pub fn pkce_code_challenge(verifier: str) -> Result<str, str> needs { kiro_crypto.Native } {
+    let digest = try { kiro_crypto.sha256(verifier)? } catch { e => return .Err(e.message) }
+    .Ok(kiro_crypto.base64url_encode_nopad(digest.view_of()))
+}
+
+// ----- Flow & Exchange Types ----------------------------------------------------------------
+
+pub struct BrowserFlow {
+    pub id: str,
+    pub provider: str,
+    pub verifier: str,
+    pub state: str,
+    pub authorization_url: str,
+    pub expires_at: f64,
+    pub lineage: str,
+    pub exchanging: bool,
+    pub status: str,
+    pub detail: Option<str>,
+    pub token: Option<std.json.Value>,
+}
+
+pub fn BrowserFlow.account_id(f: BrowserFlow) -> str {
+    "browser-${kiro_core.to_ascii_lower(f.provider)}-${f.id}"
+}
+
+/// Derives the machine ID matching `src/browser_login.rs::BrowserFlow::machine_id`
+/// (`account_machine_id("${account_id}#${lineage}")`).
+pub fn BrowserFlow.machine_id(f: BrowserFlow) -> str needs { kiro_crypto.Native } {
+    kiro_core.account_machine_id("${f.account_id()}#${f.lineage}")
+}
+
+/// Renders the dashboard JSON view matching `BrowserLoginFlow` in `types.ts` and `src/browser_login.rs`.
+pub fn BrowserFlow.view(f: BrowserFlow, listening: bool) -> std.json.Value needs { std.sys.Clock } {
+    let rem = f.expires_at - kiro_core.now_f64()
+    let expires_in: i64 = if rem > 0.0 { rem.to_i64() } else { 0i64 }
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "flowId", kiro_core.json_str(f.id.clone()))
+    kiro_core.json_obj_set(mut obj, "provider", kiro_core.json_str(f.provider.clone()))
+    kiro_core.json_obj_set(mut obj, "status", kiro_core.json_str(f.status.clone()))
+    kiro_core.json_obj_set(mut obj, "detail", json_opt_str(f.detail.clone()))
+    kiro_core.json_obj_set(mut obj, "authorizationUrl", kiro_core.json_str(f.authorization_url.clone()))
+    kiro_core.json_obj_set(mut obj, "callbackUri", kiro_core.json_str("$BROWSER_REDIRECT_URI$BROWSER_CALLBACK_PATH"))
+    kiro_core.json_obj_set(mut obj, "listening", kiro_core.json_bool(listening))
+    kiro_core.json_obj_set(mut obj, "expiresInSeconds", kiro_core.json_i64(expires_in))
+    obj
+}
+
+pub struct BrowserExchange {
+    pub http_pool: kiro_pool.HttpPool,
+    pub token_url: str,
+}
+
+pub fn BrowserExchange.kiro(http_pool: kiro_pool.HttpPool) -> BrowserExchange {
+    BrowserExchange {
+        http_pool: http_pool.share(),
+        token_url: BROWSER_TOKEN_URL,
+    }
+}
+
+pub fn BrowserExchange.with_url(http_pool: kiro_pool.HttpPool, token_url: str) -> BrowserExchange {
+    BrowserExchange {
+        http_pool: http_pool.share(),
+        token_url: token_url.clone(),
+    }
+}
+
+pub fn BrowserExchange.release(move ex: BrowserExchange) needs { kiro_crypto.Native } {
+    let BrowserExchange { http_pool, token_url: _ } = move ex
+    http_pool.release()
+}
+
+// ----- Browser Login Store ------------------------------------------------------------------
+
+priv struct BrowserLoginStoreState {
+    flows: std.Map<str, BrowserFlow>,
+    listening: bool,
+    listener_task_active: bool,
+}
+
+/// Thread-safe store of active browser PKCE login flows with on-demand loopback listener signaling.
+pub struct BrowserLoginStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<BrowserLoginStoreState>>,
+    priv wake_ch: std.sync.Shared<std.sync.Channel<u8>>,
+    priv bind_ready_ch: std.sync.Shared<std.sync.Channel<u8>>,
+}
+
+pub fn BrowserLoginStore.new() -> BrowserLoginStore {
+    let st = BrowserLoginStoreState {
+        flows: std.Map.new<str, BrowserFlow>(),
+        listening: false,
+        listener_task_active: false,
+    }
+    BrowserLoginStore {
+        inner: std.sync.Shared.new_mutex<BrowserLoginStoreState>(move st),
+        wake_ch: std.sync.Shared.new<std.sync.Channel<u8>>(std.sync.Channel.new<u8>(8u64)),
+        bind_ready_ch: std.sync.Shared.new<std.sync.Channel<u8>>(std.sync.Channel.new<u8>(8u64)),
+    }
+}
+
+pub fn BrowserLoginStore.share(s: BrowserLoginStore) -> BrowserLoginStore {
+    BrowserLoginStore {
+        inner: std.sync.Shared.share<std.sync.Mutex<BrowserLoginStoreState>>(s.inner),
+        wake_ch: std.sync.Shared.share<std.sync.Channel<u8>>(s.wake_ch),
+        bind_ready_ch: std.sync.Shared.share<std.sync.Channel<u8>>(s.bind_ready_ch),
+    }
+}
+
+pub fn BrowserLoginStore.release(move s: BrowserLoginStore) {
+    let BrowserLoginStore { inner, wake_ch, bind_ready_ch } = move s
+    std.sync.Shared.release_with<std.sync.Channel<u8>>(move wake_ch, |move ch| {
+        ch.close()
+        ch.release()
+    })
+    std.sync.Shared.release_with<std.sync.Channel<u8>>(move bind_ready_ch, |move ch| {
+        ch.close()
+        ch.release()
+    })
+    std.sync.Shared.release_mutex<BrowserLoginStoreState>(move inner)
+}
+
+pub fn BrowserLoginStore.set_listening(s: BrowserLoginStore, listening: bool) {
+    std.sync.Shared.with_mutex<BrowserLoginStoreState, ()>(s.inner, |mut st| {
+        st.listening = listening
+    })
+}
+
+pub fn BrowserLoginStore.is_listening(s: BrowserLoginStore) -> bool {
+    std.sync.Shared.with_mutex<BrowserLoginStoreState, bool>(s.inner, |mut st| {
+        st.listening
+    })
+}
+
+priv fn browser_set_listener_task_active(s: BrowserLoginStore, active: bool) {
+    std.sync.Shared.with_mutex<BrowserLoginStoreState, ()>(s.inner, |mut st| {
+        st.listener_task_active = active
+    })
+}
+
+priv fn browser_notify_wake(s: BrowserLoginStore) {
+    std.sync.Shared.with<std.sync.Channel<u8>, ()>(s.wake_ch, |ch| {
+        let _ = ch.try_send(1u8)
+    })
+}
+
+priv fn browser_wait_wake(s: BrowserLoginStore, timeout_ns: u64) {
+    std.sync.Shared.with<std.sync.Channel<u8>, ()>(s.wake_ch, |ch| {
+        let _ = ch.recv_timeout(timeout_ns)
+    })
+}
+
+priv fn browser_notify_bind_ready(s: BrowserLoginStore) {
+    std.sync.Shared.with<std.sync.Channel<u8>, ()>(s.bind_ready_ch, |ch| {
+        let _ = ch.try_send(1u8)
+    })
+}
+
+priv fn browser_wait_bind_ready(s: BrowserLoginStore, timeout_ns: u64) {
+    std.sync.Shared.with<std.sync.Channel<u8>, ()>(s.bind_ready_ch, |ch| {
+        let _ = ch.recv_timeout(timeout_ns)
+    })
+}
+
+priv fn browser_drain_bind_ready(s: BrowserLoginStore) {
+    std.sync.Shared.with<std.sync.Channel<u8>, ()>(s.bind_ready_ch, |ch| {
+        let tmp = Vec.new<u8>()
+        let _ = ch.drain(mut tmp)
+    })
+}
+
+/// Returns true when at least one non-expired pending flow exists in the store.
+pub fn BrowserLoginStore.has_pending_flow(s: BrowserLoginStore, now: f64) -> bool {
+    std.sync.Shared.with_mutex<BrowserLoginStoreState, bool>(s.inner, |mut st| {
+        let vs = st.flows.values_view()
+        for i in 0u64..vs.len() {
+            if vs[i].status == "pending" && vs[i].expires_at > now {
+                return true
+            }
+        }
+        false
+    })
+}
+
+priv fn browser_prune_expired(mut flows: std.Map<str, BrowserFlow>, now: f64) {
+    let cutoff = now - BROWSER_FLOW_GRACE_SECS
+    let keys = flows.keys()
+    for k in keys {
+        if flows.index_of_opt(k) is .Some(idx) {
+            if flows.values_view()[idx].expires_at < cutoff {
+                let _ = flows.remove(k)
+            }
+        }
+    }
+}
+
+priv fn browser_evict_oldest_if_full(mut flows: std.Map<str, BrowserFlow>) {
+    while flows.len() >= BROWSER_MAX_FLOWS {
+        let keys = flows.keys()
+        if keys.is_empty() { break }
+        let oldest_key = keys[0u64].clone()
+        let oldest_exp = match flows.index_of_opt(oldest_key.clone()) {
+            .Some(idx) => flows.values_view()[idx].expires_at,
+            .None => 0.0,
+        }
+        let i: u64 = 1u64
+        while i < keys.len() {
+            let k = keys[i].clone()
+            if flows.index_of_opt(k.clone()) is .Some(idx) {
+                let exp = flows.values_view()[idx].expires_at
+                if exp < oldest_exp {
+                    oldest_exp = exp
+                    oldest_key = k
+                }
+            }
+            i += 1u64
+        }
+        let _ = flows.remove(oldest_key)
+    }
+}
+
+/// Starts a new PKCE browser login flow, wakes the on-demand loopback callback listener,
+/// and returns its dashboard JSON view.
+pub fn BrowserLoginStore.start(
+    s: BrowserLoginStore,
+    provider: str,
+) -> Result<std.json.Value, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let canon = match resolve_browser_provider(provider) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let id_bytes = try { kiro_crypto.random_bytes(12u64)? } catch { e => return .Err(e.message) }
+    let id = kiro_crypto.base64url_encode_nopad(id_bytes.view_of())
+    let lineage_uuid = try { kiro_crypto.uuid_v4_simple()? } catch { e => return .Err(e.message) }
+    let verifier_bytes = try { kiro_crypto.random_bytes(32u64)? } catch { e => return .Err(e.message) }
+    let state_bytes = try { kiro_crypto.random_bytes(16u64)? } catch { e => return .Err(e.message) }
+    let verifier = kiro_crypto.base64url_encode_nopad(verifier_bytes.view_of())
+    let state = kiro_crypto.base64url_encode_nopad(state_bytes.view_of())
+    let challenge = match pkce_code_challenge(verifier.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let option = browser_login_option(canon.clone())
+    let encoded_redirect = url_encode_component(BROWSER_REDIRECT_URI)
+    let encoded_challenge = url_encode_component(challenge)
+    let encoded_state = url_encode_component(state.clone())
+    let authorization_url = "$BROWSER_SIGNIN_URL?redirect_uri=$encoded_redirect&code_challenge=$encoded_challenge&code_challenge_method=S256&state=$encoded_state&redirect_from=$BROWSER_REDIRECT_FROM&signin_methods=$option"
+    let now = kiro_core.now_f64()
+    let flow = BrowserFlow {
+        id: id.clone(),
+        provider: canon,
+        verifier,
+        state,
+        authorization_url,
+        expires_at: now + BROWSER_FLOW_TTL_SECS,
+        lineage: "lineage:$lineage_uuid",
+        exchanging: false,
+        status: "pending",
+        detail: .None,
+        token: .None,
+    }
+    browser_drain_bind_ready(s)
+    let (already_listening, has_task) = std.sync.Shared.with_mutex<BrowserLoginStoreState, (bool, bool)>(s.inner, |mut st| {
+        browser_prune_expired(mut st.flows, now)
+        browser_evict_oldest_if_full(mut st.flows)
+        st.flows.insert(id.clone(), flow.clone())
+        (st.listening, st.listener_task_active)
+    })
+    browser_notify_wake(s)
+    if !already_listening && has_task {
+        browser_wait_bind_ready(s, 250_000_000u64)
+    }
+    let listening = s.is_listening()
+    .Ok(flow.view(listening))
+}
+
+/// Polls the current status of a browser login flow, marking expired flows.
+pub fn BrowserLoginStore.poll(
+    s: BrowserLoginStore,
+    id: str,
+) -> Option<(BrowserFlow, bool)> needs { std.sys.Clock } {
+    let now = kiro_core.now_f64()
+    let (res, expired_now) = std.sync.Shared.with_mutex<BrowserLoginStoreState, (Option<(BrowserFlow, bool)>, bool)>(s.inner, |mut st| {
+        match st.flows.remove(id) {
+            .Some(flow) => {
+                let did_expire = false
+                if flow.status == "pending" && !flow.exchanging && now > flow.expires_at {
+                    flow.status = "expired"
+                    flow.detail = .Some("The sign-in window closed before the callback arrived")
+                    did_expire = true
+                }
+                let out = flow.clone()
+                st.flows.insert(id.clone(), move flow)
+                (.Some((out, st.listening)), did_expire)
+            },
+            .None => (.None, false),
+        }
+    })
+    if expired_now {
+        browser_notify_wake(s)
+    }
+    res
+}
+
+/// Discards a browser login flow by ID and wakes the listener so it can stop if idle.
+pub fn BrowserLoginStore.discard(s: BrowserLoginStore, id: str) {
+    std.sync.Shared.with_mutex<BrowserLoginStoreState, ()>(s.inner, |mut st| {
+        let _ = st.flows.remove(id)
+    })
+    browser_notify_wake(s)
+}
+
+/// Parses an OAuth callback URL pasted by the user and returns
+/// `(state, code, error, login_option)`.
+priv fn parse_callback_url(raw_url: str) -> Result<(str, Option<str>, Option<str>, Option<str>), str> {
+    let trimmed = kiro_core.str_trim(raw_url)
+    if trimmed.is_empty() {
+        return .Err("Paste the full address from the browser's address bar")
+    }
+    let parsed = match kiro_pool.parse_url(trimmed) {
+        .Ok(u) => u,
+        .Err(_) => return .Err("Paste the full address from the browser's address bar"),
+    }
+    let path_part = parsed.path_and_query.clone()
+    let query_part = ""
+    if kiro_core.str_split_once_byte(parsed.path_and_query, '?') is .Some((p, q)) {
+        path_part = p
+        query_part = q
+    }
+    if path_part != BROWSER_CALLBACK_PATH {
+        return .Err("This is not the sign-in callback address ($BROWSER_REDIRECT_URI$BROWSER_CALLBACK_PATH?...)")
+    }
+    let state = match query_param(query_part.clone(), "state") {
+        .Some(st) if !st.is_empty() => st,
+        _ => return .Err("The callback address has no state"),
+    }
+    let code = query_param(query_part.clone(), "code")
+    let error = query_param(query_part.clone(), "error")
+    let login_opt = query_param(query_part, "login_option")
+    .Ok((state, code, error, login_opt))
+}
+
+/// Executes the PKCE authorization code exchange with Kiro's auth server (`src/browser_login.rs`).
+priv fn browser_do_token_exchange(
+    exchange: BrowserExchange,
+    code: str,
+    verifier: str,
+    option: str,
+) -> Result<std.json.Value, str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let redirect_uri = browser_exchange_redirect_uri(option)
+    let payload = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut payload, "code", kiro_core.json_str(code))
+    kiro_core.json_obj_set(mut payload, "code_verifier", kiro_core.json_str(verifier))
+    kiro_core.json_obj_set(mut payload, "redirect_uri", kiro_core.json_str(redirect_uri))
+    let body_str = payload.encode()
+    let body_vec = Vec.with_capacity<u8>(body_str.len())
+    for i in 0u64..body_str.len() { body_vec.push(body_str.byte(i)) }
+
+    let headers: Vec<kiro_core.HeaderPair> = [
+        kiro_core.HeaderPair { name: "Content-Type", value: "application/json" },
+        kiro_core.HeaderPair { name: "Accept", value: "application/json" },
+        kiro_core.HeaderPair { name: "User-Agent", value: kiro_core.AUTH_USER_AGENT },
+    ]
+    let req = kiro_pool.HttpRequest {
+        method: "POST",
+        url: exchange.token_url.clone(),
+        headers,
+        body: move body_vec,
+        connect_timeout_ms: BROWSER_EXCHANGE_TIMEOUT_MS,
+        read_timeout_ms: BROWSER_EXCHANGE_TIMEOUT_MS,
+        proxy_url: .None,
+    }
+    let (head, resp_bytes) = match kiro_pool.send_request_buffered(exchange.http_pool, req, BROWSER_MAX_RESPONSE_BYTES) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("Kiro token exchange failed: $e"),
+    }
+    let resp_text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move resp_bytes))
+    let body_val: std.json.Value = try {
+        std.json.Value.parse(resp_text)?
+    } catch {
+        _ => kiro_core.json_empty_obj()
+    }
+    if head.status >= 400u16 {
+        let msg = kiro_core.json_get_str(body_val, "message") ?? "no message"
+        return .Err("Kiro rejected the sign-in code (HTTP ${head.status}: $msg)")
+    }
+    let access_token = kiro_core.json_get_str(body_val.clone(), "accessToken") ?? ""
+    let refresh_token = kiro_core.json_get_str(body_val.clone(), "refreshToken") ?? ""
+    if access_token.is_empty() || refresh_token.is_empty() {
+        return .Err("Kiro approved the sign-in without tokens")
+    }
+    let profile_arn: Option<str> = match kiro_core.json_get_str(body_val.clone(), "profileArn") {
+        .Some(a) if !a.is_empty() => .Some(a),
+        _ => .None,
+    }
+    let token = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut token, "accessToken", kiro_core.json_str(access_token))
+    kiro_core.json_obj_set(mut token, "refreshToken", kiro_core.json_str(refresh_token))
+    kiro_core.json_obj_set(mut token, "profileArn", json_opt_str(profile_arn))
+    match kiro_core.json_get(body_val, "expiresIn") {
+        .Some(exp) => kiro_core.json_obj_set(mut token, "expiresIn", exp),
+        .None => kiro_core.json_obj_set(mut token, "expiresIn", kiro_core.json_null()),
+    }
+    .Ok(token)
+}
+
+priv fn browser_finish_flow(
+    s: BrowserLoginStore,
+    flow_id: str,
+    provider: str,
+    status: str,
+    detail: Option<str>,
+    token: Option<std.json.Value>,
+) -> (BrowserFlow, bool) {
+    let out = std.sync.Shared.with_mutex<BrowserLoginStoreState, Option<(BrowserFlow, bool)>>(s.inner, |mut st| {
+        let listening = st.listening
+        match st.flows.remove(flow_id) {
+            .Some(f) => {
+                f.provider = provider.clone()
+                f.status = status.clone()
+                f.detail = detail.clone()
+                f.exchanging = false
+                if token is .Some(t) {
+                    f.token = .Some(t.clone())
+                }
+                let snap = f.clone()
+                st.flows.insert(flow_id.clone(), move f)
+                .Some((snap, listening))
+            },
+            .None => .None,
+        }
+    })
+    browser_notify_wake(s)
+    match out {
+        .Some(r) => r,
+        .None => (
+            BrowserFlow {
+                id: flow_id.clone(),
+                provider: provider.clone(),
+                verifier: "",
+                state: "",
+                authorization_url: "",
+                expires_at: 0.0,
+                lineage: "",
+                exchanging: false,
+                status: status.clone(),
+                detail: detail.clone(),
+                token: .None,
+            },
+            false,
+        ),
+    }
+}
+
+/// Completes a browser flow looked up by `state` (and optionally validated against `expected_id`).
+/// Returns `.Err` ONLY for invalid/unknown state or wrong flow id (HTTP 400);
+/// OAuth errors, missing code, invalid `login_option`, expiration, or token exchange failures
+/// transition the flow to `"failed"` / `"expired"` and return `.Ok((flow, listening))` (HTTP 200).
+priv fn browser_complete_with_params(
+    s: BrowserLoginStore,
+    exchange: BrowserExchange,
+    expected_id: Option<str>,
+    state: str,
+    code_opt: Option<str>,
+    error_opt: Option<str>,
+    login_option_opt: Option<str>,
+) -> Result<(BrowserFlow, bool), str> needs { kiro_crypto.Native, std.sys.Clock } {
+    if state.is_empty() {
+        return .Err("The callback address has no state")
+    }
+    let claim: Result<(BrowserFlow, bool, bool), str> = std.sync.Shared.with_mutex<BrowserLoginStoreState, Result<(BrowserFlow, bool, bool), str>>(s.inner, |mut st| {
+        let listening = st.listening
+        let matched_key: Option<str> = .None
+        let keys = st.flows.keys()
+        for k in keys {
+            if st.flows.index_of_opt(k.clone()) is .Some(idx) {
+                if kiro_crypto.ct_eq_str(st.flows.values_view()[idx].state, state) {
+                    matched_key = .Some(k.clone())
+                    break
+                }
+            }
+        }
+        let flow_key = match matched_key {
+            .Some(k) => k,
+            .None => return .Err("This sign-in is unknown or expired"),
+        }
+        let flow = match st.flows.remove(flow_key.clone()) {
+            .Some(f) => f,
+            .None => return .Err("This sign-in is unknown or expired"),
+        }
+        if expected_id is .Some(want) && want != flow.id {
+            st.flows.insert(flow_key, move flow)
+            return .Err("This callback address belongs to a different sign-in")
+        }
+        if flow.status != "pending" || flow.exchanging {
+            let snap = flow.clone()
+            st.flows.insert(flow_key, move flow)
+            return .Ok((snap, listening, false))
+        }
+        flow.exchanging = true
+        let snap = flow.clone()
+        st.flows.insert(flow_key, move flow)
+        .Ok((snap, listening, true))
+    })
+
+    let (flow, listening, should_exchange) = match claim {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if !should_exchange {
+        return .Ok((flow, listening))
+    }
+
+    if kiro_core.now_f64() > flow.expires_at {
+        return .Ok(browser_finish_flow(
+            s,
+            flow.id,
+            flow.provider,
+            "expired",
+            .Some("The sign-in window closed before the callback arrived"),
+            .None,
+        ))
+    }
+    if error_opt is .Some(err_code) && !err_code.is_empty() {
+        return .Ok(browser_finish_flow(
+            s,
+            flow.id,
+            flow.provider,
+            "failed",
+            .Some("Sign-in failed: $err_code"),
+            .None,
+        ))
+    }
+    let code = match code_opt {
+        .Some(c) if !c.is_empty() => c,
+        _ => {
+            return .Ok(browser_finish_flow(
+                s,
+                flow.id,
+                flow.provider,
+                "failed",
+                .Some("The callback address has no code"),
+                .None,
+            ))
+        },
+    }
+    let option = kiro_core.to_ascii_lower(kiro_core.str_trim(login_option_opt ?? ""))
+    let resolved_provider = if option == "google" {
+        "Google"
+    } else if option == "github" {
+        "Github"
+    } else {
+        return .Ok(browser_finish_flow(
+            s,
+            flow.id,
+            flow.provider,
+            "failed",
+            .Some("Only Google and GitHub can use browser sign-in"),
+            .None,
+        ))
+    }
+
+    match browser_do_token_exchange(exchange, code, flow.verifier, option) {
+        .Ok(tok) => .Ok(browser_finish_flow(s, flow.id, resolved_provider, "approved", .None, .Some(tok))),
+        .Err(e) => .Ok(browser_finish_flow(s, flow.id, resolved_provider, "failed", .Some(e), .None)),
+    }
+}
+
+/// Completes a browser sign-in from a manually pasted callback URL.
+pub fn BrowserLoginStore.complete_from_url(
+    s: BrowserLoginStore,
+    exchange: BrowserExchange,
+    id: str,
+    raw_url: str,
+) -> Result<(BrowserFlow, bool), str> needs { kiro_crypto.Native, std.sys.Clock } {
+    let (state, code, error, login_opt) = match parse_callback_url(raw_url) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    browser_complete_with_params(s, exchange, .Some(id.clone()), state, code, error, login_opt)
+}
+
+/// Completes a browser sign-in looked up by its OAuth `state` parameter (from the loopback listener).
+pub fn BrowserLoginStore.complete_by_state(
+    s: BrowserLoginStore,
+    exchange: BrowserExchange,
+    state: str,
+    code: Option<str>,
+    error: Option<str>,
+    login_option: Option<str>,
+) -> Result<(BrowserFlow, bool), str> needs { kiro_crypto.Native, std.sys.Clock } {
+    browser_complete_with_params(s, exchange, .None, state, code, error, login_option)
+}
+
+/// Produces the internal credential JSON document to persist for an approved browser flow,
+/// matching `src/browser_login.rs::internal_credentials` byte-for-byte.
+pub fn browser_internal_credentials(flow: BrowserFlow) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    if flow.status != "approved" {
+        return .Err("${flow.provider} sign-in is not approved")
+    }
+    let tok = match flow.token {
+        .Some(t) => t,
+        .None => return .Err("${flow.provider} sign-in is not approved"),
+    }
+    let rt = kiro_core.json_get_str(tok.clone(), "refreshToken") ?? ""
+    let at = kiro_core.json_get_str(tok.clone(), "accessToken") ?? ""
+    if rt.is_empty() || at.is_empty() {
+        return .Err("Kiro approved the sign-in without tokens")
+    }
+    let expires_in = match kiro_core.json_get_f64(tok.clone(), "expiresIn") {
+        .Some(v) if v > 0.0 => v,
+        _ => 3600.0,
+    }
+    let expires = browser_iso_utc_z(kiro_core.now_f64() + expires_in)
+    let cred = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cred, "refreshToken", kiro_core.json_str(rt))
+    kiro_core.json_obj_set(mut cred, "accessToken", kiro_core.json_str(at))
+    kiro_core.json_obj_set(mut cred, "expiresAt", kiro_core.json_str(expires))
+    kiro_core.json_obj_set(mut cred, "region", kiro_core.json_str(BROWSER_SOCIAL_REGION))
+    kiro_core.json_obj_set(mut cred, "identityProvider", kiro_core.json_str(flow.provider.clone()))
+    kiro_core.json_obj_set(mut cred, "_kiroLbLoginIdentity", kiro_core.json_str(flow.lineage.clone()))
+    if kiro_core.json_get_str(tok, "profileArn") is .Some(arn) && !arn.is_empty() {
+        kiro_core.json_obj_set(mut cred, "profileArn", kiro_core.json_str(arn))
+    }
+    .Ok(cred)
+}
+
+// ----- Shared Internal Account Registration Helper (Browser & Device Logins) ----------------
+
+/// Persists an internal account credential into SQLite `account_sources` without requiring `std.sys.Env`,
+/// adds it to `app.pool`, saves runtime state, and returns the dashboard registration response JSON.
+pub fn persist_and_register_login(
+    app: AppState,
+    account_id: str,
+    provider: str,
+    credential: std.json.Value,
+    login_lineage: Option<str>,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let auth = match kiro_pool.KiroAuth.from_document(account_id.clone(), credential.clone()) {
+        .Ok(a) => move a,
+        .Err(e) => return detail_response(400u16, e.describe()),
+    }
+    let rt = kiro_core.json_get_str(credential.clone(), "refreshToken") ?? ""
+    let source_fp: Option<str> = if !rt.is_empty() {
+        try { .Some("source:${kiro_crypto.sha256_hex(rt)?}") } catch { _ => .None }
+    } else {
+        .None
+    }
+    let lineage = match login_lineage {
+        .Some(l) if !l.is_empty() => l,
+        _ => try { "lineage:${kiro_crypto.uuid_v4_simple()?}" } catch { _ => "login:$account_id" },
+    }
+
+    let cfg_stored = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut cfg_stored, "type", kiro_core.json_str("internal"))
+    kiro_core.json_obj_set(mut cfg_stored, "id", kiro_core.json_str(account_id.clone()))
+
+    let empty_p: Vec<kiro_sqlite.SqlValue> = []
+    let next_pos: i64 = match app.store.query(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM account_sources",
+        empty_p.view_of(),
+    ) {
+        .Ok(rows) if !rows.is_empty() => rows[0u64].get_i64(0u64) ?? 0i64,
+        _ => 0i64,
+    }
+    let fp_val: kiro_sqlite.SqlValue = match source_fp {
+        .Some(fp) => .Text(fp),
+        .None => .Null,
+    }
+    let upsert_params: Vec<kiro_sqlite.SqlValue> = [
+        .Text(account_id.clone()),
+        .Int(next_pos),
+        .Text(cfg_stored.encode()),
+        .Text(credential.encode()),
+        .Text(lineage.clone()),
+        move fp_val,
+    ]
+    let persist_res = app.store.execute(
+        "INSERT INTO account_sources(account_id, position, config_json, credential_json, login_identity, source_fingerprint)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(account_id) DO UPDATE SET
+            config_json = excluded.config_json,
+            credential_json = excluded.credential_json,
+            login_identity = excluded.login_identity,
+            source_fingerprint = excluded.source_fingerprint",
+        upsert_params.view_of(),
+    )
+    if persist_res is .Err(e) {
+        auth.release()
+        return detail_response(500u16, "Account registration failed: $e")
+    }
+
+    let pool_cfg = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut pool_cfg, "type", kiro_core.json_str("internal"))
+    kiro_core.json_obj_set(mut pool_cfg, "id", kiro_core.json_str(account_id.clone()))
+    kiro_core.json_obj_set(mut pool_cfg, "credential", credential.clone())
+
+    if app.pool.get(account_id.clone()) is .Some(existing_handle) {
+        existing_handle.release()
+        app.pool.remove_account(account_id.clone())
+    }
+    let initialized = app.pool.add_account(
+        account_id.clone(),
+        pool_cfg,
+        .Some(move auth),
+        .Some(lineage.clone()),
+    )
+    let _ = app.pool.save_state(app.store)
+
+    let resp = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut resp, "accountId", kiro_core.json_str(kiro_pool.account_label(account_id)))
+    kiro_core.json_obj_set(mut resp, "provider", kiro_core.json_str(provider))
+    kiro_core.json_obj_set(mut resp, "initialized", kiro_core.json_bool(initialized))
+    kiro_core.json_obj_set(mut resp, "signedOut", kiro_core.json_empty_list())
+    json_response(200u16, resp)
+}
+
+// ----- Dashboard Route Handlers -------------------------------------------------------------
+
+/// `POST /api/dashboard/accounts/browser-login`
+pub fn handle_browser_login_start(
+    _app: AppState,
+    browser_logins: BrowserLoginStore,
+    req: http.Request,
+) -> http.Response needs { kiro_crypto.Native, std.sys.Clock } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let raw_provider = kiro_core.json_get_str(body, "provider") ?? "google"
+    let provider = match resolve_browser_provider(raw_provider) {
+        .Ok(p) => p,
+        .Err(e) => return detail_response(400u16, e),
+    }
+    match browser_logins.start(provider) {
+        .Ok(view) => json_response(200u16, view),
+        .Err(e) => detail_response(500u16, "Could not start the sign-in: $e"),
+    }
+}
+
+/// `GET /api/dashboard/accounts/browser-login/{id}`
+pub fn handle_browser_login_status(
+    browser_logins: BrowserLoginStore,
+    flow_id: str,
+) -> http.Response needs { std.sys.Clock } {
+    let id = percent_decode(flow_id)
+    match browser_logins.poll(id) {
+        .Some((flow, listening)) => json_response(200u16, flow.view(listening)),
+        .None => detail_response(404u16, "Unknown or expired sign-in"),
+    }
+}
+
+/// `POST /api/dashboard/accounts/browser-login/{id}/callback`
+pub fn handle_browser_login_callback(
+    app: AppState,
+    browser_logins: BrowserLoginStore,
+    req: http.Request,
+    flow_id: str,
+) -> http.Response needs { kiro_crypto.Native, std.sys.Clock } {
+    let body = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let raw_url = match kiro_core.json_get_str(body, "url") {
+        .Some(u) if !kiro_core.str_trim(u).is_empty() => u,
+        _ => return detail_response(400u16, "url is required"),
+    }
+    let id = percent_decode(flow_id)
+    let exchange = BrowserExchange.kiro(app.http_pool)
+    let res = browser_logins.complete_from_url(exchange, id, raw_url)
+    exchange.release()
+    match res {
+        .Ok((flow, listening)) => json_response(200u16, flow.view(listening)),
+        .Err(e) => detail_response(400u16, e),
+    }
+}
+
+/// `POST /api/dashboard/accounts/browser-login/{id}/register`
+pub fn handle_browser_login_register(
+    app: AppState,
+    browser_logins: BrowserLoginStore,
+    flow_id: str,
+) -> http.Response needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock } {
+    let id = percent_decode(flow_id)
+    let flow = match browser_logins.poll(id.clone()) {
+        .Some((f, _)) => f,
+        .None => return detail_response(404u16, "Unknown or expired sign-in"),
+    }
+    if flow.status != "approved" {
+        return detail_response(409u16, "Sign-in is ${flow.status}, not approved yet")
+    }
+    let cred = match browser_internal_credentials(flow.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return detail_response(400u16, e),
+    }
+    let resp = persist_and_register_login(
+        app,
+        flow.account_id(),
+        flow.provider.clone(),
+        cred,
+        .Some(flow.lineage.clone()),
+    )
+    browser_logins.discard(id)
+    resp
+}
+
+/// `DELETE /api/dashboard/accounts/browser-login/{id}`
+pub fn handle_browser_login_cancel(
+    browser_logins: BrowserLoginStore,
+    flow_id: str,
+) -> http.Response {
+    browser_logins.discard(percent_decode(flow_id))
+    let obj = kiro_core.json_empty_obj()
+    kiro_core.json_obj_set(mut obj, "ok", kiro_core.json_bool(true))
+    json_response(200u16, obj)
+}
+
+/// `GET /oauth/callback` handler for the loopback callback listener on port 3128.
+pub fn handle_browser_login_loopback_get(
+    app: AppState,
+    browser_logins: BrowserLoginStore,
+    req: http.Request,
+) -> http.Response needs { kiro_crypto.Native, std.sys.Clock } {
+    let q = request_query_str(req)
+    let state = match query_param(q.clone(), "state") {
+        .Some(s) if !s.is_empty() => s,
+        _ => return http.Response.text(400u16, BROWSER_FAILED_PAGE.clone()).with_content_type("text/html; charset=utf-8"),
+    }
+    let code = query_param(q.clone(), "code")
+    let error = query_param(q.clone(), "error")
+    let login_opt = query_param(q, "login_option")
+    let exchange = BrowserExchange.kiro(app.http_pool)
+    let res = browser_logins.complete_by_state(exchange, state, code, error, login_opt)
+    exchange.release()
+    match res {
+        .Ok((flow, _)) if flow.status == "approved" =>
+            http.Response.text(200u16, BROWSER_DONE_PAGE.clone()).with_content_type("text/html; charset=utf-8"),
+        _ =>
+            http.Response.text(400u16, BROWSER_FAILED_PAGE.clone()).with_content_type("text/html; charset=utf-8"),
+    }
+}
+
+// ----- On-Demand Dual-Stack Loopback Listener (127.0.0.1:3128 + [::1]:3128) ------------------
+
+priv const RT_BROWSER_CALLBACK: u32 = 1u32
+
+priv layer BrowserCallbackExchange(app: AppState, browser_logins: BrowserLoginStore): http.Exchange needs {
+    kiro_crypto.Native,
+    std.sys.Clock,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, BROWSER_CALLBACK_PATH, RT_BROWSER_CALLBACK)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict {
+        http.ExchangeHeadVerdict.Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == RT_BROWSER_CALLBACK {
+            return http.Outcome.Reply(handle_browser_login_loopback_get(app, browser_logins, req))
+        }
+        http.Outcome.Reply(http.Response.text(404u16, BROWSER_FAILED_PAGE.clone()).with_content_type("text/html; charset=utf-8"))
+    }
+
+    fn pull(_meta: http.RequestMeta, _flight: http.FlightId, mut _out: std.bytes.Bytes) -> http.PullStep {
+        http.PullStep.Done
+    }
+
+    fn on_close(_meta: http.RequestMeta, _reason: http.StreamCloseReason) {}
+}
+
+priv fn browser_callback_server_config() -> http.ServerConfig {
+    http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: BROWSER_CALLBACK_PORT,
+        config: http.Config {
+            max_body: 65_536u64,
+            idle_ms: 30_000u64,
+            write_ms: 15_000u64,
+        },
+        drain_ms: 500u64,
+    }
+}
+
+priv fn bind_browser_callback_v4() -> Option<(http.BoundServer, http.ServerHandle)> needs { std.sys.Net } {
+    try {
+        .Some(http.BoundServer.bind(browser_callback_server_config())?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn bind_browser_callback_v6() -> Option<(http.BoundServer, http.ServerHandle)> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Net.listen(
+            std.sys.SocketAddr.localhost_v6(BROWSER_CALLBACK_PORT),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 },
+        )?)
+    } catch {
+        _ => .Err("v6 busy")
+    }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let pair = http.BoundServer.from_listener(
+        move fd,
+        http.BoundAddr.Tcp { addr: http.LOOPBACK, port: BROWSER_CALLBACK_PORT },
+        browser_callback_server_config(),
+    )
+    .Some(move pair)
+}
+
+priv fn run_one_callback_server(
+    move server: http.BoundServer,
+    move app: AppState,
+    move browser_logins: BrowserLoginStore,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let app_ex = app.share()
+    let bl_ex = browser_logins.share()
+    provide {
+        http.SseHub.None,
+        http.PipeLane.None,
+        http.Ticker.None,
+        http.WorkerLane.None,
+        BrowserCallbackExchange(app_ex, bl_ex),
+    } {
+        let _ = try { server.run()? } catch {
+            std.sys.IoError { .. } => (),
+            _ => (),
+        }
+    }
+    bl_ex.release()
+    app_ex.release()
+    browser_logins.release()
+    app.release()
+}
+
+priv fn run_bound_callback_worker(
+    is_v6: bool,
+    move app: AppState,
+    move browser_logins: BrowserLoginStore,
+    move handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+    move ready_ch: std.sync.Shared<std.sync.Channel<bool>>,
+) needs { kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let bound = if is_v6 { bind_browser_callback_v6() } else { bind_browser_callback_v4() }
+    match move bound {
+        .Some((s, h)) => {
+            let prev = std.sync.Shared.with_mutex<Option<http.ServerHandle>, Option<http.ServerHandle>>(
+                handle_slot,
+                |mut cur| {
+                    std.mem.replace<Option<http.ServerHandle>>(mut cur, .Some(move h))
+                },
+            )
+            if move prev is .Some(old) { old.release() }
+            std.sync.Shared.with<std.sync.Channel<bool>, ()>(ready_ch, |ch| {
+                let _ = ch.try_send(true)
+            })
+            run_one_callback_server(move s, move app, move browser_logins)
+        },
+        .None => {
+            std.sync.Shared.with<std.sync.Channel<bool>, ()>(ready_ch, |ch| {
+                let _ = ch.try_send(false)
+            })
+            browser_logins.release()
+            app.release()
+        },
+    }
+    std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move handle_slot, |move opt| {
+        if move opt is .Some(h) { h.release() }
+    })
+    std.sync.Shared.release_with<std.sync.Channel<bool>>(move ready_ch, |move ch| {
+        ch.close()
+        ch.release()
+    })
+}
+
+priv fn shutdown_callback_slot(
+    handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+) {
+    std.sync.Shared.with_mutex<Option<http.ServerHandle>, ()>(handle_slot, |mut cur| {
+        if cur is .Some(h) {
+            h.shutdown()
+        }
+    })
+}
+
+/// On-demand dual-stack loopback callback listener (`127.0.0.1:3128` + `[::1]:3128`).
+/// Binds port 3128 only while at least one browser sign-in flow is pending, frees port 3128
+/// immediately once all flows finish/cancel/expire (so Kiro IDE / kiro-cli can use it), and
+/// cleanly shuts down whenever `app.is_quiesced()` or `std.tasks.scope_cancelled()` fires.
+pub fn run_browser_callback_listener(
+    move app: AppState,
+    move browser_logins: BrowserLoginStore,
+) needs { std.tasks.Tasks, kiro_sqlite.Native, kiro_crypto.Native, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    browser_set_listener_task_active(browser_logins, true)
+    while !app.is_quiesced() && !std.tasks.scope_cancelled() {
+        if !browser_logins.has_pending_flow(kiro_core.now_f64()) {
+            browser_wait_wake(browser_logins, 200_000_000u64)
+            continue
+        }
+        let slot4 = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(.None)
+        let slot6 = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(.None)
+        let ready4 = std.sync.Shared.new<std.sync.Channel<bool>>(std.sync.Channel.new<bool>(2u64))
+        let ready6 = std.sync.Shared.new<std.sync.Channel<bool>>(std.sync.Channel.new<bool>(2u64))
+        let any_bound = false
+        scope {
+            let t4 = fork {
+                run_bound_callback_worker(
+                    false,
+                    app.share(),
+                    browser_logins.share(),
+                    std.sync.Shared.share<std.sync.Mutex<Option<http.ServerHandle>>>(slot4),
+                    std.sync.Shared.share<std.sync.Channel<bool>>(ready4),
+                )
+            }
+            let t6 = fork {
+                run_bound_callback_worker(
+                    true,
+                    app.share(),
+                    browser_logins.share(),
+                    std.sync.Shared.share<std.sync.Mutex<Option<http.ServerHandle>>>(slot6),
+                    std.sync.Shared.share<std.sync.Channel<bool>>(ready6),
+                )
+            }
+            let ok4: bool = std.sync.Shared.with<std.sync.Channel<bool>, bool>(ready4, |ch| {
+                match ch.recv_timeout(2_000_000_000u64) {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+            })
+            let ok6: bool = std.sync.Shared.with<std.sync.Channel<bool>, bool>(ready6, |ch| {
+                match ch.recv_timeout(2_000_000_000u64) {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+            })
+            any_bound = ok4 || ok6
+            browser_logins.set_listening(any_bound)
+            browser_notify_bind_ready(browser_logins)
+            if any_bound {
+                while !app.is_quiesced() && !std.tasks.scope_cancelled() && browser_logins.has_pending_flow(kiro_core.now_f64()) {
+                    browser_wait_wake(browser_logins, 200_000_000u64)
+                }
+            }
+            shutdown_callback_slot(slot4)
+            shutdown_callback_slot(slot6)
+            t4.join_ok()
+            t6.join_ok()
+        }
+        std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move slot4, |move opt| {
+            if move opt is .Some(h) { h.release() }
+        })
+        std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move slot6, |move opt| {
+            if move opt is .Some(h) { h.release() }
+        })
+        std.sync.Shared.release_with<std.sync.Channel<bool>>(move ready4, |move ch| { ch.close(); ch.release() })
+        std.sync.Shared.release_with<std.sync.Channel<bool>>(move ready6, |move ch| { ch.close(); ch.release() })
+        browser_logins.set_listening(false)
+        if !any_bound {
+            browser_wait_wake(browser_logins, 500_000_000u64)
+        }
+    }
+    browser_logins.set_listening(false)
+    browser_set_listener_task_active(browser_logins, false)
+    browser_logins.release()
+    app.release()
+}
+
+// ----- Unit Tests ---------------------------------------------------------------------------
+
+test "browser_login_pkce_rfc7636_and_providers" {
+    provide { kiro_crypto.Native, std.sys.Host } {
+        // RFC 7636 Appendix B test vector.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        let challenge = match pkce_code_challenge(verifier) {
+            .Ok(c) => c,
+            .Err(_) => "",
+        }
+        assert(challenge == expected)
+
+        assert(resolve_browser_provider("Google") == .Ok("Google"))
+        assert(resolve_browser_provider(" github ") == .Ok("Github"))
+        assert(resolve_browser_provider("builder_id").is_err())
+        assert(browser_exchange_redirect_uri("google") == "http://localhost:3128/oauth/callback?login_option=google")
+        assert(browser_exchange_redirect_uri("github") == "http://localhost:3128/oauth/callback?login_option=github")
+
+        let store = BrowserLoginStore.new()
+        let view = match store.start("google") {
+            .Ok(v) => v,
+            .Err(_) => kiro_core.json_null(),
+        }
+        let flow_id = kiro_core.json_get_str(view.clone(), "flowId") ?? ""
+        let auth_url = kiro_core.json_get_str(view.clone(), "authorizationUrl") ?? ""
+        assert(!flow_id.is_empty())
+        assert(kiro_core.str_contains(auth_url.clone(), "https://app.kiro.dev/signin?"))
+        assert(kiro_core.str_contains(auth_url.clone(), "redirect_uri=http%3A%2F%2Flocalhost%3A3128"))
+        assert(kiro_core.str_contains(auth_url.clone(), "code_challenge_method=S256"))
+        assert(kiro_core.str_contains(auth_url.clone(), "redirect_from=KiroIDE"))
+        assert(kiro_core.str_contains(auth_url, "signin_methods=google"))
+        assert(kiro_core.json_get_str(view.clone(), "callbackUri") == .Some("http://localhost:3128/oauth/callback"))
+        assert(kiro_core.json_get(view.clone(), "expiresInSeconds").is_some())
+        assert(kiro_core.str_contains(view.encode(), "\"detail\":null"))
+
+        assert(store.poll(flow_id.clone()).is_some())
+        store.discard(flow_id.clone())
+        assert(store.poll(flow_id).is_none())
+        store.release()
+    }
+}

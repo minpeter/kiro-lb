@@ -1,0 +1,176 @@
+/// Upstream error classification and client-safe error enhancement (`src/errors.rs`).
+namespace kiro_core
+
+pub const SUSPENSION_REASON: str = "TEMPORARILY_SUSPENDED"
+
+/// Error classification returned by `classify_error` (`Fatal` or `Recoverable`, matching `src/errors.rs`).
+/// Additional variants are retained only for backwards compatibility with sibling pool unit tests.
+@derive(Copy, std.Eq, std.Show)
+pub enum ErrorType {
+    Fatal,
+    Recoverable,
+    QuotaExhausted,
+    RateLimited,
+    Suspended,
+    ModelUnavailable,
+    ContextOverflow,
+}
+
+pub fn is_context_overflow_reason(reason: Option<str>) -> bool {
+    match reason {
+        .Some(r) => r == "CONTENT_LENGTH_EXCEEDS_THRESHOLD" || r == "PROMPT_TOO_LONG",
+        .None => false,
+    }
+}
+
+pub fn is_rate_limit_reason(reason: Option<str>) -> bool {
+    match reason {
+        .Some(r) => r == "USER_REQUEST_RATE_EXCEEDED"
+            || r == "CREDIT_CONSUMPTION_RATE_EXCEEDED"
+            || r == "INSUFFICIENT_MODEL_CAPACITY",
+        .None => false,
+    }
+}
+
+pub fn is_consent_reason(reason: Option<str>) -> bool {
+    match reason {
+        .Some(r) => r == "CONSENT_REQUIRED" || r == "RECONSENT_REQUIRED",
+        .None => false,
+    }
+}
+
+pub fn classify_error(status: u16, reason: Option<str>) -> ErrorType {
+    if status == 402u16
+        || status == 403u16
+        || status == 429u16
+        || status == 502u16
+        || status == 503u16
+        || status == 504u16
+    {
+        return ErrorType.Recoverable
+    }
+    if status == 400u16 {
+        if is_rate_limit_reason(reason.clone()) || is_consent_reason(reason.clone()) {
+            return ErrorType.Recoverable
+        }
+        if reason is .Some(r) {
+            if r == "MONTHLY_REQUEST_COUNT"
+                || r == "DAILY_REQUEST_COUNT"
+                || r == "INVALID_MODEL_ID"
+            {
+                return ErrorType.Recoverable
+            }
+        }
+    }
+    ErrorType.Fatal
+}
+
+pub fn is_suspension_error(status: u16, message: Option<str>, reason: Option<str>) -> bool {
+    if reason == .Some(SUSPENSION_REASON) {
+        return true
+    }
+    if status != 403u16 {
+        return false
+    }
+    let msg = match message {
+        .Some(m) if !m.is_empty() => m,
+        _ => return false,
+    }
+    let lowered = to_ascii_lower(msg)
+    str_contains(lowered, "temporarily suspended")
+        || str_contains(lowered, "temporarily is suspended")
+        || str_contains(lowered, "locked your account")
+        || str_contains(lowered, "locked it as a")
+}
+
+/// Extracts `reason` from a JSON error body string if present and non-null/non-empty.
+pub fn reason_of(body: str) -> Option<str> {
+    let v: std.json.Value = try {
+        std.json.Value.parse(body)?
+    } catch {
+        _ => return .None,
+    }
+    match json_get(v, "reason") {
+        .Some(.Null) => .None,
+        .Some(.Str { value }) => if value.is_empty() { .None } else { .Some(value.clone()) },
+        .Some(other) => {
+            let enc = other.encode()
+            if enc.is_empty() { .None } else { .Some(enc) }
+        },
+        .None => .None,
+    }
+}
+
+pub struct ErrorInfo {
+    pub reason: str,
+    pub original_message: str,
+    pub user_message: str,
+}
+
+pub fn enhance_kiro_error(j: std.json.Value, status: Option<u16>) -> ErrorInfo {
+    let original = json_get_str(j.clone(), "message") ?? "Unknown error"
+    let has_reason_key = json_get(j.clone(), "reason") is .Some(_)
+    let raw_reason = json_get_str(j, "reason")
+    let reason = raw_reason.clone() ?? "UNKNOWN"
+    if status is .Some(s) {
+        if is_suspension_error(s, .Some(original.clone()), raw_reason) {
+            return ErrorInfo {
+                reason: SUSPENSION_REASON,
+                user_message: "Account suspended by Kiro. This account is locked upstream and cannot serve requests until support restores it.",
+                original_message: original,
+            }
+        }
+    }
+    let user_msg = if reason == "CONTENT_LENGTH_EXCEEDS_THRESHOLD" || reason == "PROMPT_TOO_LONG" {
+        "Model context limit reached. Conversation size exceeds model capacity."
+    } else if reason == "MONTHLY_REQUEST_COUNT" {
+        "Monthly request limit exceeded. Account has reached its monthly quota."
+    } else if reason == "DAILY_REQUEST_COUNT" {
+        "Daily request limit exceeded. Account has reached its daily quota."
+    } else if reason == "CREDIT_CONSUMPTION_RATE_EXCEEDED" {
+        "Credit consumption rate exceeded. Please retry shortly."
+    } else if reason == "INSUFFICIENT_MODEL_CAPACITY" {
+        "Insufficient upstream model capacity. Please retry shortly."
+    } else if reason == "THINKING_SIGNATURE_INVALID" {
+        "Thinking block signature is invalid for this model or session."
+    } else if reason == "CONSENT_REQUIRED" || reason == "RECONSENT_REQUIRED" {
+        "Model consent is required for this account in Kiro."
+    } else if reason == "INVALID_MODEL_ID" {
+        "Invalid model ID or insufficient subscription level to use it."
+    } else if original == "Improperly formed request." && (reason == "UNKNOWN" || reason == "null") {
+        "Kiro API rejected the request. If problem persists, open issue with info and attached debug logs at:https://github.com/minpeter/kiro-lb/issues"
+    } else if has_reason_key && reason != "UNKNOWN" {
+        "$original (reason: $reason)"
+    } else {
+        original.clone()
+    }
+    ErrorInfo {
+        reason,
+        original_message: original,
+        user_message: user_msg,
+    }
+}
+
+/// Upstream-facing messages that must never reach a client: pool dumps and raw exception text.
+pub fn looks_leaky(msg: str) -> bool {
+    let m = to_ascii_lower(msg)
+    str_contains(m, "traceback")
+        || str_contains(m, "exception")
+        || str_contains(m, "error sending request")
+        || str_contains(m, "tcp connect")
+        || str_contains(m, "dns error")
+        || str_contains(m, "; ")
+        || str_contains(m, "already tried")
+}
+
+pub fn client_safe_message(status: u16) -> str {
+    if status == 502u16 {
+        "The upstream model service is unavailable. Please try again."
+    } else if status == 503u16 {
+        "No account is currently able to serve this request. Please try again shortly."
+    } else if status == 504u16 {
+        "The upstream model service timed out. Please try again."
+    } else {
+        "Internal server error."
+    }
+}

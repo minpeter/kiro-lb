@@ -1,0 +1,9 @@
+Package {
+    name: "kiro_core"
+    src: "src"
+    caps: [.Env, .Fs, .Clock]
+    deps: [
+        Dep { name: "kiro_crypto", allow_ffi: true }
+        Dep { name: "kiro_tiktoken", allow_ffi: true }
+    ]
+}

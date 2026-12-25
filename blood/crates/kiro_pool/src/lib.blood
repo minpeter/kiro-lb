@@ -1,0 +1,146 @@
+/// Persistence, settings, usage tracking, OpenSSL HTTP/1.1 upstream transport,
+/// authentication, model catalog, and account pool/load-balancer layer for kiro-lb.
+///
+/// Security boundary: ALL TLS connections use audited OpenSSL via `kiro_crypto.TlsConn`,
+/// and ALL hashing, HMAC, scrypt, CSPRNG, and constant-time comparisons use `kiro_crypto.*`.
+/// Never imports pre-alpha `std.crypto`, `pkg/tls`, or `pkg/jwt`.
+namespace kiro_pool
+
+/// Standard Base64 encoder with `=` padding (RFC 4648 §4), used for HTTP Proxy-Authorization.
+pub fn base64_encode_std(bytes: [u8]) -> str {
+    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let v: u32 = (bytes[i].to_u32() << 16u32)
+            | (bytes[i + 1u64].to_u32() << 8u32)
+            | bytes[i + 2u64].to_u32()
+        out.push_byte(table[((v >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 12u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 6u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[(v & 0x3fu32).to_u64()])
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let v: u32 = bytes[i].to_u32() << 16u32
+        out.push_byte(table[((v >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 12u32) & 0x3fu32).to_u64()])
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if rem == 2u64 {
+        let v: u32 = (bytes[i].to_u32() << 16u32) | (bytes[i + 1u64].to_u32() << 8u32)
+        out.push_byte(table[((v >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 12u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((v >> 6u32) & 0x3fu32).to_u64()])
+        out.push_byte('=')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Percent-encodes a query parameter component per RFC 3986 unreserved set.
+pub fn url_encode_component(s: str) -> str {
+    let digits = b"0123456789ABCDEF"
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let unreserved = kiro_core.is_ascii_alnum(b)
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits[(b >> 4u8).to_u64()])
+            out.push_byte(digits[(b & 0x0fu8).to_u64()])
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Formats a positive duration in seconds into a compact human-readable label (`45s`, `12m`, `3h`, `2d`).
+pub fn format_duration(seconds: f64) -> str {
+    if seconds < 60.0 {
+        "${seconds.to_i64()}s"
+    } else if seconds < 3600.0 {
+        "${(seconds / 60.0).to_i64()}m"
+    } else if seconds < 86400.0 {
+        "${(seconds / 3600.0).to_i64()}h"
+    } else {
+        "${(seconds / 86400.0).to_i64()}d"
+    }
+}
+
+/// Zero-pads an integer `n` to at least `width` ASCII digits.
+pub fn pad_digits(n: i64, width: u64) -> str {
+    let neg = n < 0i64
+    let abs_n: i64 = if neg { 0i64 - n } else { n }
+    let raw = "$abs_n"
+    if raw.len() >= width {
+        if neg { "-$raw" } else { raw }
+    } else {
+        let out = std.text.with_capacity(width + 1u64)
+        if neg { out.push("-") }
+        let pad = width - raw.len()
+        for _ in 0u64..pad {
+            out.push("0")
+        }
+        out.push(raw)
+        out
+    }
+}
+
+/// Converts a SQLite `SqlValue` into a `std.json.Value`.
+pub fn sql_value_to_json(v: kiro_sqlite.SqlValue) -> std.json.Value {
+    match v {
+        .Null => kiro_core.json_null(),
+        .Int(n) => kiro_core.json_i64(n),
+        .Real(f) => kiro_core.json_f64(f),
+        .Text(s) => kiro_core.json_str(s),
+        .Blob(b) => kiro_core.json_str(kiro_crypto.hex_encode(b.view_of())),
+    }
+}
+
+/// Converts a JSON value to plain string (unquoted for strings, compact JSON otherwise).
+pub fn json_value_to_plain(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        other => other.encode(),
+    }
+}
+
+/// Sorts a `Vec<str>` in ascending lexicographic order in place.
+pub fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = xs[i].clone()
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > cur {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = cur
+        i += 1u64
+    }
+}
+
+/// Deduplicates a sorted `Vec<str>` in place.
+pub fn dedup_sorted_strings(xs: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for s in xs {
+        if out.is_empty() || out[out.len() - 1u64] != s {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Checks if a `Vec<str>` contains `needle`.
+pub fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}

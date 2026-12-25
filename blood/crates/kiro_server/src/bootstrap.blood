@@ -1,0 +1,407 @@
+/// First-run `.env` bootstrap and `.env` loader matching `src/bootstrap.rs`.
+///
+/// Security & parity guarantees:
+/// - Embeds the exact repository `.env.example` template and writes `.env.example` if missing.
+/// - Creates `.env` atomically with mode `0600` (`O_WRONLY | O_CREAT | O_EXCL`) via
+///   `std.sys.Fs.open_mode_os(..., OpenHow.CreateNew, 384u32)` before writing any secret bytes
+///   (never world-readable `0644`).
+/// - Generates `PROXY_API_KEY` (32 random bytes, lowercase hex) and `DASHBOARD_PASSWORD`
+///   (32 random bytes, standard RFC 4648 Base64 with `+/=`) using OpenSSL CSPRNG (`kiro_crypto`).
+/// - Parses `.env` (`parse_dotenv` / `load_dotenv`) handling `#` comments, blank lines,
+///   optional `export `, single/double quotes, and unquoted inline `#` comments, producing a
+///   `std.sys.EnvPatch` that NEVER overwrites already-set process environment variables
+///   (exact `dotenvy::dotenv()` / `setenv(key, val, 0)` precedence via `std.sys.Env.Overlay`).
+/// - Never returns or logs raw secrets.
+namespace kiro_server
+
+pub const ENV_EXAMPLE: str = "# kiro-lb — bootstrap only. Accounts are added via the dashboard (device login).\n# Read from .env in the working directory (or a parent). Real environment\n# variables take precedence over this file.\n\n# Required: password for /v1 and /metrics (you invent this)\n# Generate: openssl rand -hex 32\nPROXY_API_KEY=\"replace-with-a-long-random-value\"\n\n# Required for the operations dashboard at /\n# Generate: openssl rand -base64 32\nDASHBOARD_PASSWORD=\"replace-with-a-unique-secret\"\n\n# Open the dashboard without a password. Only for a gateway reachable from this\n# machine alone (with Docker, publish 127.0.0.1:8000:8000). /v1 still needs a key.\n# DASHBOARD_AUTH=false\n\n# --- optional deploy ---\n# SERVER_HOST=\"0.0.0.0\"\n# SERVER_PORT=\"8000\"\n# Kiro clients speak HTTP/1.1. \"true\" uses HTTP/2 with keepalive pings instead,\n# which keeps idle connections open past Kiro's ~4-6 minute HTTP/1.1 timeout.\n# UPSTREAM_HTTP2=\"false\"\n# Directory holding dashboard.sqlite3. The schema is the same one kiro-lb uses,\n# so pointing both at one directory shares accounts, keys and history.\n# DASHBOARD_DATA_DIR=\"data\"\n# DASHBOARD_SECURE_COOKIE=\"true\"\n# Browser-facing TokenHub dashboard for diagnostic source chips (no API URL or credentials).\n# TOKENHUB_DASHBOARD_URL=\"https://tokenhub.example.com/\"\n# VPN_PROXY_URL=\"\"\n# LOG_LEVEL=\"INFO\"          # TRACE, DEBUG, INFO, WARNING, ERROR\n# RUST_LOG=\"\"               # overrides LOG_LEVEL with a tracing filter, e.g. \"kiro_lb=debug\"\n# DEBUG_MODE=off            # off, errors, all\n# DEBUG_DIR=\"debug_logs\"\n# DEBUG_CAPTURE_CONTENT=false\n# DEBUG_CAPTURE_SUCCESS=false\n# HANDOFF_SECRET=\"\"         # blue/green; also authorizes POST /_internal/accounts/register\n# METRICS_TOKEN=\"\"          # bearer token for /metrics; PROXY_API_KEY also works, dashboard keys do not\n# TRUSTED_PROXIES=\"127.0.0.1,::1\"  # peers whose X-Forwarded-For is believed (IPs or CIDRs)\n# KIRO_SLOT=\"\"              # blue/green only\n\n# Payload guard. Kiro's CONTENT_LENGTH_EXCEEDS_THRESHOLD tracks cl100k tokens\n# of the compact JSON. claude-opus-5: 800000 Hangul pass, 1000000 fail\n# (2026-08-23). The byte cap is a legacy ASCII-only bisect; set 0 to disable.\nKIRO_MAX_PAYLOAD_TOKENS=1000000\nKIRO_MAX_PAYLOAD_BYTES=0\nAUTO_TRIM_PAYLOAD=false\n\n# ==============================================================================\n# Streaming\n# ==============================================================================\n# Wait for the first upstream byte before cancelling and retrying the request.\n# Each retry restarts generation from scratch, so too low a value cancels slow\n# but legitimate turns.\nFIRST_TOKEN_TIMEOUT=45\nFIRST_TOKEN_MAX_RETRIES=2\n# Maximum silence between chunks once the stream has started.\n# STREAMING_READ_TIMEOUT=300\n\n# ==============================================================================\n# Endpoint Rotation\n# ==============================================================================\n# Values below apply on first run only. After that, edit them in the dashboard.\n#\n# Rotate to another endpoint when one fails with a 5xx or a transport error.\n# A 429 or a suspension 403 belongs to the account, so it never rotates.\nKIRO_ENDPOINT_ROTATION=true\n# Attempt order. Available: runtime, codewhisperer, amazonq\nKIRO_ENDPOINT_ORDER=amazonq,codewhisperer,runtime\n# Seconds a failing endpoint stays at the back of the queue. It is never removed.\nKIRO_ENDPOINT_COOLDOWN_SECONDS=30\n\n# ==============================================================================\n# Request shaping\n# ==============================================================================\n\n# Shorten Claude Code tool descriptions longer than SHORTEN_TOOL_THRESHOLD\n# characters to their first paragraph plus the lines naming a required\n# parameter. No tool is removed and no schema changes. Measured on a real\n# Claude Code request: 99.7 KB -> 62.7 KB. Time to first token grows ~7ms/KB.\n# Both are also toggled in the dashboard (\"Claude Code prompt\").\n# SHORTEN_CLAUDE_TOOLS=true\n# SHORTEN_TOOL_THRESHOLD=1200\n\n# Append a fixed note to Claude Code's Write, Edit, MultiEdit and NotebookEdit\n# descriptions: Kiro cuts long responses and a cut tool call is lost whole, so\n# the model writes large files in parts. Also toggled in the dashboard.\n# CLAUDE_WRITE_HINT=true\n\n# Tool descriptions above this are moved into the system prompt (Kiro rejects\n# very long ones). 0 disables, which Kiro will reject.\n# TOOL_DESCRIPTION_MAX_LENGTH=10000\n\n# Auto-inject a web_search tool (MCP emulation). Native Anthropic server-side\n# web_search works regardless.\n# WEB_SEARCH_ENABLED=false\n\n# ==============================================================================\n# Pool behaviour\n# ==============================================================================\n# Seconds before expiry to refresh a token. Range 60..1800.\n# TOKEN_REFRESH_THRESHOLD=960\n\n# Account ordering: weighted (default), sticky, most_credits, or session.\n# Set it in the dashboard. ACCOUNT_QUOTA_WEIGHTED_ROUTING=false forces sticky.\n#\n# \"session\" keeps each conversation on one account so Kiro's per-account prompt\n# cache stays warm (measured ~1.6s warm vs 2.4-6s cold to first byte). It falls\n# back to weighted when that account is unavailable.\n# SESSION_AFFINITY_TTL_SECONDS=7200\n# SESSION_AFFINITY_CAPACITY=10000\n\n# Free-tier routing. A request for any model a free-tier account's catalog\n# serves tries free-tier accounts first; the rest of the pool follows. A live\n# session pin still stays first, and an account with every concurrency slot\n# taken stays last.\n# An account is free when its upstream subscription type (or the tier it was\n# registered with) is listed below, case-insensitively.\n# FREE_TIER_SUBSCRIPTION_TYPES=\"Free,Q_DEVELOPER_STANDALONE_FREE\"\n\n# Circuit breaker and quarantines, in seconds.\n# ACCOUNT_RECOVERY_TIMEOUT=60\n# ACCOUNT_MAX_BACKOFF_MULTIPLIER=1440\n# ACCOUNT_PROBABILISTIC_RETRY_CHANCE=0.1\n# ACCOUNT_RATE_LIMIT_COOLDOWN=10\n# ACCOUNT_QUOTA_QUARANTINE=21600\n# ACCOUNT_QUOTA_RESET_MARGIN=300\n# ACCOUNT_QUOTA_QUARANTINE_MAX=2764800\n# ACCOUNT_SUSPENSION_QUARANTINE=86400\n# ACCOUNT_AUTH_DEAD_QUARANTINE=86400\n# ACCOUNT_UNKNOWN_QUOTA_WEIGHT=0.25\n# ACCOUNT_DEPLETED_QUOTA_WEIGHT=0.01\n# ACCOUNT_CACHE_TTL=43200\n\n# Accounts can be disabled in the dashboard without deleting them.\n\n# ==============================================================================\n# Background work and retention\n# ==============================================================================\n# STATE_SAVE_INTERVAL_SECONDS=10\n# USAGE_REFRESH_INTERVAL_SECONDS=900   # 0 disables the periodic usage poll\n# REQUEST_LOG_RETENTION_DAYS=7         # metadata only; text is never stored\n# RATE_OBSERVATION_RETENTION_DAYS=7\n# RATE_WINDOW_SECONDS=60\n# RATE_ESTIMATE_WINDOW_SECONDS=86400\n\n# ==============================================================================\n# Proxies\n# ==============================================================================\n# Single proxy for every request. For an ordered list with failover, use the\n# Proxies section in the dashboard instead.\n# VPN_PROXY_URL=\"socks5h://127.0.0.1:1080\"\n\n# ==============================================================================\n# Concurrency\n# ==============================================================================\n# Caps on generation requests in flight, set in the dashboard. 0 means no cap.\n# A request that waits longer than the queue timeout fails with 503.\n"
+
+/// RFC 4648 §4 standard Base64 encoder (`+`, `/`, `=` padding), matching Rust
+/// `base64::engine::general_purpose::STANDARD`.
+pub fn standard_base64_encode(bytes: [u8]) -> str {
+    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1: u32 = if has1 { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if has2 { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(table[((triple >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(table[((triple >> 12u32) & 0x3fu32).to_u64()])
+        if has1 {
+            out.push_byte(table[((triple >> 6u32) & 0x3fu32).to_u64()])
+        } else {
+            out.push_byte('=')
+        }
+        if has2 {
+            out.push_byte(table[(triple & 0x3fu32).to_u64()])
+        } else {
+            out.push_byte('=')
+        }
+        i += 3u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Renders `.env` from `ENV_EXAMPLE` by replacing the `PROXY_API_KEY=` and
+/// `DASHBOARD_PASSWORD=` lines, matching `src/bootstrap.rs:render_default`.
+pub fn render_default_env(api_key: str, password: str) -> str {
+    let out = std.text.with_capacity(ENV_EXAMPLE.len() + 128u64)
+    let i: u64 = 0u64
+    let n = ENV_EXAMPLE.len()
+    while i < n {
+        let line_start = i
+        while i < n && ENV_EXAMPLE.byte(i) != '\n' {
+            i += 1u64
+        }
+        let line = ENV_EXAMPLE[line_start..i].clone()
+        if i < n && ENV_EXAMPLE.byte(i) == '\n' {
+            i += 1u64
+        }
+        if kiro_core.strip_prefix(line, "PROXY_API_KEY=") is .Some(_) {
+            out.push("PROXY_API_KEY=\"$api_key\"\n")
+        } else if kiro_core.strip_prefix(line, "DASHBOARD_PASSWORD=") is .Some(_) {
+            out.push("DASHBOARD_PASSWORD=\"$password\"\n")
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn str_to_bytes_vec(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn is_dotenv_key_valid(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        if b == 0u8 || b == '=' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_dotenv_double_quoted(raw: str) -> str {
+    // `raw` starts right after the opening `"`.
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '"' {
+            break
+        }
+        if b == '\\' && i + 1u64 < n {
+            let nxt = raw.byte(i + 1u64)
+            if nxt == 'n' {
+                out.push_byte('\n')
+            } else if nxt == 'r' {
+                out.push_byte('\r')
+            } else if nxt == 't' {
+                out.push_byte('\t')
+            } else if nxt == '"' {
+                out.push_byte('"')
+            } else if nxt == '\\' {
+                out.push_byte('\\')
+            } else if nxt == '$' {
+                out.push_byte('$')
+            } else {
+                out.push_byte('\\')
+                out.push_byte(nxt)
+            }
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn parse_dotenv_single_quoted(raw: str) -> str {
+    // `raw` starts right after the opening `'`.
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n && raw.byte(i) != '\'' {
+        i += 1u64
+    }
+    raw[0u64..i].clone()
+}
+
+priv fn parse_dotenv_unquoted(raw: str) -> str {
+    // Strip inline `# ...` comment preceded by ASCII whitespace (` ` or `\t`).
+    let i: u64 = 0u64
+    let n = raw.len()
+    let end = n
+    while i < n {
+        if raw.byte(i) == '#' {
+            if i == 0u64 || raw.byte(i - 1u64) == ' ' || raw.byte(i - 1u64) == '\t' {
+                end = i
+                break
+            }
+        }
+        i += 1u64
+    }
+    kiro_core.str_trim(raw[0u64..end].clone())
+}
+
+/// Parses `.env` file contents into `(key, value)` pairs in file order.
+/// Supports blank lines, `#` comments, optional `export ` prefix, single/double quotes,
+/// double-quoted escapes (`\n`, `\r`, `\t`, `\"`, `\\`), and unquoted inline `#` comments.
+pub fn parse_dotenv(text: str) -> Vec<(str, str)> {
+    let pairs = Vec.new<(str, str)>()
+    let i: u64 = 0u64
+    let n = text.len()
+    while i < n {
+        let start = i
+        while i < n && text.byte(i) != '\n' {
+            i += 1u64
+        }
+        let end = if i > start && text.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+        if i < n && text.byte(i) == '\n' {
+            i += 1u64
+        }
+        let trimmed = kiro_core.str_trim(text[start..end].clone())
+        if trimmed.is_empty() || trimmed.byte(0u64) == '#' {
+            continue
+        }
+        let body = if kiro_core.strip_prefix(trimmed, "export ") is .Some(rest) {
+            kiro_core.str_trim(rest)
+        } else if kiro_core.strip_prefix(trimmed, "export\t") is .Some(rest) {
+            kiro_core.str_trim(rest)
+        } else {
+            trimmed
+        }
+        let (raw_key, raw_val) = match kiro_core.str_split_once_byte(body, '=') {
+            .Some(pair) => pair,
+            .None => continue,
+        }
+        let key = kiro_core.str_trim(raw_key)
+        if !is_dotenv_key_valid(key) {
+            continue
+        }
+        let lead = kiro_core.str_trim(raw_val.clone())
+        let val: str = if !lead.is_empty() && lead.byte(0u64) == '"' {
+            parse_dotenv_double_quoted(lead[1u64..lead.len()].clone())
+        } else if !lead.is_empty() && lead.byte(0u64) == '\'' {
+            parse_dotenv_single_quoted(lead[1u64..lead.len()].clone())
+        } else {
+            parse_dotenv_unquoted(raw_val)
+        }
+        pairs.push((key, val))
+    }
+    pairs
+}
+
+/// Locates `.env` in the current working directory or up to 8 parent directories
+/// (matching `dotenvy::dotenv()` directory walk).
+pub fn find_dotenv_path() -> Option<str> needs { std.sys.Fs } {
+    let prefix = ""
+    let depth: u64 = 0u64
+    while depth <= 8u64 {
+        let candidate = "${prefix}.env"
+        let exists = try { std.sys.Fs.exists(candidate.clone())? } catch { _ => false }
+        if exists {
+            return .Some(candidate)
+        }
+        prefix = "../$prefix"
+        depth += 1u64
+    }
+    .None
+}
+
+priv fn str_has_byte(s: str, target: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target { return true }
+    }
+    false
+}
+
+/// Loads `.env` from `path` into a `std.sys.EnvPatch` without overwriting any variable
+/// already present in the enclosing `std.sys.Env` (exact `setenv(key, val, 0)` precedence).
+pub fn load_dotenv_from_path(path: str) -> Result<std.sys.EnvPatch, str> needs { std.sys.Env, std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to read $path ($kind)"),
+        std.Malformed { .. } => return .Err("failed to read $path (invalid UTF-8)"),
+    }
+    let pairs = parse_dotenv(text)
+    let patch = std.sys.EnvPatch.new()
+    let seen = std.Map.new<str, bool>()
+    for pair in pairs {
+        let k = pair.0
+        let v = pair.1
+        if k.is_empty() || str_has_byte(k.clone(), '=') || str_has_byte(k.clone(), 0u8) || str_has_byte(v.clone(), 0u8) {
+            continue
+        }
+        // Never overwrite already-set process environment variables or an earlier `.env` entry.
+        if std.sys.Env.var(k.clone()) is .Some(_) {
+            continue
+        }
+        if seen.index_of_opt(k.clone()) is .Some(_) {
+            continue
+        }
+        seen.insert(k.clone(), true)
+        let next_patch: Option<std.sys.EnvPatch> = try {
+            .Some(std.sys.EnvPatch.set(move patch, k, v)?)
+        } catch {
+            _ => .None,
+        }
+        patch = match move next_patch {
+            .Some(p) => move p,
+            .None => std.sys.EnvPatch.new(),
+        }
+    }
+    .Ok(move patch)
+}
+
+/// Loads the nearest `.env` file (cwd or parent) into a non-overwriting `std.sys.EnvPatch`.
+/// Returns an empty `EnvPatch` when no `.env` file exists.
+pub fn load_dotenv() -> std.sys.EnvPatch needs { std.sys.Env, std.sys.Fs } {
+    match find_dotenv_path() {
+        .Some(path) => match load_dotenv_from_path(path) {
+            .Ok(p) => move p,
+            .Err(_) => std.sys.EnvPatch.new(),
+        },
+        .None => std.sys.EnvPatch.new(),
+    }
+}
+
+priv fn configured_by_env() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("PROXY_API_KEY") is .Some(v) && !kiro_core.str_trim(v).is_empty() {
+        return true
+    }
+    if std.sys.Env.var("INFERX_CONTROL_TOKEN") is .Some(v) && !kiro_core.str_trim(v).is_empty() {
+        return true
+    }
+    false
+}
+
+/// Atomically creates `path` with `O_WRONLY | O_CREAT | O_EXCL` and permission mode `mode`
+/// (e.g. `384u32` = `0o600`), then writes `bytes` and closes the descriptor.
+/// Never leaves a newly created secret file world-readable (`0644`).
+priv fn write_file_create_new_mode(path: str, bytes: [u8], mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), std.sys.OpenHow.CreateNew, mode)?)
+    } catch {
+        e => .Err("failed to create $path (${e.kind})"),
+    }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(msg) => return .Err(msg),
+    }
+    let write_res: Result<(), str> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        .Ok(())
+    } catch {
+        e => .Err("failed to write $path (${e.kind})"),
+    }
+    if write_res is .Err(msg) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(msg)
+    }
+    let close_res: Result<(), str> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err("failed to close $path (${e.kind})"),
+    }
+    close_res
+}
+
+/// Ensures `.env` and `.env.example` exist when no credentials are configured yet.
+/// Never overwrites an existing `.env`. Creates `.env` atomically with mode `0600`.
+/// Returns `.Ok(true)` if a new `.env` was created, `.Ok(false)` if skipped, or `.Err(msg)` on I/O error.
+/// Never returns or prints raw secrets.
+pub fn ensure_env() -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, kiro_crypto.Native } {
+    let has_dotenv = find_dotenv_path().is_some()
+    if has_dotenv || configured_by_env() {
+        return .Ok(false)
+    }
+    let has_example = try { std.sys.Fs.exists(".env.example")? } catch { _ => false }
+    if !has_example {
+        let ex_bytes = str_to_bytes_vec(ENV_EXAMPLE)
+        let _ = write_file_create_new_mode(".env.example", ex_bytes.view_of(), 420u32)
+    }
+    let api_bytes = try {
+        kiro_crypto.random_bytes(32u64)?
+    } catch {
+        e => return .Err("failed to generate PROXY_API_KEY: ${e.message}"),
+    }
+    let api_key = kiro_crypto.hex_encode(api_bytes.view_of())
+    let pw_bytes = try {
+        kiro_crypto.random_bytes(32u64)?
+    } catch {
+        e => return .Err("failed to generate DASHBOARD_PASSWORD: ${e.message}"),
+    }
+    let password = standard_base64_encode(pw_bytes.view_of())
+    let content = render_default_env(api_key, password)
+    let raw = str_to_bytes_vec(content)
+    // 384u32 == 0o600 (owner read/write only, never 0644).
+    if write_file_create_new_mode(".env", raw.view_of(), 384u32) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(true)
+}
+
+/// Bootstraps `.env` / `.env.example` on first run and loads `.env` into a `std.sys.EnvPatch`
+/// suitable for `provide { std.sys.Env.Overlay(move patch) } { ... }`.
+/// Loads `.env` BOTH when `.env` already exists AND immediately after generating a fresh `.env`.
+pub fn bootstrap_and_load_dotenv() -> Result<(bool, std.sys.EnvPatch), str> needs { std.sys.Env, std.sys.Fs, kiro_crypto.Native } {
+    let created = match ensure_env() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let patch = load_dotenv()
+    .Ok((created, move patch))
+}
+
+test "bootstrap_base64_and_render_default_env" {
+    let empty: Vec<u8> = []
+    assert(standard_base64_encode(empty.view_of()) == "")
+    let b1: Vec<u8> = [0xfbu8, 0xffu8, 0xfeu8]
+    // Standard base64 uses '+' and '/', NOT '-' and '_'.
+    assert(standard_base64_encode(b1.view_of()) == "+//+")
+    let b2: Vec<u8> = [0x66u8, 0x6fu8, 0x6fu8, 0x62u8]
+    assert(standard_base64_encode(b2.view_of()) == "Zm9vYg==")
+
+    let sample_key = "placeholder-key-01"
+    let sample_val = "placeholder-val-02"
+    let rendered = render_default_env(sample_key.clone(), sample_val.clone())
+    let parsed = parse_dotenv(rendered.clone())
+    let saw_key = false
+    let saw_pass = false
+    for pair in parsed {
+        if pair.0 == "PROXY_API_KEY" && pair.1 == sample_key { saw_key = true }
+        if pair.0 == "DASHBOARD_PASSWORD" && pair.1 == sample_val { saw_pass = true }
+    }
+    assert(saw_key)
+    assert(saw_pass)
+    assert(!kiro_core.str_contains(rendered, "replace-with-a-long-random-value"))
+    assert(!kiro_core.str_contains(rendered, "replace-with-a-unique-secret"))
+    assert(kiro_core.str_contains(rendered, "KIRO_MAX_PAYLOAD_TOKENS=1000000"))
+}
+
+test "bootstrap_parse_dotenv_rules" {
+    let sample = "# comment\n\nexport SAMPLE_KEY=\"abc\\ndef\"\nSINGLE='keep # literal'\nUNQUOTED=hello world # trailing comment\nNOHASH=foo#bar\n  PLAIN=42  \n"
+    let pairs = parse_dotenv(sample)
+    assert(pairs.len() == 5u64)
+    assert(pairs[0u64].0 == "SAMPLE_KEY" && pairs[0u64].1 == "abc\ndef")
+    assert(pairs[1u64].0 == "SINGLE" && pairs[1u64].1 == "keep # literal")
+    assert(pairs[2u64].0 == "UNQUOTED" && pairs[2u64].1 == "hello world")
+    assert(pairs[3u64].0 == "NOHASH" && pairs[3u64].1 == "foo#bar")
+    assert(pairs[4u64].0 == "PLAIN" && pairs[4u64].1 == "42")
+}
