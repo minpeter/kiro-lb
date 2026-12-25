@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.20](https://github.com/minpeter/kiro-lb/compare/v0.2.19...v0.2.20) - 2026-12-22
+
+### Added
+
+- *(tool-schema)* add four-layer schema compiler, diagnostics, and streaming tool-call hardening ([#142](https://github.com/minpeter/kiro-lb/pull/142))
+
+### Fixed
+
+- *(tool-schema,parser)* harden tool-name prompt escaping, valid schema passthrough, UTF-8 date-time, parser framing, and Layer-4 checks ([#144](https://github.com/minpeter/kiro-lb/pull/144))
+
 ## [0.2.19](https://github.com/minpeter/kiro-lb/compare/v0.2.18...v0.2.19) - 2026-12-19
 
 ### Fixed
