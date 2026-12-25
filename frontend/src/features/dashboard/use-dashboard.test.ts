@@ -20,6 +20,7 @@ interface Harness {
   latestLoading?: boolean;
   latestAuth?: boolean;
   latestMutating?: boolean;
+  latestError?: string;
   latestConnectionError?: string | null;
   latestActionError?: string | null;
   latestLogsLoading?: boolean;
@@ -55,6 +56,7 @@ const harness = vi.hoisted((): Harness => ({
   latestLoading: undefined,
   latestAuth: undefined,
   latestMutating: undefined,
+  latestError: undefined,
   latestConnectionError: undefined,
   latestActionError: undefined,
   timers: [],
@@ -93,6 +95,7 @@ const STATE_IS_LOADING = 11;
 const STATE_IS_AUTHENTICATED = 13;
 const STATE_IS_MUTATING = 14;
 const STATE_IS_LOGS_LOADING = 12;
+const STATE_ERROR = 15;
 // New states are appended at the end of the hook precisely so the indices
 // above stay put.
 const STATE_CONNECTION_ERROR = 16;
@@ -119,6 +122,7 @@ vi.mock("react", () => {
       if (index === STATE_IS_LOADING) harness.latestLoading = value as boolean;
       if (index === STATE_IS_AUTHENTICATED) harness.latestAuth = value as boolean;
       if (index === STATE_IS_MUTATING) harness.latestMutating = value as boolean;
+      if (index === STATE_ERROR) harness.latestError = value as string;
       if (index === STATE_CONNECTION_ERROR) harness.latestConnectionError = value as string | null;
       if (index === STATE_ACTION_ERROR) harness.latestActionError = value as string | null;
       if (index === STATE_IS_LOGS_LOADING) harness.latestLogsLoading = value as boolean;
@@ -207,6 +211,7 @@ describe("useDashboard", () => {
     harness.latestLoading = undefined;
     harness.latestAuth = undefined;
     harness.latestMutating = undefined;
+    harness.latestError = undefined;
     harness.latestConnectionError = undefined;
     harness.latestActionError = undefined;
     harness.latestCheckingUpdates = undefined;
@@ -469,6 +474,23 @@ describe("useDashboard", () => {
     expect({ deAuthed: harness.latestAuth, overviewCleared: harness.latestOverview }).toEqual({
       deAuthed: false,
       overviewCleared: undefined,
+    });
+  });
+
+  it("suppresses non-exact 401 session probe messages silently as signed-out state", async () => {
+    mockHealthyLoad();
+    const dashboard = useDashboard();
+    harness.api.overview.mockRejectedValue(new DashboardApiError("Request failed", 401));
+    await awaitCompletion(dashboard.reload(), 1_000);
+
+    expect({
+      deAuthed: harness.latestAuth,
+      error: harness.latestError,
+      connectionError: harness.latestConnectionError,
+    }).toEqual({
+      deAuthed: false,
+      error: "",
+      connectionError: null,
     });
   });
 

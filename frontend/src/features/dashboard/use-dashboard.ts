@@ -70,7 +70,16 @@ export type DashboardState = {
   setLogOrder: (order: RequestLogOrder) => void;
 };
 
-export function useDashboard(): DashboardState {
+export type DashboardInitialQuery = {
+  rateWindow?: RateWindowSeconds;
+  logModel?: string;
+  logOrder?: RequestLogOrder;
+};
+
+export function useDashboard(initial: DashboardInitialQuery = {}): DashboardState {
+  const initialRateWindow = initial.rateWindow ?? 900;
+  const initialLogModel = initial.logModel ?? "";
+  const initialLogOrder = initial.logOrder ?? "newest";
   const [overview, setOverview] = useState<Overview>();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
@@ -91,13 +100,13 @@ export function useDashboard(): DashboardState {
   // useState calls by index, so new state must never shift existing indices.
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [logModel, setLogModel] = useState("");
-  const [logOrder, setLogOrder] = useState<RequestLogOrder>("newest");
+  const [logModel, setLogModel] = useState(initialLogModel);
+  const [logOrder, setLogOrder] = useState<RequestLogOrder>(initialLogOrder);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [isRequestingInstall, setIsRequestingInstall] = useState(false);
-  const [rateWindow, setRateWindowState] = useState<RateWindowSeconds>(900);
-  const rateWindowRef = useRef<RateWindowSeconds>(900);
+  const [rateWindow, setRateWindowState] = useState<RateWindowSeconds>(initialRateWindow);
+  const rateWindowRef = useRef<RateWindowSeconds>(initialRateWindow);
   const installingRef = useRef(false);
   const checkingUpdatesRef = useRef(false);
   // The server stamps the document before any API request can observe a restart.
@@ -120,8 +129,8 @@ export function useDashboard(): DashboardState {
   const logQueryRef = useRef({
     limit: DEFAULT_PAGE_SIZE,
     offset: 0,
-    model: "",
-    order: "newest" as RequestLogOrder,
+    model: initialLogModel,
+    order: initialLogOrder,
   });
   logQueryRef.current = { limit, offset, model: logModel, order: logOrder };
   // In-flight counter for runAction so overlapping mutations cannot prematurely
@@ -150,8 +159,8 @@ export function useDashboard(): DashboardState {
     setKeyUsage({});
     setAccountTokenUsage({});
     setConnectionError(null);
-    // A missing session is the expected state before sign-in, not an error.
-    setError(message === AUTH_REQUIRED ? "" : message);
+    // A missing or expired session is the expected signed-out state, not an error.
+    setError("");
   }, []);
 
   const noteSuccess = useCallback(() => {
