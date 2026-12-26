@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.21](https://github.com/minpeter/kiro-lb/compare/v0.2.20...v0.2.21) - 2026-12-26
+
+### Fixed
+
+- *(frontend)* Storybook v11 dark canvas, silent 401 probe, and nuqs URL state ([#146](https://github.com/minpeter/kiro-lb/pull/146))
+
 ## [0.2.20](https://github.com/minpeter/kiro-lb/compare/v0.2.19...v0.2.20) - 2026-12-22
 
 ### Added
