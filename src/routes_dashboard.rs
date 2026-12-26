@@ -1048,142 +1048,6 @@ fn build_entry(payload: &serde_json::Map<String, Value>) -> Result<Value, String
     Ok(entry)
 }
 
-#[cfg(test)]
-mod region_tests {
-    use super::*;
-
-    #[test]
-    fn account_registration_rejects_outer_and_embedded_invalid_regions() {
-        for payload in [
-            json!({
-                "type": "refresh_token",
-                "refreshToken": "a-refresh-token-long-enough",
-                "apiRegion": "us-east-1/path"
-            }),
-            json!({
-                "type": "refresh_token",
-                "refreshToken": "a-refresh-token-long-enough",
-                "profileArn": false
-            }),
-            json!({
-                "type": "refresh_token",
-                "refreshToken": "a-refresh-token-long-enough",
-                "region": 7
-            }),
-            json!({
-                "type": "internal",
-                "id": "account",
-                "credential": {
-                    "refreshToken": "a-refresh-token-long-enough",
-                    "region": "US-EAST-1"
-                }
-            }),
-            json!({
-                "type": "internal",
-                "id": "account",
-                "credential": {
-                    "refreshToken": "a-refresh-token-long-enough",
-                    "region": 7
-                }
-            }),
-            json!({
-                "type": "internal",
-                "id": "account",
-                "credential": {
-                    "refreshToken": "a-refresh-token-long-enough",
-                    "profileArn": false
-                }
-            }),
-            json!({
-                "type": "internal",
-                "id": "account",
-                "credential": {
-                    "refreshToken": "a-refresh-token-long-enough",
-                    "profileArn": "arn:aws:codewhisperer:us-east-1.example.com:123456789012:profile/test"
-                }
-            }),
-        ] {
-            assert!(build_entry(payload.as_object().unwrap()).is_err());
-        }
-    }
-
-    #[test]
-    fn account_registration_preserves_distinct_auth_and_api_regions() {
-        let payload = json!({
-            "type": "refresh_token",
-            "refreshToken": "a-refresh-token-long-enough",
-            "region": "us-gov-west-1",
-            "apiRegion": "us-iso-east-1"
-        });
-
-        let entry = build_entry(payload.as_object().unwrap()).unwrap();
-
-        assert_eq!(entry["region"], "us-gov-west-1");
-        assert_eq!(entry["api_region"], "us-iso-east-1");
-    }
-
-    #[test]
-    fn account_registration_treats_optional_nulls_as_absent() {
-        let payload = json!({
-            "type": "internal",
-            "id": "account",
-            "profileArn": null,
-            "region": null,
-            "apiRegion": null,
-            "credential": {
-                "refreshToken": "a-refresh-token-long-enough",
-                "profileArn": null,
-                "region": null
-            }
-        });
-
-        let entry = build_entry(payload.as_object().unwrap()).unwrap();
-
-        assert!(entry.get("profile_arn").is_none());
-        assert!(entry.get("region").is_none());
-        assert!(entry.get("api_region").is_none());
-    }
-
-    fn with_tier(tier: Value) -> serde_json::Map<String, Value> {
-        let mut payload = json!({
-            "type": "internal",
-            "id": "account",
-            "credential": {"refreshToken": "a-refresh-token-long-enough"}
-        });
-        payload["tier"] = tier;
-        payload.as_object().unwrap().clone()
-    }
-
-    #[test]
-    fn account_registration_accepts_a_short_tier_token() {
-        let entry = build_entry(&with_tier(json!(" free "))).unwrap();
-        assert_eq!(entry["tier"], "free");
-        let entry = build_entry(&with_tier(json!("x".repeat(32)))).unwrap();
-        assert_eq!(entry["tier"], "x".repeat(32));
-        let entry = build_entry(&with_tier(Value::Null)).unwrap();
-        assert!(entry.get("tier").is_none());
-    }
-
-    #[test]
-    fn account_registration_rejects_an_invalid_tier() {
-        for tier in [
-            json!(""),
-            json!("   "),
-            json!("x".repeat(33)),
-            json!("free\nadmin"),
-            json!("fr\u{7f}ee"),
-            json!(1),
-            json!(true),
-            json!(["free"]),
-        ] {
-            assert!(
-                build_entry(&with_tier(tier.clone())).is_err(),
-                "accepted {tier}"
-            );
-        }
-    }
-}
-
 pub async fn register_account(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -2187,4 +2051,140 @@ pub async fn handoff_ready(State(state): State<Shared>, headers: HeaderMap) -> R
         return detail(503, "slot is active but no account has initialized yet");
     }
     json_response(200, json!({"ready": true, "state": "active"}))
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    #[test]
+    fn account_registration_rejects_outer_and_embedded_invalid_regions() {
+        for payload in [
+            json!({
+                "type": "refresh_token",
+                "refreshToken": "a-refresh-token-long-enough",
+                "apiRegion": "us-east-1/path"
+            }),
+            json!({
+                "type": "refresh_token",
+                "refreshToken": "a-refresh-token-long-enough",
+                "profileArn": false
+            }),
+            json!({
+                "type": "refresh_token",
+                "refreshToken": "a-refresh-token-long-enough",
+                "region": 7
+            }),
+            json!({
+                "type": "internal",
+                "id": "account",
+                "credential": {
+                    "refreshToken": "a-refresh-token-long-enough",
+                    "region": "US-EAST-1"
+                }
+            }),
+            json!({
+                "type": "internal",
+                "id": "account",
+                "credential": {
+                    "refreshToken": "a-refresh-token-long-enough",
+                    "region": 7
+                }
+            }),
+            json!({
+                "type": "internal",
+                "id": "account",
+                "credential": {
+                    "refreshToken": "a-refresh-token-long-enough",
+                    "profileArn": false
+                }
+            }),
+            json!({
+                "type": "internal",
+                "id": "account",
+                "credential": {
+                    "refreshToken": "a-refresh-token-long-enough",
+                    "profileArn": "arn:aws:codewhisperer:us-east-1.example.com:123456789012:profile/test"
+                }
+            }),
+        ] {
+            assert!(build_entry(payload.as_object().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn account_registration_preserves_distinct_auth_and_api_regions() {
+        let payload = json!({
+            "type": "refresh_token",
+            "refreshToken": "a-refresh-token-long-enough",
+            "region": "us-gov-west-1",
+            "apiRegion": "us-iso-east-1"
+        });
+
+        let entry = build_entry(payload.as_object().unwrap()).unwrap();
+
+        assert_eq!(entry["region"], "us-gov-west-1");
+        assert_eq!(entry["api_region"], "us-iso-east-1");
+    }
+
+    #[test]
+    fn account_registration_treats_optional_nulls_as_absent() {
+        let payload = json!({
+            "type": "internal",
+            "id": "account",
+            "profileArn": null,
+            "region": null,
+            "apiRegion": null,
+            "credential": {
+                "refreshToken": "a-refresh-token-long-enough",
+                "profileArn": null,
+                "region": null
+            }
+        });
+
+        let entry = build_entry(payload.as_object().unwrap()).unwrap();
+
+        assert!(entry.get("profile_arn").is_none());
+        assert!(entry.get("region").is_none());
+        assert!(entry.get("api_region").is_none());
+    }
+
+    fn with_tier(tier: Value) -> serde_json::Map<String, Value> {
+        let mut payload = json!({
+            "type": "internal",
+            "id": "account",
+            "credential": {"refreshToken": "a-refresh-token-long-enough"}
+        });
+        payload["tier"] = tier;
+        payload.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn account_registration_accepts_a_short_tier_token() {
+        let entry = build_entry(&with_tier(json!(" free "))).unwrap();
+        assert_eq!(entry["tier"], "free");
+        let entry = build_entry(&with_tier(json!("x".repeat(32)))).unwrap();
+        assert_eq!(entry["tier"], "x".repeat(32));
+        let entry = build_entry(&with_tier(Value::Null)).unwrap();
+        assert!(entry.get("tier").is_none());
+    }
+
+    #[test]
+    fn account_registration_rejects_an_invalid_tier() {
+        for tier in [
+            json!(""),
+            json!("   "),
+            json!("x".repeat(33)),
+            json!("free\nadmin"),
+            json!("fr\u{7f}ee"),
+            json!(1),
+            json!(true),
+            json!(["free"]),
+        ] {
+            assert!(
+                build_entry(&with_tier(tier.clone())).is_err(),
+                "accepted {tier}"
+            );
+        }
+    }
 }
