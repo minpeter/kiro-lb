@@ -318,7 +318,7 @@ impl AwsEventStreamParser {
                         if let Some(inner_end) = inner_end {
                             let json_str = &buffer[earliest_pos..=inner_end];
                             pos = inner_end + 1;
-                            match sonic_rs::from_str::<Value>(json_str) {
+                            match serde_json::from_str::<Value>(json_str) {
                                 Ok(data) => self.dispatch_parsed(data, kind, &mut events),
                                 Err(_) => tracing::warn!(
                                     "Failed to parse JSON: {}",
@@ -338,7 +338,7 @@ impl AwsEventStreamParser {
                 break;
             };
             let mut json_str = &buffer[earliest_pos..=end];
-            let mut parsed = sonic_rs::from_str::<Value>(json_str);
+            let mut parsed = serde_json::from_str::<Value>(json_str);
             if parsed.is_err() {
                 if let Some(inner) = fallback_pos {
                     let (inner_end, inner_resume, inner_d, inner_s) =
@@ -351,7 +351,7 @@ impl AwsEventStreamParser {
                     earliest_pos = inner;
                     end = inner_end;
                     json_str = &buffer[earliest_pos..=end];
-                    parsed = sonic_rs::from_str::<Value>(json_str);
+                    parsed = serde_json::from_str::<Value>(json_str);
                 }
             }
             pos = end + 1;

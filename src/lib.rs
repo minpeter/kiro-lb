@@ -3,6 +3,7 @@
 pub mod app;
 pub mod auth;
 pub mod bootstrap;
+pub mod bpe;
 pub mod browser_login;
 pub mod client_setup;
 pub mod config;

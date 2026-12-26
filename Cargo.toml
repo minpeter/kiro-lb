@@ -19,13 +19,12 @@ webpki-roots = "1"
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "=1.0.151", features = ["preserve_order"] }
-sonic-rs = "=0.5.5"
 mimalloc = { version = "0.1", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytes = "1"
 async-stream = "0.3"
-tiktoken-rs = "=0.12.1"
+ruzstd = "=0.9.1"
 scrypt = { version = "=0.11.0", default-features = false }
 hmac = "=0.12.1"
 sha2 = "=0.10.9"
@@ -37,11 +36,9 @@ parking_lot = "=0.12.5"
 regex = "=1.13.1"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
-include_dir = "=0.7.4"
 mime_guess = "=2.0.5"
 dotenvy = "0.15"
 unicode-general-category = "1"
-hostname = "0.4"
 semver = "1"
 self-replace = "=1.5.0"
 tempfile = "3"
@@ -55,6 +52,7 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 libc = "0.2"
 
 [build-dependencies]
+flate2 = "1"
 winresource = "=0.1.23"
 
 [dev-dependencies]
