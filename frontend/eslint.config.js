@@ -6,7 +6,7 @@ import reactRefresh from "eslint-plugin-react-refresh";
 import tseslint from "typescript-eslint";
 
 export default defineConfig([
-  globalIgnores(["dist", "coverage"]),
+  globalIgnores(["dist", "coverage", "storybook-static"]),
   {
     files: ["**/*.{ts,tsx}"],
     extends: [
@@ -36,7 +36,12 @@ export default defineConfig([
     // Vendored component packs (shadcn primitives, the dither-kit chart engine):
     // their context modules export hooks beside components by design, and the
     // registry is the upstream, so the rule is off for them as it is for ui/.
-    files: ["src/components/ui/**/*.{ts,tsx}", "src/components/dither-kit/**/*.{ts,tsx}"],
+    files: [
+      "src/components/ui/**/*.{ts,tsx}",
+      "src/components/dither-kit/**/*.{ts,tsx}",
+      "src/**/*.stories.{ts,tsx}",
+      ".storybook/**/*.{ts,tsx}",
+    ],
     rules: {
       "react-refresh/only-export-components": "off",
     },

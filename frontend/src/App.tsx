@@ -12,7 +12,7 @@ import {
   TriangleAlert,
   Users,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { dashboardApi } from "@/features/dashboard/api";
@@ -20,8 +20,9 @@ import { exactTokens, formatTokens, summarizeUsage } from "@/features/dashboard/
 import { creditTotals } from "@/features/dashboard/credit-totals";
 import { deriveOverviewKpis } from "@/features/dashboard/overview-kpis";
 import type { KeyLimitsPatch } from "@/features/dashboard/types";
-import { useDashboard } from "@/features/dashboard/use-dashboard";
-import { useTabHash } from "@/features/dashboard/use-tab-hash";
+import { useDashboard, type RateWindowSeconds } from "@/features/dashboard/use-dashboard";
+import { useDashboardUrlFilters, useTabHash } from "@/features/dashboard/use-tab-hash";
+import type { RequestLogOrder } from "@/features/dashboard/types";
 import { AccountsPanel } from "@/features/dashboard/components/accounts-panel";
 import { ApiKeysPanel } from "@/features/dashboard/components/api-keys-panel";
 import { InfoPanel } from "@/features/dashboard/components/info-panel";
@@ -48,10 +49,76 @@ const USAGE_REFRESH_MS = 5 * 60 * 1000;
 const formatCreditTotal = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 1 });
 
 export default function App() {
-  const dashboard = useDashboard();
+  const urlFilters = useDashboardUrlFilters();
+  const dashboard = useDashboard({
+    rateWindow: urlFilters.rateWindow,
+    logModel: urlFilters.logModel,
+    logOrder: urlFilters.logOrder,
+  });
   const { t } = usePreferences();
   const credits = useMemo(() => creditTotals(dashboard.accounts), [dashboard.accounts]);
   const [tab, selectTab] = useTabHash();
+  const { setRateWindow: setDashboardRateWindow, setLogModel: setDashboardLogModel, setLogOrder: setDashboardLogOrder } = dashboard;
+  const { setRateWindowQuery, setModelQuery, setOrderQuery } = urlFilters;
+
+  const handleRateWindowChange = useCallback(
+    (seconds: RateWindowSeconds) => {
+      setRateWindowQuery(seconds);
+      setDashboardRateWindow(seconds);
+    },
+    [setDashboardRateWindow, setRateWindowQuery],
+  );
+  const handleLogModelChange = useCallback(
+    (model: string) => {
+      setModelQuery(model);
+      setDashboardLogModel(model);
+    },
+    [setDashboardLogModel, setModelQuery],
+  );
+  const handleLogOrderChange = useCallback(
+    (order: RequestLogOrder) => {
+      setOrderQuery(order);
+      setDashboardLogOrder(order);
+    },
+    [setDashboardLogOrder, setOrderQuery],
+  );
+
+  const prevUrlFiltersRef = useRef({
+    rateWindow: urlFilters.rateWindow,
+    logModel: urlFilters.logModel,
+    logOrder: urlFilters.logOrder,
+  });
+  useEffect(() => {
+    const prev = prevUrlFiltersRef.current;
+    if (prev.rateWindow !== urlFilters.rateWindow) {
+      prev.rateWindow = urlFilters.rateWindow;
+      if (dashboard.rateWindow !== urlFilters.rateWindow) {
+        setDashboardRateWindow(urlFilters.rateWindow);
+      }
+    }
+    if (prev.logModel !== urlFilters.logModel) {
+      prev.logModel = urlFilters.logModel;
+      if (dashboard.logModel !== urlFilters.logModel) {
+        setDashboardLogModel(urlFilters.logModel);
+      }
+    }
+    if (prev.logOrder !== urlFilters.logOrder) {
+      prev.logOrder = urlFilters.logOrder;
+      if (dashboard.logOrder !== urlFilters.logOrder) {
+        setDashboardLogOrder(urlFilters.logOrder);
+      }
+    }
+  }, [
+    dashboard.logModel,
+    dashboard.logOrder,
+    dashboard.rateWindow,
+    setDashboardLogModel,
+    setDashboardLogOrder,
+    setDashboardRateWindow,
+    urlFilters.logModel,
+    urlFilters.logOrder,
+    urlFilters.rateWindow,
+  ]);
   const [isCreateKeyOpen, setIsCreateKeyOpen] = useState(false);
   const { overview, isLoading, isMutating, runAction, isAuthenticated, isLive, refreshUsageQuietly } =
     dashboard;
@@ -274,7 +341,7 @@ export default function App() {
                 rate={dashboard.rate}
                 isLoading={isLoading}
                 rateWindow={dashboard.rateWindow}
-                onWindowChange={dashboard.setRateWindow}
+                onWindowChange={handleRateWindowChange}
               />
               <TokenUsagePanel keyUsage={dashboard.keyUsage} isLoading={isLoading} />
             </section>
@@ -286,8 +353,8 @@ export default function App() {
               order={dashboard.logOrder}
               onLimitChange={dashboard.setLogLimit}
               onOffsetChange={dashboard.setLogOffset}
-              onModelChange={dashboard.setLogModel}
-              onOrderChange={dashboard.setLogOrder}
+              onModelChange={handleLogModelChange}
+              onOrderChange={handleLogOrderChange}
             />
           </TabsContent>
 
