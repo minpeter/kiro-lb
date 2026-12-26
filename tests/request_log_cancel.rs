@@ -53,6 +53,10 @@ fn app(state: Shared) -> Router {
             }),
         )
         .route("/v1/messages", post(|| async { "done" }))
+        .route(
+            "/v1/messages/count_tokens",
+            post(kiro_lb::routes_v1::count_tokens),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             app::data_plane_middleware,
@@ -112,4 +116,37 @@ async fn a_delivered_request_is_logged_once_with_its_status() {
         .unwrap();
     assert_eq!(&body[..], b"done");
     assert_eq!(rows("/v1/messages").await, vec![200]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn count_tokens_skips_request_log_and_preserves_exact_body_length() {
+    use axum::body::HttpBody;
+    init();
+    let res = app(state())
+        .oneshot(
+            Request::post("/v1/messages/count_tokens")
+                .header("x-api-key", KEY)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-opus-5","messages":[{"role":"user","content":"hello world"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert!(
+        res.body().size_hint().exact().is_some(),
+        "non-streaming JSON response must preserve exact body size without async_stream wrapping"
+    );
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(v["input_tokens"].as_i64().unwrap_or(0) > 0);
+    kiro_lb::dashboard_store::flush_request_logs();
+    assert!(
+        query("/v1/messages/count_tokens").is_empty(),
+        "count_tokens must not write rows into request_logs"
+    );
 }

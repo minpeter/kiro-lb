@@ -1,6 +1,6 @@
 //! Shared application state and the request-log middleware.
 
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::middleware::Next;
@@ -241,18 +241,24 @@ pub async fn data_plane_middleware(
         return openai_error(503, "Service temporarily unavailable");
     }
     let started = Instant::now();
-    let peer = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0);
-    let ip = client_ip(req.headers(), peer);
-    let ua = req
-        .headers()
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let log_to_db = path != "/v1/messages/count_tokens";
+    let (ip, ua) = if log_to_db {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        let ip = client_ip(req.headers(), peer);
+        let ua = req
+            .headers()
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        (ip, ua)
+    } else {
+        (None, None)
+    };
     let mut ctx = RequestCtx::new(None);
-    ctx.received = Some(std::time::Instant::now());
+    ctx.received = Some(started);
     let capture = CAPTURED_ROUTES
         .contains(&path.as_str())
         .then(crate::debug::Capture::new)
@@ -266,15 +272,21 @@ pub async fn data_plane_middleware(
         ctx: ctx.clone(),
         status: CLIENT_CLOSED_REQUEST,
         complete: false,
+        log_to_db,
     };
     let mut req = req;
     if req.method() == axum::http::Method::POST
         && PREAUTHORIZED_ROUTES.contains(&log.route.as_str())
     {
-        if let Err(response) = crate::routes_v1::preauthorize(req.headers(), &log.route).await {
-            log.status = response.status().as_u16();
-            log.delivered();
-            return response;
+        match crate::routes_v1::preauthorize(req.headers(), &log.route).await {
+            Ok(key_id) => {
+                ctx.api_key_id = Some(key_id);
+            }
+            Err(response) => {
+                log.status = response.status().as_u16();
+                log.delivered();
+                return response;
+            }
         }
     }
     if let Some(capture) = capture {
@@ -293,6 +305,13 @@ pub async fn data_plane_middleware(
     req.extensions_mut().insert(ctx);
     let response = next.run(req).await;
     log.status = response.status().as_u16();
+    // Exact-size responses (non-streaming JSON and errors) are already
+    // materialized in memory; returning them directly avoids async_stream
+    // wrapping and preserves Content-Length instead of chunked framing.
+    if log.ctx.capture.is_none() && response.body().size_hint().exact().is_some() {
+        log.delivered();
+        return response;
+    }
     let (parts, body) = response.into_parts();
     let mut stream = body.into_data_stream();
     let relay = async_stream::stream! {
@@ -341,6 +360,7 @@ struct RequestLogGuard {
     ctx: RequestCtx,
     status: u16,
     complete: bool,
+    log_to_db: bool,
 }
 
 impl RequestLogGuard {
@@ -357,32 +377,33 @@ impl RequestLogGuard {
 
 impl Drop for RequestLogGuard {
     fn drop(&mut self) {
-        let u = self.ctx.usage.lock().clone();
         let status = if self.complete {
             self.status
         } else {
             CLIENT_CLOSED_REQUEST
         };
-        let record = RequestRecord {
-            route: std::mem::take(&mut self.route),
-            model: u.model,
-            status,
-            latency_ms: self.started.elapsed().as_millis() as i64,
-            client_ip: self.client_ip.take(),
-            user_agent: self.user_agent.take(),
-            input_tokens: u.input_tokens,
-            output_tokens: u.output_tokens,
-            credits: u.credits,
-            generation_ms: u.generation_ms,
-            ttft_ms: u.ttft_ms,
-            effort: u.effort,
-            upstream_cut: u.upstream_cut,
-        };
-        let failed_stream = self.stream_failed();
-        let capture = self.ctx.capture.take();
-        let write = move || {
-            dashboard_store::record_request(record);
-            if let Some(c) = capture {
+        if self.log_to_db {
+            let u = self.ctx.usage.lock().clone();
+            let record = RequestRecord {
+                route: std::mem::take(&mut self.route),
+                model: u.model,
+                status,
+                latency_ms: self.started.elapsed().as_millis() as i64,
+                client_ip: self.client_ip.take(),
+                user_agent: self.user_agent.take(),
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                credits: u.credits,
+                generation_ms: u.generation_ms,
+                ttft_ms: u.ttft_ms,
+                effort: u.effort,
+                upstream_cut: u.upstream_cut,
+            };
+            dashboard_store::enqueue_request_log(record);
+        }
+        if let Some(capture) = self.ctx.capture.take() {
+            let failed_stream = self.stream_failed();
+            let flush_capture = move || {
                 let (code, error) = if failed_stream && status < 400 {
                     (500, "stream failed")
                 } else if status == CLIENT_CLOSED_REQUEST {
@@ -390,14 +411,14 @@ impl Drop for RequestLogGuard {
                 } else {
                     (status, "")
                 };
-                c.lock().flush(code, error);
+                capture.lock().flush(code, error);
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) => {
+                    h.spawn_blocking(flush_capture);
+                }
+                Err(_) => flush_capture(),
             }
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) => {
-                h.spawn_blocking(write);
-            }
-            Err(_) => write(),
         }
     }
 }

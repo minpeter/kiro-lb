@@ -88,16 +88,15 @@ async fn authenticate(
 
 /// Rejects a request with no valid key from its headers alone, before the
 /// body is read: otherwise an unauthenticated client could make the gateway
-/// buffer a 64 MiB body per connection before being told 401.
-pub async fn preauthorize(headers: &HeaderMap, path: &str) -> Result<(), Response> {
+/// buffer a 64 MiB body per connection before being told 401. Returns the
+/// authenticated key id so handlers do not re-authenticate the same headers.
+pub async fn preauthorize(headers: &HeaderMap, path: &str) -> Result<String, Response> {
     let (protocol, allow_x_api_key) = if path.starts_with("/v1/messages") {
         (Protocol::Anthropic, true)
     } else {
         (Protocol::OpenAI, false)
     };
-    authenticate(headers, protocol, allow_x_api_key)
-        .await
-        .map(drop)
+    authenticate(headers, protocol, allow_x_api_key).await
 }
 
 /// A key's restrictions could not be read. Retryable, and never served
@@ -110,19 +109,23 @@ fn policy_unavailable(protocol: Protocol) -> Response {
     }
 }
 
-/// Authenticates a generation request and refuses it once its key has used up
-/// a token or request limit. The answer is the one a spent balance gets, so
-/// clients stop instead of retrying.
+/// Authenticates a generation request (reusing the middleware's verified key id
+/// when present) and refuses it once its key has used up a token or request
+/// limit. The answer is the one a spent balance gets, so clients stop instead
+/// of retrying.
 async fn authenticate_generation(
+    preauthorized: Option<&str>,
     headers: &HeaderMap,
     protocol: Protocol,
     allow_x_api_key: bool,
 ) -> Result<String, Response> {
-    let key = authenticate(headers, protocol, allow_x_api_key).await?;
-    let id = key.clone();
-    let hit = match tokio::task::spawn_blocking(move || dashboard_store::key_limit_hit(&id)).await {
-        Ok(Ok(hit)) => hit,
-        _ => return Err(policy_unavailable(protocol)),
+    let key = match preauthorized {
+        Some(id) => id.to_owned(),
+        None => authenticate(headers, protocol, allow_x_api_key).await?,
+    };
+    let hit = match dashboard_store::key_limit_hit_async(&key).await {
+        Ok(hit) => hit,
+        Err(_) => return Err(policy_unavailable(protocol)),
     };
     let Some(hit) = hit else { return Ok(key) };
     let (what, used, limit) = match hit {
@@ -146,13 +149,11 @@ async fn authenticate_generation(
 /// Refuses a model the key is not allowed to call. Not retryable: a 403 stays
 /// a 403 until the key's model list changes.
 async fn forbid_model(key: Option<&str>, model: &str, protocol: Protocol) -> Option<Response> {
-    let key = key?.to_owned();
-    let asked = model.to_owned();
-    match tokio::task::spawn_blocking(move || dashboard_store::key_allows_model(&key, &asked)).await
-    {
-        Ok(Ok(true)) => return None,
-        Ok(Ok(false)) => {}
-        _ => return Some(policy_unavailable(protocol)),
+    let key = key?;
+    match dashboard_store::key_allows_model_async(key, model).await {
+        Ok(true) => return None,
+        Ok(false) => {}
+        Err(_) => return Some(policy_unavailable(protocol)),
     }
     tracing::warn!("API key refused for model {model}: not in its allowed models");
     Some(match protocol {
@@ -170,14 +171,9 @@ async fn forbid_model(key: Option<&str>, model: &str, protocol: Protocol) -> Opt
 
 /// Drops from a model list what the key may not call.
 async fn retain_allowed(key: &str, views: &mut Vec<Value>) -> Result<(), Response> {
-    let key = key.to_owned();
-    let allowed = match tokio::task::spawn_blocking(move || {
-        dashboard_store::key_allowed_models(&key)
-    })
-    .await
-    {
-        Ok(Ok(allowed)) => allowed,
-        _ => return Err(policy_unavailable(Protocol::OpenAI)),
+    let allowed = match dashboard_store::key_allowed_models_async(key).await {
+        Ok(allowed) => allowed,
+        Err(_) => return Err(policy_unavailable(Protocol::OpenAI)),
     };
     if let Some(allowed) = allowed {
         views.retain(|m| {
@@ -190,7 +186,7 @@ async fn retain_allowed(key: &str, views: &mut Vec<Value>) -> Result<(), Respons
 }
 
 fn parse_body(body: &Bytes, protocol: Protocol) -> Result<Value, Response> {
-    match sonic_rs::from_slice::<Value>(body) {
+    match serde_json::from_slice::<Value>(body) {
         Ok(v) if v.is_object() => Ok(v),
         _ => Err(match protocol {
             Protocol::Anthropic => anthropic_error(
@@ -893,7 +889,14 @@ pub async fn messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let key = match authenticate_generation(&headers, Protocol::Anthropic, true).await {
+    let key = match authenticate_generation(
+        ctx.api_key_id.as_deref(),
+        &headers,
+        Protocol::Anthropic,
+        true,
+    )
+    .await
+    {
         Ok(k) => k,
         Err(r) => return r,
     };
@@ -1017,14 +1020,19 @@ async fn native_web_search(
         .unwrap()
 }
 
+const INLINE_COUNT_TOKENS_MAX_BYTES: usize = 16 * 1024;
+
 pub async fn count_tokens(
     Extension(ctx): Extension<RequestCtx>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let key = match authenticate(&headers, Protocol::Anthropic, true).await {
-        Ok(k) => k,
-        Err(r) => return r,
+    let key = match ctx.api_key_id.as_deref() {
+        Some(id) => id.to_owned(),
+        None => match authenticate(&headers, Protocol::Anthropic, true).await {
+            Ok(k) => k,
+            Err(r) => return r,
+        },
     };
     let req = match parse_body(&body, Protocol::Anthropic) {
         Ok(v) => v,
@@ -1039,21 +1047,36 @@ pub async fn count_tokens(
     if let Some(r) = forbid_model(Some(&key), &model, Protocol::Anthropic).await {
         return r;
     }
-    let counted_model = model.clone();
-    let tokens = tokio::task::spawn_blocking(move || {
-        let messages = req["messages"].as_array().cloned().unwrap_or_default();
-        let tools = req["tools"].as_array().cloned().unwrap_or_default();
+    let count = |req: &Value, model: &str| {
+        let messages = req
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let tools = req
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         tokenizer::estimate_request_tokens(
-            &messages,
-            &tools,
+            messages,
+            tools,
             req.get("system").unwrap_or(&Value::Null),
             true,
-            Some(&model),
+            Some(model),
         )
-    })
-    .await
-    .unwrap_or(0);
-    let tokens = crate::input_calibration::calibrate_count(&counted_model, tokens as i64);
+    };
+    let tokens = if body.len() <= INLINE_COUNT_TOKENS_MAX_BYTES
+        && tokenizer::is_ready_for_model(Some(&model))
+    {
+        count(&req, &model)
+    } else {
+        let model_for_bg = model.clone();
+        tokio::task::spawn_blocking(move || count(&req, &model_for_bg))
+            .await
+            .unwrap_or(0)
+    };
+    let tokens = crate::input_calibration::calibrate_count(&model, tokens as i64);
     json_response(200, json!({"input_tokens": tokens}))
 }
 
@@ -1063,10 +1086,13 @@ pub async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let key = match authenticate_generation(&headers, Protocol::OpenAI, false).await {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
+    let key =
+        match authenticate_generation(ctx.api_key_id.as_deref(), &headers, Protocol::OpenAI, false)
+            .await
+        {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
     let mut ctx = ctx;
     ctx.api_key_id = Some(key);
     let mut req = match parse_body(&body, Protocol::OpenAI) {
@@ -1123,10 +1149,13 @@ pub async fn responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let key = match authenticate_generation(&headers, Protocol::OpenAI, false).await {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
+    let key =
+        match authenticate_generation(ctx.api_key_id.as_deref(), &headers, Protocol::OpenAI, false)
+            .await
+        {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
     let mut ctx = ctx;
     ctx.api_key_id = Some(key);
     let req = match parse_body(&body, Protocol::OpenAI) {
