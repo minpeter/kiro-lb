@@ -1806,7 +1806,16 @@ pub async fn put_tunables(headers: HeaderMap, body: Bytes) -> Response {
                         | TunableKey::MaxAccountConcurrency
                         | TunableKey::QueueTimeoutSeconds
                 ) {
-                    up::reset_concurrency();
+                    up::sync_concurrency_limits();
+                }
+                if matches!(
+                    key,
+                    TunableKey::MaxAccountRpm
+                        | TunableKey::AccountRpmBurst
+                        | TunableKey::AccountMinRequestSpacingMs
+                        | TunableKey::QueueTimeoutSeconds
+                ) {
+                    up::sync_rpm_limits();
                 }
             }
         }
