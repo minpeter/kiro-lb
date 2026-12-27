@@ -418,6 +418,7 @@ pub async fn overview(State(state): State<Shared>, headers: HeaderMap) -> Respon
     guard!(headers);
     let since = store::now_i64() - 86400;
     let (requests, successes, avg): (i64, i64, f64) = tokio::task::spawn_blocking(move || {
+        ds::flush_request_logs();
         store::with(|c| {
             c.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(status_code BETWEEN 200 AND 399), 0), COALESCE(AVG(latency_ms), 0) FROM request_logs WHERE created_at >= ?1 AND route IN ('/v1/chat/completions', '/v1/messages', '/v1/responses')",
@@ -1603,6 +1604,7 @@ pub async fn ping_endpoints(
 pub async fn request_log_detail(headers: HeaderMap, Path(id): Path<i64>) -> Response {
     guard!(headers);
     let row = tokio::task::spawn_blocking(move || {
+        ds::flush_request_logs();
         store::with(|c| {
             use rusqlite::OptionalExtension;
             c.query_row("SELECT id, created_at, route, model, status_code, latency_ms, client_ip, user_agent, input_tokens, output_tokens, credits, generation_ms, ttft_ms, effort, upstream_cut FROM request_logs WHERE id = ?1", [id], |r| {
@@ -1654,6 +1656,7 @@ pub async fn request_logs(headers: HeaderMap, Query(q): Query<LogQuery>) -> Resp
     let asc = q.order.as_deref() == Some("oldest");
     let wanted = q.model.filter(|m| !m.is_empty());
     let result = tokio::task::spawn_blocking(move || {
+        ds::flush_request_logs();
         store::with(|c| {
             let mut ms = c.prepare("SELECT DISTINCT model FROM request_logs WHERE model IS NOT NULL ORDER BY model")?;
             let known: Vec<String> = ms.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -1702,6 +1705,7 @@ pub async fn request_logs(headers: HeaderMap, Query(q): Query<LogQuery>) -> Resp
 pub async fn data_overview(headers: HeaderMap) -> Response {
     guard!(headers);
     let (logs, oldest): (i64, Option<i64>) = tokio::task::spawn_blocking(|| {
+        ds::flush_request_logs();
         store::with(|c| {
             c.query_row(
                 "SELECT COUNT(*), MIN(created_at) FROM request_logs",
@@ -1735,18 +1739,15 @@ pub async fn clear_data(headers: HeaderMap, body: Bytes) -> Response {
     }
     let s2 = scope.clone();
     let affected = tokio::task::spawn_blocking(move || {
-        store::with(|c| {
-            if s2 == "logs" {
-                let n = c.execute("DELETE FROM request_logs", [])?;
-                c.execute("DELETE FROM request_metric_rollups", [])?;
-                c.execute("DELETE FROM request_latency_rollups", [])?;
-                Ok(n)
-            } else {
+        if s2 == "logs" {
+            ds::clear_request_logs()
+        } else {
+            store::with(|c| {
                 Ok(c.execute("DELETE FROM key_model_usage", [])?
                     + c.execute("DELETE FROM account_model_usage", [])?)
-            }
-        })
-        .unwrap_or(0)
+            })
+            .unwrap_or(0)
+        }
     })
     .await
     .unwrap_or(0);

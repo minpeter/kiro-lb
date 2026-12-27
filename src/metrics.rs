@@ -185,6 +185,7 @@ fn status_class(code: i64) -> String {
 
 pub fn render(state: &Shared) -> String {
     dashboard_store::flush_key_model_usage();
+    dashboard_store::flush_request_logs();
     let mut key_names: BTreeMap<String, String> =
         BTreeMap::from([(ROOT_KEY_ID.to_owned(), "root".to_owned())]);
     for k in dashboard_store::list_data_api_keys() {

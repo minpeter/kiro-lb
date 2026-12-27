@@ -6,6 +6,7 @@ use rusqlite::{params, OptionalExtension, Row};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,18 +31,129 @@ pub struct RequestRecord {
     pub upstream_cut: Option<String>,
 }
 
-pub fn record_request(r: RequestRecord) {
-    let _ = store::with(|c| {
-        c.execute(
+struct PendingRequestLog {
+    created_at: i64,
+    record: RequestRecord,
+}
+
+const REQUEST_LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+const REQUEST_LOG_MAX_RESTORE: usize = 10_000;
+
+static PENDING_REQUEST_LOGS: Mutex<Vec<PendingRequestLog>> = Mutex::new(Vec::new());
+static REQUEST_LOG_FLUSH_ARMED: AtomicBool = AtomicBool::new(false);
+static REQUEST_LOG_FLUSH_LOCK: Mutex<()> = Mutex::new(());
+
+struct DisarmFlush;
+impl Drop for DisarmFlush {
+    fn drop(&mut self) {
+        REQUEST_LOG_FLUSH_ARMED.store(false, Ordering::Release);
+    }
+}
+
+fn insert_request_logs(rows: &[PendingRequestLog]) -> rusqlite::Result<()> {
+    store::with(|c| {
+        let mut stmt = c.prepare_cached(
             "INSERT INTO request_logs(created_at, route, model, status_code, latency_ms, client_ip, user_agent, credits, input_tokens, output_tokens, generation_ms, ttft_ms, effort, upstream_cut)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                store::now_i64(), r.route, r.model, r.status, r.latency_ms, r.client_ip,
-                r.user_agent.filter(|u| !u.is_empty()).map(|u| u.chars().take(200).collect::<String>()),
-                r.credits, r.input_tokens, r.output_tokens, r.generation_ms, r.ttft_ms, r.effort, r.upstream_cut
-            ],
-        )
+        )?;
+        for entry in rows {
+            let r = &entry.record;
+            let ua = r
+                .user_agent
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .map(|u| u.chars().take(200).collect::<String>());
+            stmt.execute(params![
+                entry.created_at,
+                r.route,
+                r.model,
+                r.status,
+                r.latency_ms,
+                r.client_ip,
+                ua,
+                r.credits,
+                r.input_tokens,
+                r.output_tokens,
+                r.generation_ms,
+                r.ttft_ms,
+                r.effort,
+                r.upstream_cut
+            ])?;
+        }
+        Ok(())
+    })
+}
+
+/// Buffers a request log in memory and schedules a coalesced background flush
+/// so the /v1 data plane never blocks on per-request SQLite WAL commits.
+pub fn enqueue_request_log(record: RequestRecord) {
+    PENDING_REQUEST_LOGS.lock().push(PendingRequestLog {
+        created_at: store::now_i64(),
+        record,
     });
+    if REQUEST_LOG_FLUSH_ARMED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    let disarm = DisarmFlush;
+                    tokio::time::sleep(REQUEST_LOG_FLUSH_INTERVAL).await;
+                    // Re-arm before draining so records arriving mid-flush
+                    // schedule the next coalesced batch.
+                    drop(disarm);
+                    let _ = tokio::task::spawn_blocking(flush_request_logs).await;
+                });
+            }
+            Err(_) => {
+                REQUEST_LOG_FLUSH_ARMED.store(false, Ordering::Release);
+                flush_request_logs();
+            }
+        }
+    }
+}
+
+/// Flushes all buffered request logs to SQLite inside one WAL transaction.
+pub fn flush_request_logs() -> usize {
+    let _guard = REQUEST_LOG_FLUSH_LOCK.lock();
+    let batch = std::mem::take(&mut *PENDING_REQUEST_LOGS.lock());
+    if batch.is_empty() {
+        return 0;
+    }
+    let count = batch.len();
+    if let Err(e) = insert_request_logs(&batch) {
+        tracing::error!("Failed to flush request logs; retaining batch: {e}");
+        let mut pending = PENDING_REQUEST_LOGS.lock();
+        if pending.len() + batch.len() <= REQUEST_LOG_MAX_RESTORE {
+            let mut restored = batch;
+            restored.append(&mut *pending);
+            *pending = restored;
+        }
+        return 0;
+    }
+    count
+}
+
+/// Discards buffered request logs and deletes persisted rows + rollups under
+/// the flush lock so an in-flight batch cannot reappear after clearing.
+pub fn clear_request_logs() -> usize {
+    let _guard = REQUEST_LOG_FLUSH_LOCK.lock();
+    PENDING_REQUEST_LOGS.lock().clear();
+    store::with(|c| {
+        let n = c.execute("DELETE FROM request_logs", [])?;
+        c.execute("DELETE FROM request_metric_rollups", [])?;
+        c.execute("DELETE FROM request_latency_rollups", [])?;
+        Ok(n)
+    })
+    .unwrap_or(0)
+}
+
+pub fn record_request(r: RequestRecord) {
+    let _ = insert_request_logs(&[PendingRequestLog {
+        created_at: store::now_i64(),
+        record: r,
+    }]);
 }
 
 pub fn prune_request_logs() -> usize {
@@ -443,19 +555,25 @@ fn checked(policy: Arc<KeyPolicy>) -> Result<Arc<KeyPolicy>, PolicyUnavailable> 
     Ok(policy)
 }
 
+fn key_policy_fast(key_id: &str) -> Option<Result<Arc<KeyPolicy>, PolicyUnavailable>> {
+    // The env root key never has a database row and is never restricted.
+    if key_id == ROOT_KEY_ID {
+        return Some(Ok(Arc::default()));
+    }
+    let guard = POLICY_CACHE.lock();
+    let (cache, at) = guard.as_ref()?;
+    if at.elapsed() >= POLICY_TTL {
+        return None;
+    }
+    cache.get(key_id).map(|policy| checked(policy.clone()))
+}
+
 fn key_policy(key_id: &str) -> Result<Arc<KeyPolicy>, PolicyUnavailable> {
     // A key missing from a fresh map may have been created by another
     // gateway process on the same store since the load, so it reloads too;
     // only the env root key has no row and is never restricted.
-    if let Some((cache, at)) = POLICY_CACHE.lock().as_ref() {
-        if at.elapsed() < POLICY_TTL {
-            if let Some(policy) = cache.get(key_id) {
-                return checked(policy.clone());
-            }
-            if key_id == ROOT_KEY_ID {
-                return Ok(Arc::default());
-            }
-        }
+    if let Some(hit) = key_policy_fast(key_id) {
+        return hit;
     }
     let generation = POLICY_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
     let loaded: PolicyMap = store::with(|c| {
@@ -560,26 +678,80 @@ pub fn key_limit_hit(key_id: &str) -> Result<Option<LimitHit>, PolicyUnavailable
         }))
 }
 
+/// Async fast-path wrapper around `key_allows_model`: answers inline for
+/// `ROOT_KEY_ID` and fresh policy cache hits, falling back to `spawn_blocking`
+/// only on a cache miss that must reload from SQLite.
+pub async fn key_allows_model_async(key_id: &str, model: &str) -> Result<bool, PolicyUnavailable> {
+    if let Some(res) = key_policy_fast(key_id) {
+        return Ok(res?
+            .models
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&model_key(model))));
+    }
+    let key = key_id.to_owned();
+    let asked = model.to_owned();
+    tokio::task::spawn_blocking(move || key_allows_model(&key, &asked))
+        .await
+        .unwrap_or(Err(PolicyUnavailable))
+}
+
+/// Async fast-path wrapper around `key_allowed_models`.
+pub async fn key_allowed_models_async(
+    key_id: &str,
+) -> Result<Option<HashSet<String>>, PolicyUnavailable> {
+    if let Some(res) = key_policy_fast(key_id) {
+        return Ok(res?.models.clone());
+    }
+    let key = key_id.to_owned();
+    tokio::task::spawn_blocking(move || key_allowed_models(&key))
+        .await
+        .unwrap_or(Err(PolicyUnavailable))
+}
+
+/// Async fast-path wrapper around `key_limit_hit`: bypasses `spawn_blocking`
+/// whenever `ROOT_KEY_ID` or a fresh cached policy has no active usage limits.
+pub async fn key_limit_hit_async(key_id: &str) -> Result<Option<LimitHit>, PolicyUnavailable> {
+    if let Some(res) = key_policy_fast(key_id) {
+        if res?.limits == KeyLimits::default() {
+            return Ok(None);
+        }
+    }
+    let key = key_id.to_owned();
+    tokio::task::spawn_blocking(move || key_limit_hit(&key))
+        .await
+        .unwrap_or(Err(PolicyUnavailable))
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-/// The id of the matching key, `ROOT_KEY_ID` for the legacy env key, or None.
-pub fn identify_data_api_key(value: &str) -> Option<String> {
+/// In-memory fast-path key lookup: handles `ROOT_KEY_ID`, non-`klb_` rejects,
+/// and fresh `KEY_CACHE` hits without touching SQLite or running scrypt.
+fn identify_data_api_key_fast(value: &str) -> Option<Option<String>> {
     let legacy = &config::get().proxy_api_key;
     if !legacy.is_empty() && ct_eq(value.as_bytes(), legacy.as_bytes()) {
-        return Some(ROOT_KEY_ID.to_owned());
+        return Some(Some(ROOT_KEY_ID.to_owned()));
     }
     if !value.starts_with("klb_") {
-        return None;
+        return Some(None);
     }
     let fp: [u8; 32] = Sha256::digest(value.as_bytes()).into();
     if let Some((id, expires)) = KEY_CACHE.lock().as_ref().and_then(|c| c.get(&fp).cloned()) {
         if expires > Instant::now() {
-            return id;
+            return Some(id);
         }
     }
+    None
+}
+
+/// The id of the matching key, `ROOT_KEY_ID` for the legacy env key, or None.
+pub fn identify_data_api_key(value: &str) -> Option<String> {
+    if let Some(hit) = identify_data_api_key_fast(value) {
+        return hit;
+    }
+    let fp: [u8; 32] = Sha256::digest(value.as_bytes()).into();
     let prefix: String = value.chars().take(12).collect();
     let rows: Vec<(String, Vec<u8>, Vec<u8>)> = store::with(|c| {
         let mut stmt = c.prepare_cached(
@@ -608,6 +780,9 @@ pub fn identify_data_api_key(value: &str) -> Option<String> {
 }
 
 pub async fn identify_async(value: String) -> Option<String> {
+    if let Some(hit) = identify_data_api_key_fast(&value) {
+        return hit;
+    }
     tokio::task::spawn_blocking(move || identify_data_api_key(&value))
         .await
         .ok()

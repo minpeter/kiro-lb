@@ -4,11 +4,13 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use axum::body::Body;
-use axum::http::{header, Method, StatusCode, Uri};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
+use axum::serve::ListenerExt;
 use axum::Router;
-use include_dir::{include_dir, Dir};
+use flate2::read::GzDecoder;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::Arc;
@@ -22,28 +24,61 @@ use kiro_lb::routes_v1 as v1;
 use kiro_lb::upstream::http::{self as up, Transport};
 use kiro_lb::{config, dashboard_store, settings, store, tokenizer};
 
-static STATIC: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/static");
+include!(concat!(env!("OUT_DIR"), "/static_assets.rs"));
 
-async fn static_file(uri: Uri) -> Response {
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|raw| {
+            raw.split(',').any(|part| {
+                let mut segs = part.split(';');
+                let enc = segs.next().map(str::trim).unwrap_or("");
+                if !enc.eq_ignore_ascii_case("gzip") {
+                    return false;
+                }
+                !segs.any(|p| {
+                    let p = p.trim();
+                    p.strip_prefix("q=")
+                        .or_else(|| p.strip_prefix("Q="))
+                        .and_then(|q| q.trim().parse::<f32>().ok())
+                        .is_some_and(|q| q <= 0.0)
+                })
+            })
+        })
+}
+
+fn find_static_asset(path: &str) -> Option<&'static StaticAsset> {
+    STATIC_ASSETS
+        .binary_search_by_key(&path, |a| a.path)
+        .ok()
+        .map(|i| &STATIC_ASSETS[i])
+}
+
+async fn static_file(uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = match path {
         "" => "index.html",
         "favicon.svg" => "kiro-icon.svg",
         p => p,
     };
-    match STATIC.get_file(path) {
-        Some(f) => {
+    match find_static_asset(path) {
+        Some(asset) => {
             let mime = mime_guess::from_path(path).first_or_octet_stream();
             let cache = if path.starts_with("assets/") || path.starts_with("fonts/") {
                 "public, max-age=31536000, immutable"
             } else {
                 "no-cache"
             };
+            let mut builder = Response::builder()
+                .header(header::CONTENT_TYPE, mime.as_ref())
+                .header(header::CACHE_CONTROL, cache);
             let body = if path == "index.html" {
                 // Identify the binary that served this document, even if the
                 // first API response arrives from its replacement after restart.
                 Body::from(
-                    f.contents_utf8()
+                    std::str::from_utf8(asset.bytes)
                         .expect("dashboard HTML is UTF-8")
                         .replacen(
                             "<head>",
@@ -55,14 +90,22 @@ async fn static_file(uri: Uri) -> Response {
                             1,
                         ),
                 )
+            } else if asset.gzipped {
+                builder = builder.header(header::VARY, "Accept-Encoding");
+                if accepts_gzip(&headers) {
+                    builder = builder.header(header::CONTENT_ENCODING, "gzip");
+                    Body::from(asset.bytes)
+                } else {
+                    let mut out = Vec::new();
+                    GzDecoder::new(asset.bytes)
+                        .read_to_end(&mut out)
+                        .expect("valid embedded gzip asset");
+                    Body::from(out)
+                }
             } else {
-                Body::from(f.contents())
+                Body::from(asset.bytes)
             };
-            Response::builder()
-                .header(header::CONTENT_TYPE, mime.as_ref())
-                .header(header::CACHE_CONTROL, cache)
-                .body(body)
-                .unwrap()
+            builder.body(body).unwrap()
         }
         None => Response::builder()
             .status(StatusCode::NOT_FOUND)
@@ -220,9 +263,9 @@ fn router(state: app::Shared) -> Router {
             "/_internal/accounts/login-diagnostics",
             get(d::internal_login_diagnostics).post(d::internal_report_login_diagnostic),
         )
-        .fallback(|method: Method, uri: Uri| async move {
+        .fallback(|method: Method, uri: Uri, headers: HeaderMap| async move {
             if method == Method::GET || method == Method::HEAD {
-                static_file(uri).await
+                static_file(uri, headers).await
             } else {
                 app::detail(404, "Not Found")
             }
@@ -304,6 +347,7 @@ fn spawn_background(state: app::Shared) {
                 }
                 dashboard_store::prune_rate_observations();
                 dashboard_store::flush_key_model_usage();
+                dashboard_store::flush_request_logs();
             })
             .await;
         }
@@ -527,6 +571,7 @@ async fn serve(host: String, port: u16) -> Option<kiro_lb::update_install::Insta
         let rows = p.drain_unsaved_observations();
         dashboard_store::record_rate_observations(&rows);
         dashboard_store::flush_key_model_usage();
+        dashboard_store::flush_request_logs();
     })
     .await;
     pool.save_state().await;
@@ -541,6 +586,9 @@ async fn serve_until_shutdown(
 ) -> Option<kiro_lb::update_install::InstalledUpdate> {
     let stopping = state.clone();
     let (reason_tx, reason_rx) = tokio::sync::oneshot::channel();
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     let _ = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -669,7 +717,7 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         );
         for path in ["/", "/index.html"] {
-            let response = static_file(path.parse().unwrap()).await;
+            let response = static_file(path.parse().unwrap(), HeaderMap::new()).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -679,13 +727,21 @@ mod tests {
             assert_eq!(html.matches(&marker).count(), 1, "{path}: {html}");
             assert!(html.find(&marker).unwrap() < html.find("<script").unwrap());
         }
-        let asset = STATIC
-            .get_dir("assets")
-            .unwrap()
-            .files()
-            .find(|f| f.path().extension().is_some_and(|ext| ext == "js"))
+        let asset = STATIC_ASSETS
+            .iter()
+            .find(|a| a.path.starts_with("assets/") && a.path.ends_with(".js"))
             .unwrap();
-        let response = static_file(format!("/{}", asset.path().display()).parse().unwrap()).await;
+        let disk_bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("static")
+                .join(asset.path),
+        )
+        .unwrap();
+        let response = static_file(
+            format!("/{}", asset.path).parse().unwrap(),
+            HeaderMap::new(),
+        )
+        .await;
         assert_eq!(
             response.headers()[header::CACHE_CONTROL],
             "public, max-age=31536000, immutable"
@@ -693,7 +749,21 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert_eq!(body.as_ref(), asset.contents());
+        assert_eq!(body.as_ref(), disk_bytes.as_slice());
+
+        let mut gz_headers = HeaderMap::new();
+        gz_headers.insert(header::ACCEPT_ENCODING, "gzip, br".parse().unwrap());
+        let gz_response =
+            static_file(format!("/{}", asset.path).parse().unwrap(), gz_headers).await;
+        assert_eq!(gz_response.headers()[header::CONTENT_ENCODING], "gzip");
+        let gz_body = axum::body::to_bytes(gz_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut decoded = Vec::new();
+        GzDecoder::new(gz_body.as_ref())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, disk_bytes);
     }
 
     fn state() -> super::app::Shared {

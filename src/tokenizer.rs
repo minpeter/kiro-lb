@@ -2,9 +2,9 @@
 //! measurements against Kiro's contextUsagePercentage: the correction is a
 //! property of the script, not the model, and is 1.0 for Latin text.
 
+use crate::bpe::BpeCounter;
 use serde_json::Value;
 use std::sync::OnceLock;
-use tiktoken_rs::CoreBPE;
 use unicode_general_category::{get_general_category, GeneralCategory};
 
 pub const CLAUDE_CORRECTION_FACTOR: f64 = 1.15;
@@ -57,20 +57,35 @@ pub fn resolve_token_profile(model: Option<&str>) -> TokenProfile {
     CLAUDE
 }
 
-fn bpe(encoding: Encoding) -> &'static CoreBPE {
-    static CL: OnceLock<CoreBPE> = OnceLock::new();
-    static O2: OnceLock<CoreBPE> = OnceLock::new();
+static CL: OnceLock<BpeCounter> = OnceLock::new();
+static O2: OnceLock<BpeCounter> = OnceLock::new();
+
+fn bpe(encoding: Encoding) -> &'static BpeCounter {
     match encoding {
-        Encoding::Cl100k => {
-            CL.get_or_init(|| tiktoken_rs::cl100k_base().expect("cl100k vocabulary"))
-        }
-        Encoding::O200k => O2.get_or_init(|| tiktoken_rs::o200k_base().expect("o200k vocabulary")),
+        Encoding::Cl100k => CL.get_or_init(BpeCounter::cl100k),
+        Encoding::O200k => O2.get_or_init(BpeCounter::o200k),
     }
 }
 
+/// Pre-loads only `cl100k_base` (the default Claude/payload-guard vocabulary);
+/// `o200k_base` stays lazy until a GPT, o-series, or multilingual model is used.
 pub fn warm_up() {
-    let _ = bpe(Encoding::Cl100k).encode_ordinary("warm");
-    let _ = bpe(Encoding::O200k).encode_ordinary("warm");
+    let _ = bpe(Encoding::Cl100k).count_ordinary("warm");
+}
+
+/// Returns whether `o200k_base` has been lazily initialized in this process.
+pub fn is_o200k_loaded() -> bool {
+    O2.get().is_some()
+}
+
+/// Returns whether the vocabulary required by `model` is already initialized
+/// in memory (so short token counts can run inline without blocking the async
+/// runtime on first-use zstd decompression).
+pub fn is_ready_for_model(model: Option<&str>) -> bool {
+    match resolve_token_profile(model).encoding {
+        Encoding::Cl100k => CL.get().is_some(),
+        Encoding::O200k => O2.get().is_some(),
+    }
 }
 
 fn cjk_ratio(text: &str) -> f64 {
@@ -110,7 +125,7 @@ pub fn count_tokens(text: &str, correct: bool, model: Option<&str>) -> usize {
         return 0;
     }
     let profile = resolve_token_profile(model);
-    let base = bpe(profile.encoding).encode_ordinary(text).len();
+    let base = bpe(profile.encoding).count_ordinary(text);
     if correct {
         apply_cjk(base, text, profile)
     } else {
@@ -338,5 +353,154 @@ mod tests {
         );
         let ko = "안녕하세요 반갑습니다 ".repeat(50);
         assert!(count_tokens(&ko, true, None) > count_tokens(&ko, false, None));
+    }
+
+    #[test]
+    fn golden_tiktoken_rs_parity_across_profiles() {
+        // Exact oracle counts recorded from tiktoken-rs 0.12.1 (cl100k_base & o200k_base)
+        // with Unicode 16.0.0 GeneralCategory::OtherLetter CJK correction.
+        let long_ascii = "a".repeat(250);
+        let long_hangul = "가".repeat(200);
+        let long_hex = "0123456789abcdef".repeat(30);
+        let long_spaces = format!("{}x{}", " ".repeat(150), " ".repeat(150));
+
+        let cases: &[(&str, &str, usize, usize, usize, usize, usize)] = &[
+            ("empty", "", 0, 0, 0, 0, 0),
+            ("ascii_hello", "Hello, world!", 4, 4, 4, 4, 4),
+            (
+                "contractions",
+                "I'm you're we've they'll he'd can't IT'S WE'RE THEY'LL HE'D I'M CAN'T",
+                25,
+                20,
+                25,
+                20,
+                20,
+            ),
+            (
+                "rust_code",
+                "fn main() {\n    let xs: Vec<u32> = (0..10).filter(|x| x % 2 == 0).collect();\n    println!(\"{xs:?}\");\n}\n",
+                39,
+                39,
+                39,
+                39,
+                39,
+            ),
+            (
+                "json_tool_call",
+                "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_abc123\",\"type\":\"function\",\"function\":{\"name\":\"exec_cmd\",\"arguments\":\"{\\\"cmd\\\":\\\"cargo test --release\\\"}\"}}]}",
+                39,
+                40,
+                39,
+                40,
+                40,
+            ),
+            (
+                "hangul_sentence",
+                "안녕하세요! kiro-lb는 Pure-Rust 기반의 초고속 게이트웨이입니다.",
+                30,
+                22,
+                32,
+                22,
+                23,
+            ),
+            (
+                "cjk_mixed",
+                "日本語のテストと中文测试以及한국어 테스트 1234567890!",
+                26,
+                18,
+                28,
+                18,
+                19,
+            ),
+            ("emoji_zwj", "🚀🔥👨‍👩‍👧‍👦🇰🇷🇺🇸🏳️‍🌈👍🏽✨", 53, 32, 53, 32, 32),
+            (
+                "arabic_hebrew_thai",
+                "مرحبا بالعالم שלום עולם สวัสดีชาวโลก",
+                34,
+                13,
+                38,
+                13,
+                14,
+            ),
+            (
+                "combining_marks",
+                "e\u{0301} a\u{0308} \u{0301}A \u{0301}a 한A A한B 한a A한a",
+                21,
+                20,
+                21,
+                20,
+                20,
+            ),
+            (
+                "special_literals",
+                "<|endoftext|><|fim_prefix|><|fim_middle|><|fim_suffix|><|endofprompt|>",
+                31,
+                28,
+                31,
+                28,
+                28,
+            ),
+            (
+                "whitespace_edge",
+                "  \n  \n  a   b\r\n\r\n\t\t \u{3000}x   ",
+                10,
+                10,
+                10,
+                10,
+                10,
+            ),
+            (
+                "slashes_punct",
+                "https://example.com///a//b///\n///c !@#$%^&*()",
+                18,
+                17,
+                18,
+                17,
+                17,
+            ),
+            (
+                "unicode_numbers",
+                "123 4567 89012345 123.456,789 ½ Ⅳ ٠١٢٣٤٥٦٧٨٩",
+                40,
+                30,
+                40,
+                30,
+                30,
+            ),
+            ("camel_case", "CamelCaseHTTPServerXMLParser2026_test_fn", 11, 10, 11, 10, 10),
+            ("long_ascii_piece", &long_ascii, 32, 32, 32, 32, 32),
+            ("long_hangul_piece", &long_hangul, 200, 200, 229, 200, 229),
+            ("long_hex_piece", &long_hex, 150, 150, 150, 150, 150),
+            ("long_spaces", &long_spaces, 5, 5, 5, 5, 5),
+            ("long_s_contraction", "'s 'S '\u{017F} a'\u{017F} A'\u{017F}", 14, 11, 14, 11, 11),
+        ];
+
+        for &(name, text, cl_raw, o2_raw, cl_cjk, o2_gpt, o2_ml) in cases {
+            assert_eq!(
+                count_tokens(text, false, Some("claude-opus-5")),
+                cl_raw,
+                "{name}: cl100k raw"
+            );
+            assert_eq!(
+                count_tokens(text, false, Some("gpt-5")),
+                o2_raw,
+                "{name}: o200k raw"
+            );
+            assert_eq!(
+                count_tokens(text, true, Some("claude-opus-5")),
+                cl_cjk,
+                "{name}: cl100k cjk"
+            );
+            assert_eq!(
+                count_tokens(text, true, Some("gpt-5")),
+                o2_gpt,
+                "{name}: o200k gpt"
+            );
+            assert_eq!(
+                count_tokens(text, true, Some("deepseek-r1")),
+                o2_ml,
+                "{name}: o200k multilingual"
+            );
+        }
     }
 }
