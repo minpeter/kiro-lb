@@ -17,14 +17,18 @@ async fn refresh_leases_release_on_cancel_and_reject_unchanged_forced_tokens() {
     kiro_lb::store::initialize().unwrap();
 
     let owner = kiro_lb::store::try_acquire_refresh_lease("acct", 60.0).expect("lease");
+    let lease = RefreshLease {
+        account: "acct".into(),
+        owner,
+    };
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let entered_task = entered.clone();
     let task = tokio::spawn(async move {
-        let _lease = RefreshLease {
-            account: "acct".into(),
-            owner,
-        };
+        let _lease = lease;
+        entered_task.notify_one();
         futures_util::future::pending::<()>().await;
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    entered.notified().await;
     assert_eq!(leases(), 1);
     task.abort();
     let _ = task.await;
