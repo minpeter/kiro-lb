@@ -861,7 +861,7 @@ impl AccountManager {
             _ => inner.current_index.min(n - 1),
         };
         drop(inner);
-        crate::upstream::http::remove_account_rpm_bucket(id);
+        crate::upstream::http::evict_account_pacing_state(id);
         self.mark_dirty();
     }
 
@@ -1284,7 +1284,7 @@ impl AccountManager {
                 None
             }
         });
-        accounts.sort_by_key(|a| {
+        accounts.sort_by_cached_key(|a| {
             let support = a.models.support(model);
             let load = crate::upstream::http::account_concurrency_load(&a.id)
                 .map(|(held, limit)| (held >= limit, held))
@@ -1778,25 +1778,45 @@ impl AccountManager {
                     .account_rate_limit_max_cooldown
                     .max(cfg.account_rate_limit_cooldown)
                     .max(1) as f64;
-                // Decay an old rate-limit streak after a quiet window so an isolated
-                // historical 429 does not escalate a fresh throttle.
-                if s.consecutive_rate_limits > 0
-                    && s.last_rate_limit_at > 0.0
-                    && now - s.last_rate_limit_at >= max_cd * 2.0
-                {
-                    s.consecutive_rate_limits = 0;
-                }
-                s.consecutive_rate_limits = s.consecutive_rate_limits.saturating_add(1);
-                s.last_rate_limit_at = now;
-                let cooldown = Self::compute_rate_limit_cooldown(
-                    s.consecutive_rate_limits,
-                    retry_after_seconds,
-                    base,
-                    max_cd,
-                    cfg.account_rate_limit_jitter,
-                    rand::thread_rng().gen::<f64>(),
-                );
-                s.rate_limited_until = s.rate_limited_until.max(now + cooldown);
+                let explicit_hint = retry_after_seconds
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|ra| ra.clamp(1.0, max_cd));
+                let cooldown = if now < s.rate_limited_until {
+                    // Simultaneous in-flight 429 arriving during an active cooldown:
+                    // keep the existing streak and only extend on a larger Retry-After.
+                    if let Some(hint) = explicit_hint {
+                        s.rate_limited_until = s.rate_limited_until.max(now + hint);
+                    }
+                    (s.rate_limited_until - now).max(0.0)
+                } else if reason == Some("INSUFFICIENT_MODEL_CAPACITY") {
+                    // Model-level capacity shortage uses a flat base cooldown without
+                    // escalating the account-wide streak so one overloaded model cannot
+                    // bench healthy models on this account for minutes.
+                    let cd = explicit_hint.unwrap_or(base);
+                    s.rate_limited_until = now + cd;
+                    cd
+                } else {
+                    // Decay an old rate-limit streak after a quiet window so an isolated
+                    // historical 429 does not escalate a fresh throttle.
+                    if s.consecutive_rate_limits > 0
+                        && s.last_rate_limit_at > 0.0
+                        && now - s.last_rate_limit_at >= max_cd * 2.0
+                    {
+                        s.consecutive_rate_limits = 0;
+                    }
+                    s.consecutive_rate_limits = s.consecutive_rate_limits.saturating_add(1);
+                    s.last_rate_limit_at = now;
+                    let cd = Self::compute_rate_limit_cooldown(
+                        s.consecutive_rate_limits,
+                        explicit_hint,
+                        base,
+                        max_cd,
+                        cfg.account_rate_limit_jitter,
+                        rand::thread_rng().gen::<f64>(),
+                    );
+                    s.rate_limited_until = s.rate_limited_until.max(now + cd);
+                    cd
+                };
                 s.stats.total += 1;
                 s.stats.failed += 1;
                 tracing::warn!(

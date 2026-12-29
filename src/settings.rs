@@ -46,7 +46,7 @@ pub struct Tunables {
 }
 
 impl Tunables {
-    fn defaults() -> Tunables {
+    pub fn defaults() -> Tunables {
         let cfg = config::get();
         Tunables {
             token_refresh_seconds: cfg.token_refresh_threshold,

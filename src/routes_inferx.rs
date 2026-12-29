@@ -1030,7 +1030,10 @@ pub async fn delete_connection(
     let owner = q.owner_id.clone();
     let result=store::run(move|c|{if let Some(r)=read_row(c,&sid)?{if r.owner!=owner{return Ok(None)};if let Some(f)=r.flow.as_deref(){device_login::discard(f)};c.execute("UPDATE inferx_connections SET status='disconnected',flow_id=NULL,authorization_json=NULL,credential_json=NULL,upstream_id=NULL,email=NULL,diagnostics_json=NULL,models_json=NULL,next_recheck_at=0,updated_at=?2 WHERE id=?1",rusqlite::params![sid,(store::now_f64()*1000.0)as i64])?;}else{let now=(store::now_f64()*1000.0)as i64;c.execute("INSERT INTO inferx_connections(id,owner_id,provider,status,created_at,updated_at)VALUES(?1,?2,'github','disconnected',?3,?3)",rusqlite::params![sid,owner,now])?;}read_row(c,&sid)}).await;
     match result {
-        Ok(Some(r)) => json_response(200, response(&r)),
+        Ok(Some(r)) => {
+            crate::upstream::http::evict_account_pacing_state(&id);
+            json_response(200, response(&r))
+        }
         Ok(None) => error(404, "not_found", "Not found"),
         Err(_) => error(500, "internal_error", "Internal error"),
     }

@@ -520,7 +520,21 @@ async fn acquire(
     }
 }
 
+fn queue_deadline() -> (Instant, f64) {
+    let timeout = settings::tunables().queue_timeout_seconds.max(1) as f64;
+    (Instant::now() + Duration::from_secs_f64(timeout), timeout)
+}
+
 pub async fn concurrency_slot(account: &str) -> Result<Vec<ConcurrencyPermit>, TransportError> {
+    let (deadline, timeout) = queue_deadline();
+    concurrency_slot_until(account, deadline, timeout).await
+}
+
+async fn concurrency_slot_until(
+    account: &str,
+    deadline: Instant,
+    timeout: f64,
+) -> Result<Vec<ConcurrencyPermit>, TransportError> {
     let t = settings::tunables();
     let (global_limit, account_limit) = (
         t.max_concurrency.max(0) as usize,
@@ -529,8 +543,6 @@ pub async fn concurrency_slot(account: &str) -> Result<Vec<ConcurrencyPermit>, T
     if global_limit == 0 && account_limit == 0 {
         return Ok(vec![]);
     }
-    let timeout = t.queue_timeout_seconds as f64;
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
     let (g, a) = {
         let mut guard = GATES.lock();
         let gates = guard.get_or_insert_with(Gates::default);
@@ -571,6 +583,9 @@ impl Drop for WaitingGuard {
         if let Some(gates) = GATES.lock().as_mut() {
             if let Some(n) = gates.waiting.get_mut(&self.0) {
                 *n = n.saturating_sub(1);
+                if *n == 0 {
+                    gates.waiting.remove(&self.0);
+                }
             }
         }
     }
@@ -696,9 +711,24 @@ pub fn reset_rpm_buckets() {
     rpm_notify().notify_waiters();
 }
 
-pub fn remove_account_rpm_bucket(account: &str) {
+/// Removes per-account / per-connection RPM bucket and idle concurrency gate
+/// entries when an account or connection is deleted.
+pub fn evict_account_pacing_state(account: &str) {
     if let Some(buckets) = RPM_BUCKETS.lock().as_mut() {
         buckets.remove(account);
+    }
+    if let Some(gates) = GATES.lock().as_mut() {
+        let waiting = gates.waiting.get(account).copied().unwrap_or(0);
+        if waiting <= 0 {
+            gates.waiting.remove(account);
+            let idle_gate = gates
+                .accounts
+                .get(account)
+                .is_some_and(|g| g.load().0 == 0 && Arc::strong_count(g) == 1);
+            if idle_gate {
+                gates.accounts.remove(account);
+            }
+        }
     }
 }
 
@@ -738,11 +768,18 @@ pub fn account_rpm_saturated(account: &str) -> bool {
 /// bounded by `queue_timeout_seconds`. Cancellation-safe: tokens are deducted
 /// only when a slot is actually granted.
 pub async fn acquire_rpm_slot(account: &str) -> Result<(), TransportError> {
+    let (deadline, timeout) = queue_deadline();
+    acquire_rpm_slot_until(account, deadline, timeout).await
+}
+
+async fn acquire_rpm_slot_until(
+    account: &str,
+    deadline: Instant,
+    timeout: f64,
+) -> Result<(), TransportError> {
     if account.is_empty() {
         return Ok(());
     }
-    let timeout = settings::tunables().queue_timeout_seconds.max(1) as f64;
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
     loop {
         // Register before reading tunables so a concurrent `sync_rpm_limits()`
         // after `set_tunable` can never be missed between reading stale limits
@@ -767,25 +804,42 @@ pub async fn acquire_rpm_slot(account: &str) -> Result<(), TransportError> {
             }
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if remaining.is_zero() || wait > remaining {
             let limit_desc = if rpm > 0 {
                 format!("{rpm} RPM limit")
             } else {
                 format!("{}ms min spacing", min_spacing.as_millis())
             };
-            let msg = format!("waited {timeout:.0}s for a per-account RPM slot ({limit_desc})");
+            let msg = if remaining.is_zero() {
+                format!("waited {timeout:.0}s for a per-account RPM slot ({limit_desc})")
+            } else {
+                format!(
+                    "need {:.1}s for a per-account RPM slot ({limit_desc}), exceeding {timeout:.0}s queue timeout",
+                    wait.as_secs_f64()
+                )
+            };
             tracing::warn!("[RatePacer] Rejected a request: {msg}");
             return Err(TransportError::Http {
                 status: 503,
                 detail: format!("Gateway is at capacity: {msg}"),
             });
         }
-        let sleep_for = wait.min(remaining);
         tokio::select! {
-            _ = tokio::time::sleep(sleep_for) => {}
+            _ = tokio::time::sleep(wait) => {}
             _ = notified => {}
         }
     }
+}
+
+/// Acquires concurrency permits and a per-account RPM pacing slot under a
+/// single shared `queue_timeout_seconds` deadline.
+pub async fn acquire_generation_slots(
+    account: &str,
+) -> Result<Vec<ConcurrencyPermit>, TransportError> {
+    let (deadline, timeout) = queue_deadline();
+    let permits = concurrency_slot_until(account, deadline, timeout).await?;
+    acquire_rpm_slot_until(account, deadline, timeout).await?;
+    Ok(permits)
 }
 
 pub fn concurrency_status() -> Value {
@@ -818,6 +872,7 @@ pub fn concurrency_status() -> Value {
         ),
         None => (stats(&None), Default::default()),
     };
+    drop(guard);
     let (rpm, burst, min_spacing) = rpm_settings();
     let now = Instant::now();
     let rpm_accounts = if rpm > 0 || !min_spacing.is_zero() {
@@ -1001,7 +1056,11 @@ pub(crate) fn parse_retry_after_seconds(headers: &reqwest::header::HeaderMap) ->
 /// Parse upstream retry-after hints for account-level pool cooldowns, bounded
 /// by `ACCOUNT_RATE_LIMIT_MAX_COOLDOWN`.
 pub fn parse_account_retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<f64> {
-    let cap = config::get().account_rate_limit_max_cooldown.max(1) as f64;
+    let cfg = config::get();
+    let cap = cfg
+        .account_rate_limit_max_cooldown
+        .max(cfg.account_rate_limit_cooldown)
+        .max(1) as f64;
     parse_retry_after_seconds_with_cap(headers, cap, current_unix_seconds())
 }
 
@@ -1287,8 +1346,7 @@ impl Transport {
         auth: &KiroAuth,
         body: Bytes,
     ) -> Result<UpstreamResponse, TransportError> {
-        let permits = concurrency_slot(account_id).await?;
-        acquire_rpm_slot(account_id).await?;
+        let permits = acquire_generation_slots(account_id).await?;
         let token = auth.access_token().await.map_err(TransportError::Auth)?;
         let proxies = proxy_attempt_order();
         let proxy = proxies.first().map(String::as_str);
@@ -1315,8 +1373,7 @@ impl Transport {
         stream: bool,
         retry_rate_limits: bool,
     ) -> Result<UpstreamResponse, TransportError> {
-        let permits = concurrency_slot(account_id).await?;
-        acquire_rpm_slot(account_id).await?;
+        let permits = acquire_generation_slots(account_id).await?;
         endpoints::note_generation();
         let s = settings::endpoint_settings();
         let result = if !s.rotation {
@@ -1563,5 +1620,54 @@ mod once_tests {
         headers.clear();
         headers.insert("x-amz-retry-after", "not-a-number".parse().unwrap());
         assert_eq!(parse_retry_after_seconds(&headers), None);
+    }
+
+    #[test]
+    fn evict_account_pacing_state_removes_idle_gate_and_bucket_only() {
+        let acct = "unit-evict-idle";
+        {
+            let mut guard = GATES.lock();
+            let gates = guard.get_or_insert_with(Gates::default);
+            gates.accounts.insert(acct.to_owned(), DynamicGate::new(2));
+            gates.waiting.insert(acct.to_owned(), 0);
+        }
+        {
+            let mut guard = RPM_BUCKETS.lock();
+            let buckets = guard.get_or_insert_with(HashMap::new);
+            buckets.insert(acct.to_owned(), TokenBucket::new(Instant::now(), 2));
+        }
+        evict_account_pacing_state(acct);
+        assert!(GATES
+            .lock()
+            .as_ref()
+            .is_none_or(|g| !g.accounts.contains_key(acct) && !g.waiting.contains_key(acct)));
+        assert!(RPM_BUCKETS
+            .lock()
+            .as_ref()
+            .is_none_or(|b| !b.contains_key(acct)));
+
+        // Active held permit keeps the concurrency gate intact even when evicted.
+        let active = "unit-evict-active";
+        let held_gate = DynamicGate::new(2);
+        held_gate.state.lock().held = 1;
+        let _permit = ConcurrencyPermit {
+            gate: held_gate.clone(),
+        };
+        {
+            let mut guard = GATES.lock();
+            let gates = guard.get_or_insert_with(Gates::default);
+            gates.accounts.insert(active.to_owned(), held_gate);
+        }
+        evict_account_pacing_state(active);
+        assert!(GATES
+            .lock()
+            .as_ref()
+            .is_some_and(|g| g.accounts.contains_key(active)));
+        drop(_permit);
+        evict_account_pacing_state(active);
+        assert!(GATES
+            .lock()
+            .as_ref()
+            .is_none_or(|g| !g.accounts.contains_key(active)));
     }
 }

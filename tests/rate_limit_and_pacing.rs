@@ -3,9 +3,10 @@ use kiro_lb::errors::ErrorType;
 use kiro_lb::pool::AccountManager;
 use kiro_lb::settings::{self, TunableKey};
 use kiro_lb::upstream::http::{
-    account_concurrency_load, account_rpm_saturated, acquire_rpm_slot, concurrency_slot,
-    concurrency_status, effective_rpm_burst, parse_retry_after_seconds_with_cap, reset_concurrency,
-    reset_rpm_buckets, sync_concurrency_limits, sync_rpm_limits, TokenBucket, TransportError,
+    account_concurrency_load, account_rpm_saturated, acquire_generation_slots, acquire_rpm_slot,
+    concurrency_slot, concurrency_status, effective_rpm_burst, evict_account_pacing_state,
+    parse_retry_after_seconds_with_cap, reset_concurrency, reset_rpm_buckets,
+    sync_concurrency_limits, sync_rpm_limits, TokenBucket, TransportError,
 };
 use serde_json::json;
 use std::collections::HashSet;
@@ -59,21 +60,21 @@ fn set_tunables(
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn default_tunables_enforce_safe_account_concurrency_and_rpm() {
-    let _serial = SERIAL.lock().await;
-    init();
+#[test]
+fn default_tunables_enforce_safe_account_concurrency_and_rpm() {
     let cfg = kiro_lb::config::get();
     assert_eq!(cfg.default_max_account_concurrency, 2);
     assert_eq!(cfg.default_max_account_rpm, 30);
     assert_eq!(cfg.account_rate_limit_cooldown, 10);
     assert_eq!(cfg.account_rate_limit_max_cooldown, 300);
 
-    let snap = settings::tunables_snapshot();
-    assert!(snap.get("maxAccountConcurrency").is_some());
-    assert!(snap.get("maxAccountRpm").is_some());
-    assert!(snap.get("accountRpmBurst").is_some());
-    assert!(snap.get("accountMinRequestSpacingMs").is_some());
+    let defaults = settings::Tunables::defaults();
+    assert_eq!(defaults.max_concurrency, 0);
+    assert_eq!(defaults.max_account_concurrency, 2);
+    assert_eq!(defaults.queue_timeout_seconds, 30);
+    assert_eq!(defaults.max_account_rpm, 30);
+    assert_eq!(defaults.account_rpm_burst, 0);
+    assert_eq!(defaults.account_min_request_spacing_ms, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -242,7 +243,8 @@ async fn rpm_pacer_enforces_timeout_wakes_on_setting_change_and_routes_around_sa
         other => panic!("expected 503 capacity error, got {other:?}"),
     }
 
-    // Disabling RPM limit wakes a blocked pacer immediately.
+    // Disabling RPM limit wakes a blocked pacer immediately when wait fits within timeout.
+    set_tunables(0, 2, 15, 6, 1, 0);
     let wake_acct = "acct-rpm-wake".to_owned();
     acquire_rpm_slot(&wake_acct).await.unwrap();
     let waiter_acct = wake_acct.clone();
@@ -258,6 +260,46 @@ async fn rpm_pacer_enforces_timeout_wakes_on_setting_change_and_routes_around_sa
         .expect("disabling RPM must wake waiter")
         .unwrap()
         .unwrap();
+
+    // Shared deadline across concurrency + RPM pacing fails early without exceeding
+    // queue_timeout_seconds and releases held concurrency permits on 503.
+    set_tunables(0, 1, 1, 120, 1, 0); // 120 RPM = 0.5s refill, queue_timeout = 1s
+    reset_concurrency();
+    let shared_acct = "acct-shared-deadline";
+    let held_permits = concurrency_slot(shared_acct).await.unwrap();
+    assert_eq!(account_concurrency_load(shared_acct), Some((1, 1)));
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        // Deplete the RPM bucket right before releasing concurrency so the waiter
+        // sees wait (~0.5s) > remaining (~0.35s) under the shared 1s deadline.
+        acquire_rpm_slot(shared_acct).await.unwrap();
+        drop(held_permits);
+    });
+    let started = Instant::now();
+    let shared_res = acquire_generation_slots(shared_acct).await;
+    let elapsed = started.elapsed();
+    releaser.await.unwrap();
+    match shared_res {
+        Err(TransportError::Http {
+            status: 503,
+            detail,
+        }) => {
+            assert!(detail.contains("per-account RPM slot"), "{detail}");
+        }
+        Err(other) => panic!("expected 503 shared-deadline error, got {other:?}"),
+        Ok(_) => panic!("expected 503 shared-deadline error, got permits"),
+    }
+    assert!(
+        elapsed >= Duration::from_millis(600) && elapsed < Duration::from_millis(1200),
+        "shared deadline should fail early after concurrency wait without a second 1s wait, took {elapsed:?}"
+    );
+    assert_eq!(
+        account_concurrency_load(shared_acct),
+        Some((0, 1)),
+        "concurrency permit must be released when RPM pacing fails"
+    );
+    evict_account_pacing_state(shared_acct);
+    assert!(!account_rpm_saturated(shared_acct));
 
     // Pool routing yields an RPM-saturated pinned account to an idle sibling.
     set_tunables(0, 2, 1, 6, 1, 0);
@@ -534,7 +576,9 @@ async fn pool_adaptive_429_escalates_honors_retry_after_decays_and_recovers_on_s
         );
     }
 
-    // 2. Subsequent consecutive 429 never shortens an active longer cooldown and increments streak.
+    // 2. Simultaneous in-flight 429s arriving during an active cooldown do NOT
+    //    escalate the streak; they leave rate_limited_until untouched unless a
+    //    larger explicit Retry-After arrives.
     let prev_until = acct.state.lock().rate_limited_until;
     assert!(pool.commit_failure_with_retry_after(
         &acct,
@@ -547,11 +591,74 @@ async fn pool_adaptive_429_escalates_honors_retry_after_decays_and_recovers_on_s
     ));
     {
         let s = acct.state.lock();
-        assert_eq!(s.consecutive_rate_limits, 2);
-        assert!(s.rate_limited_until >= prev_until);
+        assert_eq!(
+            s.consecutive_rate_limits, 1,
+            "simultaneous 429 during active cooldown must not escalate streak"
+        );
+        assert_eq!(s.rate_limited_until, prev_until);
     }
 
-    // 3. Escalation continues to streak 3 (~40s +/- 20% = 32..48s when cleared first).
+    // A smaller explicit Retry-After during active cooldown neither shortens nor escalates.
+    assert!(pool.commit_failure_with_retry_after(
+        &acct,
+        "claude-sonnet-5.5",
+        ErrorType::Recoverable,
+        429,
+        Some("USER_REQUEST_RATE_EXCEEDED"),
+        Some("throttled"),
+        Some(5.0),
+    ));
+    {
+        let s = acct.state.lock();
+        assert_eq!(s.consecutive_rate_limits, 1);
+        assert_eq!(s.rate_limited_until, prev_until);
+    }
+
+    // A larger explicit Retry-After during active cooldown extends the window
+    // while still keeping streak at 1.
+    let before_ext = kiro_lb::store::now_f64();
+    assert!(pool.commit_failure_with_retry_after(
+        &acct,
+        "claude-sonnet-5.5",
+        ErrorType::Recoverable,
+        429,
+        Some("USER_REQUEST_RATE_EXCEEDED"),
+        Some("throttled"),
+        Some(60.0),
+    ));
+    {
+        let s = acct.state.lock();
+        assert_eq!(s.consecutive_rate_limits, 1);
+        assert!(
+            s.rate_limited_until >= before_ext + 59.0 && s.rate_limited_until <= before_ext + 62.0,
+            "larger Retry-After should extend active cooldown to ~60s, got delta={}",
+            s.rate_limited_until - before_ext
+        );
+    }
+
+    // 3. A subsequent 429 AFTER cooldown expiry DOES escalate to streak 2 (~20s +/- 20% = 16..24s),
+    //    and another after expiry escalates to streak 3 (~40s +/- 20% = 32..48s).
+    acct.state.lock().rate_limited_until = 0.0;
+    let t2 = kiro_lb::store::now_f64();
+    assert!(pool.commit_failure_with_retry_after(
+        &acct,
+        "claude-sonnet-5.5",
+        ErrorType::Recoverable,
+        429,
+        Some("USER_REQUEST_RATE_EXCEEDED"),
+        Some("throttled"),
+        None,
+    ));
+    {
+        let s = acct.state.lock();
+        assert_eq!(s.consecutive_rate_limits, 2);
+        let delta = s.rate_limited_until - t2;
+        assert!(
+            (15.5..=24.5).contains(&delta),
+            "streak 2 expected 16..24s jittered cooldown, got {delta:.2}s"
+        );
+    }
+
     acct.state.lock().rate_limited_until = 0.0;
     let t3 = kiro_lb::store::now_f64();
     assert!(pool.commit_failure_with_retry_after(
@@ -582,7 +689,34 @@ async fn pool_adaptive_429_escalates_honors_retry_after_decays_and_recovers_on_s
         assert_eq!(s.last_rate_limit_at, 0.0);
     }
 
-    // 5. After clean recovery, a new 429 starts back at streak 1 (~10s +/- 20%).
+    // 5. INSUFFICIENT_MODEL_CAPACITY uses a flat base cooldown without escalating
+    //    the account-wide consecutive_rate_limits streak across repeated episodes.
+    for attempt in 0..3 {
+        acct.state.lock().rate_limited_until = 0.0;
+        let t_cap = kiro_lb::store::now_f64();
+        assert!(pool.commit_failure_with_retry_after(
+            &acct,
+            "claude-sonnet-5.5",
+            ErrorType::Recoverable,
+            429,
+            Some("INSUFFICIENT_MODEL_CAPACITY"),
+            Some("model overloaded"),
+            None,
+        ));
+        let s = acct.state.lock();
+        assert_eq!(
+            s.consecutive_rate_limits, 0,
+            "INSUFFICIENT_MODEL_CAPACITY attempt {attempt} must not escalate streak"
+        );
+        let delta = s.rate_limited_until - t_cap;
+        assert!(
+            (9.5..=11.0).contains(&delta),
+            "INSUFFICIENT_MODEL_CAPACITY attempt {attempt} expected flat 10s base cooldown, got {delta:.2}s"
+        );
+    }
+
+    // 6. After clean recovery, a new account-level 429 starts back at streak 1 (~10s +/- 20%).
+    acct.state.lock().rate_limited_until = 0.0;
     let t_fresh = kiro_lb::store::now_f64();
     assert!(pool.commit_failure_with_retry_after(
         &acct,
@@ -603,7 +737,7 @@ async fn pool_adaptive_429_escalates_honors_retry_after_decays_and_recovers_on_s
         );
     }
 
-    // 6. Quiet-window decay resets an old streak without needing an intervening success.
+    // 7. Quiet-window decay resets an old streak without needing an intervening success.
     {
         let mut s = acct.state.lock();
         s.consecutive_rate_limits = 5;
@@ -616,7 +750,7 @@ async fn pool_adaptive_429_escalates_honors_retry_after_decays_and_recovers_on_s
         "claude-sonnet-5.5",
         ErrorType::Recoverable,
         429,
-        Some("INSUFFICIENT_MODEL_CAPACITY"),
+        Some("USER_REQUEST_RATE_EXCEEDED"),
         Some("throttled"),
         None,
     ));
@@ -630,7 +764,7 @@ async fn pool_adaptive_429_escalates_honors_retry_after_decays_and_recovers_on_s
         );
     }
 
-    // 7. Quota exhaustion reasons on 429 still route to quota quarantine, not rate-limit cooldown.
+    // 8. Quota exhaustion reasons on 429 still route to quota quarantine, not rate-limit cooldown.
     acct.state.lock().rate_limited_until = 0.0;
     assert!(pool.commit_failure_with_retry_after(
         &acct,
