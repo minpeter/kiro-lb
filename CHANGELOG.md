@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.22](https://github.com/minpeter/kiro-lb/compare/v0.2.21...v0.2.22) - 2026-12-29
+
+### Added
+
+- *(rate-limit)* concurrency defaults, per-account RPM token bucket, and adaptive 429 backoff ([#147](https://github.com/minpeter/kiro-lb/pull/147))
+
 ## [0.2.21](https://github.com/minpeter/kiro-lb/compare/v0.2.20...v0.2.21) - 2026-12-27
 
 ### Fixed
