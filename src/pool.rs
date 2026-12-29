@@ -861,6 +861,7 @@ impl AccountManager {
             _ => inner.current_index.min(n - 1),
         };
         drop(inner);
+        crate::upstream::http::remove_account_rpm_bucket(id);
         self.mark_dirty();
     }
 
@@ -1651,10 +1652,26 @@ impl AccountManager {
         jitter_fraction: f64,
         rand_unit: f64,
     ) -> f64 {
-        let base = base_seconds.max(1.0);
-        let max_cd = max_seconds.max(base);
-        let jitter = jitter_fraction.clamp(0.0, 0.5);
-        let rand = rand_unit.clamp(0.0, 1.0);
+        let base = if base_seconds.is_finite() {
+            base_seconds.max(1.0)
+        } else {
+            1.0
+        };
+        let max_cd = if max_seconds.is_finite() {
+            max_seconds.max(base)
+        } else {
+            base
+        };
+        let jitter = if jitter_fraction.is_finite() {
+            jitter_fraction.clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+        let rand = if rand_unit.is_finite() {
+            rand_unit.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let exp = (base * 2f64.powi(consecutive.saturating_sub(1).min(16) as i32)).min(max_cd);
         let factor = 1.0 + (rand * 2.0 - 1.0) * jitter;
         let jittered = (exp * factor).clamp(1.0, max_cd);

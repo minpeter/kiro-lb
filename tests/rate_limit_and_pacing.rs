@@ -318,6 +318,34 @@ async fn rpm_pacer_enforces_timeout_wakes_on_setting_change_and_routes_around_sa
         .expect("idle sibling must be chosen");
     assert_eq!(chosen.id, "rpm-b");
 
+    // Removing an account cleans up its RPM bucket so it does not leak in status.
+    let removed_label = kiro_lb::pool::account_label("rpm-a");
+    assert!(concurrency_status()["rpm"]["accounts"]
+        .get(&removed_label)
+        .is_some());
+    pool.remove_account("rpm-a");
+    assert!(!account_rpm_saturated("rpm-a"));
+    assert!(concurrency_status()["rpm"]["accounts"]
+        .get(&removed_label)
+        .is_none());
+
+    // Spacing-only limit (rpm = 0, min_spacing > 0) reports spacing in 503 detail.
+    set_tunables(0, 2, 1, 0, 0, 5_000);
+    reset_rpm_buckets();
+    acquire_rpm_slot("acct-spacing-only").await.unwrap();
+    let spacing_err = acquire_rpm_slot("acct-spacing-only").await.unwrap_err();
+    match spacing_err {
+        TransportError::Http {
+            status: 503,
+            detail,
+        } => {
+            assert!(detail.contains("per-account RPM slot"), "{detail}");
+            assert!(detail.contains("5000ms min spacing"), "{detail}");
+            assert!(!detail.contains("0 RPM limit"), "{detail}");
+        }
+        other => panic!("expected 503 spacing error, got {other:?}"),
+    }
+
     reset_concurrency();
 }
 
@@ -360,6 +388,34 @@ fn retry_after_parsing_supports_amz_ms_seconds_and_http_date() {
     assert_eq!(
         parse_retry_after_seconds_with_cap(&headers, 300.0, now_epoch),
         Some(25.0)
+    );
+
+    // Invalid calendar dates and extreme/overflowing years are rejected safely.
+    headers.remove("x-amz-retry-after");
+    for bad in [
+        "Sat, 31 Feb 2026 00:00:00 GMT",
+        "Fri, 29 Feb 2025 00:00:00 GMT",
+        "Thu, 31 Apr 2026 00:00:00 GMT",
+        "Mon, 01 Jan 999999999999999999 00:00:00 GMT",
+        "Mon, 01 Jan -9223372036854775808 00:00:00 GMT",
+    ] {
+        headers.insert("retry-after", bad.parse().unwrap());
+        assert_eq!(
+            parse_retry_after_seconds_with_cap(&headers, 300.0, now_epoch),
+            None,
+            "bad date should be rejected: {bad}"
+        );
+    }
+
+    // Valid leap day is accepted.
+    let feb28_2028 = 1_835_308_800.0; // Mon, 28 Feb 2028 00:00:00 GMT
+    headers.insert(
+        "retry-after",
+        "Tue, 29 Feb 2028 00:01:00 GMT".parse().unwrap(),
+    );
+    assert_eq!(
+        parse_retry_after_seconds_with_cap(&headers, 90_000.0, feb28_2028),
+        Some(86_460.0)
     );
 }
 
@@ -416,6 +472,20 @@ fn adaptive_429_backoff_formula_honors_retry_after_exponential_jitter_and_cap() 
     assert_eq!(
         AccountManager::compute_rate_limit_cooldown(3, Some(90.0), 10.0, 300.0, 0.0, 0.5),
         90.0
+    );
+
+    // Non-finite inputs never poison the computed cooldown with NaN.
+    let non_finite = AccountManager::compute_rate_limit_cooldown(
+        2,
+        Some(f64::NAN),
+        10.0,
+        300.0,
+        f64::NAN,
+        f64::NAN,
+    );
+    assert!(
+        non_finite.is_finite() && non_finite == 20.0,
+        "got {non_finite}"
     );
 }
 

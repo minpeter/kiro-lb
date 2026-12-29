@@ -432,7 +432,7 @@ fn gate(slot: &mut Option<Arc<DynamicGate>>, limit: usize) -> Option<Arc<Dynamic
     if limit == 0 {
         if let Some(existing) = slot.as_ref() {
             existing.set_limit(0);
-            if existing.load().0 == 0 {
+            if existing.load().0 == 0 && Arc::strong_count(existing) == 1 {
                 *slot = None;
             }
         }
@@ -491,10 +491,10 @@ pub fn account_concurrency_load(account: &str) -> Option<(usize, usize)> {
 
 async fn acquire(
     gate: Arc<DynamicGate>,
+    deadline: Instant,
     timeout: f64,
     label: &str,
 ) -> Result<ConcurrencyPermit, TransportError> {
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
     loop {
         let notified = gate.notify.notified();
         tokio::pin!(notified);
@@ -530,6 +530,7 @@ pub async fn concurrency_slot(account: &str) -> Result<Vec<ConcurrencyPermit>, T
         return Ok(vec![]);
     }
     let timeout = t.queue_timeout_seconds as f64;
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
     let (g, a) = {
         let mut guard = GATES.lock();
         let gates = guard.get_or_insert_with(Gates::default);
@@ -550,10 +551,10 @@ pub async fn concurrency_slot(account: &str) -> Result<Vec<ConcurrencyPermit>, T
     let mut permits = Vec::new();
     let result = async {
         if let Some(g) = g {
-            permits.push(acquire(g, timeout, "global").await?);
+            permits.push(acquire(g, deadline, timeout, "global").await?);
         }
         if let Some(a) = a {
-            permits.push(acquire(a, timeout, "per-account").await?);
+            permits.push(acquire(a, deadline, timeout, "per-account").await?);
         }
         Ok::<(), TransportError>(())
     }
@@ -591,7 +592,6 @@ pub fn effective_rpm_burst(rpm: usize, configured_burst: usize) -> usize {
 #[derive(Clone, Debug)]
 pub struct TokenBucket {
     tokens: f64,
-    capacity: f64,
     last_refill: Instant,
     last_dispatch: Option<Instant>,
 }
@@ -601,7 +601,6 @@ impl TokenBucket {
         let cap = capacity.max(1) as f64;
         Self {
             tokens: cap,
-            capacity: cap,
             last_refill: now,
             last_dispatch: None,
         }
@@ -618,7 +617,6 @@ impl TokenBucket {
         } else {
             self.tokens = self.tokens.min(cap);
         }
-        self.capacity = cap;
         self.last_refill = now;
     }
 
@@ -698,6 +696,12 @@ pub fn reset_rpm_buckets() {
     rpm_notify().notify_waiters();
 }
 
+pub fn remove_account_rpm_bucket(account: &str) {
+    if let Some(buckets) = RPM_BUCKETS.lock().as_mut() {
+        buckets.remove(account);
+    }
+}
+
 pub fn sync_rpm_limits() {
     rpm_notify().notify_waiters();
 }
@@ -740,13 +744,16 @@ pub async fn acquire_rpm_slot(account: &str) -> Result<(), TransportError> {
     let timeout = settings::tunables().queue_timeout_seconds.max(1) as f64;
     let deadline = Instant::now() + Duration::from_secs_f64(timeout);
     loop {
+        // Register before reading tunables so a concurrent `sync_rpm_limits()`
+        // after `set_tunable` can never be missed between reading stale limits
+        // and sleeping.
+        let notified = rpm_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let (rpm, burst, min_spacing) = rpm_settings();
         if rpm == 0 && min_spacing.is_zero() {
             return Ok(());
         }
-        let notified = rpm_notify().notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
         let wait = {
             let now = Instant::now();
             let mut guard = RPM_BUCKETS.lock();
@@ -761,7 +768,12 @@ pub async fn acquire_rpm_slot(account: &str) -> Result<(), TransportError> {
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let msg = format!("waited {timeout:.0}s for a per-account RPM slot ({rpm} RPM limit)");
+            let limit_desc = if rpm > 0 {
+                format!("{rpm} RPM limit")
+            } else {
+                format!("{}ms min spacing", min_spacing.as_millis())
+            };
+            let msg = format!("waited {timeout:.0}s for a per-account RPM slot ({limit_desc})");
             tracing::warn!("[RatePacer] Rejected a request: {msg}");
             return Err(TransportError::Http {
                 status: 503,
@@ -880,6 +892,21 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// Parses an RFC 9110 IMF-fixdate (`Wed, 21 Oct 2015 07:28:00 GMT`) into Unix epoch seconds.
 fn parse_imf_fixdate_epoch(raw: &str) -> Option<f64> {
     let (_, rest) = raw.trim().split_once(',')?;
@@ -904,6 +931,9 @@ fn parse_imf_fixdate_epoch(raw: &str) -> Option<f64> {
         _ => return None,
     };
     let year: i64 = parts[2].parse().ok()?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
     let hms: Vec<&str> = parts[3].split(':').collect();
     if hms.len() != 3 {
         return None;
@@ -911,7 +941,8 @@ fn parse_imf_fixdate_epoch(raw: &str) -> Option<f64> {
     let hour: u32 = hms[0].parse().ok()?;
     let min: u32 = hms[1].parse().ok()?;
     let sec: u32 = hms[2].parse().ok()?;
-    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
     let days = days_from_civil(year, month, day);
@@ -975,8 +1006,13 @@ pub fn parse_account_retry_after_seconds(headers: &reqwest::header::HeaderMap) -
 }
 
 fn jittered_inline_retry_delay(attempt: u32) -> f64 {
-    let base = config::BASE_RETRY_DELAY * 2f64.powi(attempt as i32);
-    let jitter = config::get().account_rate_limit_jitter.clamp(0.0, 0.5);
+    let base = config::BASE_RETRY_DELAY * 2f64.powi(attempt.min(16) as i32);
+    let raw_jitter = config::get().account_rate_limit_jitter;
+    let jitter = if raw_jitter.is_finite() {
+        raw_jitter.clamp(0.0, 0.5)
+    } else {
+        0.0
+    };
     let factor = 1.0 + (rand::thread_rng().gen::<f64>() * 2.0 - 1.0) * jitter;
     (base * factor).max(0.05)
 }

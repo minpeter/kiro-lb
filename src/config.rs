@@ -238,8 +238,14 @@ impl Config {
                 1,
                 3600,
             ),
-            account_rate_limit_jitter: env_parse("ACCOUNT_RATE_LIMIT_JITTER", 0.2_f64)
-                .clamp(0.0, 0.5),
+            account_rate_limit_jitter: {
+                let v = env_parse("ACCOUNT_RATE_LIMIT_JITTER", 0.2_f64);
+                if v.is_finite() {
+                    v.clamp(0.0, 0.5)
+                } else {
+                    0.2
+                }
+            },
             default_max_concurrency: bounded_debug_int("DEFAULT_MAX_CONCURRENCY", 0, 0, 512),
             default_max_account_concurrency: bounded_debug_int(
                 "DEFAULT_MAX_ACCOUNT_CONCURRENCY",
