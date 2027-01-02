@@ -904,6 +904,58 @@ pub fn update_data_api_key(id: &str, patch: &KeyPatch) -> Result<bool, String> {
     Ok(updated > 0)
 }
 
+// ----- dashboard sessions ----------------------------------------------------------------
+
+/// Persists a newly issued dashboard session and prunes already-expired rows.
+pub fn create_dashboard_session(session_id: &str, expires_at: i64) -> rusqlite::Result<()> {
+    let now = store::now_i64();
+    store::with(|c| {
+        c.execute(
+            "DELETE FROM dashboard_sessions WHERE expires_at <= ?1",
+            [now],
+        )?;
+        c.execute(
+            "INSERT INTO dashboard_sessions(session_id, expires_at) VALUES (?1, ?2)",
+            params![session_id, expires_at],
+        )?;
+        Ok(())
+    })
+}
+
+/// Returns `true` only when `session_id` exists in SQLite and has not expired.
+/// Fails closed (`false`) if the store cannot be read.
+pub fn dashboard_session_active(session_id: &str, now: i64) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    store::with(|c| {
+        let mut stmt = c.prepare_cached(
+            "SELECT 1 FROM dashboard_sessions WHERE session_id = ?1 AND expires_at > ?2",
+        )?;
+        stmt.query_row(params![session_id, now], |_| Ok(true))
+            .optional()
+    })
+    .map_err(|e| tracing::error!("Cannot verify dashboard session: {e}"))
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+/// Removes a dashboard session from SQLite so its cookie is immediately invalid.
+pub fn revoke_dashboard_session(session_id: &str) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    store::with(|c| {
+        c.execute(
+            "DELETE FROM dashboard_sessions WHERE session_id = ?1",
+            [session_id],
+        )
+    })
+    .map_err(|e| tracing::error!("Cannot revoke dashboard session: {e}"))
+    .is_ok_and(|rows| rows > 0)
+}
+
 pub fn normalized_model_filter(model: &str) -> Vec<String> {
     let mut v = vec![model.to_owned()];
     let n = normalize_model_name(model);

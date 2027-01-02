@@ -23,12 +23,24 @@ use crate::{browser_login, config, device_login, model_costs, prompt_filter, sto
 const COOKIE: &str = "kiro_lb_session";
 const SESSION_TTL: i64 = 12 * 60 * 60;
 
-fn sign(expires: i64) -> String {
+fn new_session_id() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn sign_payload(session_id: &str, expires: i64) -> String {
+    let payload = format!("{session_id}.{expires}");
     let mut mac =
         Hmac::<Sha256>::new_from_slice(config::get().dashboard_password.as_bytes()).expect("hmac");
-    mac.update(expires.to_string().as_bytes());
-    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    format!("{expires}.{sig}")
+    mac.update(payload.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+}
+
+fn sign(session_id: &str, expires: i64) -> String {
+    let sig = sign_payload(session_id, expires);
+    format!("{session_id}.{expires}.{sig}")
 }
 
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -43,25 +55,43 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         })
 }
 
-fn authenticated(headers: &HeaderMap) -> bool {
+/// Parses a 3-part `{session_id}.{expires}.{sig}` cookie and verifies its
+/// HMAC-SHA256 signature in constant time. Legacy 2-part cookies are rejected.
+fn verify_cookie(token: &str) -> Option<(&str, i64)> {
     if config::get().dashboard_password.is_empty() {
-        return false;
+        return None;
     }
+    let mut parts = token.split('.');
+    let session_id = parts.next()?;
+    let raw_expiry = parts.next()?;
+    let supplied = parts.next()?;
+    if parts.next().is_some() || session_id.is_empty() || supplied.is_empty() {
+        return None;
+    }
+    let expiry = raw_expiry.parse::<i64>().ok()?;
+    if expiry.to_string() != raw_expiry {
+        return None;
+    }
+    let expected = sign_payload(session_id, expiry);
+    use subtle::ConstantTimeEq;
+    if supplied.len() == expected.len()
+        && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))
+    {
+        Some((session_id, expiry))
+    } else {
+        None
+    }
+}
+
+fn authenticated(headers: &HeaderMap) -> bool {
     let Some(token) = cookie_value(headers, COOKIE) else {
         return false;
     };
-    let Some((raw, supplied)) = token.split_once('.') else {
+    let Some((session_id, expiry)) = verify_cookie(token) else {
         return false;
     };
-    let Ok(expiry) = raw.parse::<i64>() else {
-        return false;
-    };
-    let expected = sign(expiry);
-    let expected = expected.split_once('.').map(|x| x.1).unwrap_or("");
-    use subtle::ConstantTimeEq;
-    expiry > store::now_i64()
-        && supplied.len() == expected.len()
-        && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))
+    let now = store::now_i64();
+    expiry > now && ds::dashboard_session_active(session_id, now)
 }
 
 fn require(headers: &HeaderMap) -> Result<(), Response> {
@@ -212,7 +242,22 @@ pub async fn login(headers: HeaderMap, body: Bytes) -> Response {
     {
         return detail(401, "Invalid password");
     }
-    let token = sign(store::now_i64() + SESSION_TTL);
+    let session_id = new_session_id();
+    let expires_at = store::now_i64() + SESSION_TTL;
+    let sid = session_id.clone();
+    match tokio::task::spawn_blocking(move || ds::create_dashboard_session(&sid, expires_at)).await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!("Could not persist dashboard session: {e}");
+            return detail(500, "Could not create dashboard session");
+        }
+        Err(e) => {
+            tracing::error!("Dashboard session persistence task failed: {e}");
+            return detail(500, "Could not create dashboard session");
+        }
+    }
+    let token = sign(&session_id, expires_at);
     let secure = if secure_cookie(&headers) {
         "; Secure"
     } else {
@@ -231,6 +276,10 @@ pub async fn login(headers: HeaderMap, body: Bytes) -> Response {
 }
 
 pub async fn logout(headers: HeaderMap) -> Response {
+    if let Some((session_id, _)) = cookie_value(&headers, COOKIE).and_then(verify_cookie) {
+        let sid = session_id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || ds::revoke_dashboard_session(&sid)).await;
+    }
     let secure = if secure_cookie(&headers) {
         "; Secure"
     } else {
