@@ -4,9 +4,13 @@ use axum::body::Body;
 use axum::http::Request;
 use axum::routing::{get, post};
 use axum::Router;
+use base64::Engine;
+use hmac::{Hmac, Mac};
 use kiro_lb::pool::AccountManager;
+use sha2::Sha256;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 const ROOT: &str = "root-secret-key";
@@ -129,6 +133,10 @@ async fn exposed_gateway_rejects_before_reading_bodies_and_trusts_only_configure
             "/api/dashboard/login",
             post(kiro_lb::routes_dashboard::login),
         )
+        .route(
+            "/api/dashboard/logout",
+            post(kiro_lb::routes_dashboard::logout),
+        )
         .layer(axum::middleware::from_fn(
             kiro_lb::routes_dashboard::dashboard_guard,
         ));
@@ -211,4 +219,324 @@ async fn exposed_gateway_rejects_before_reading_bodies_and_trusts_only_configure
         .body(Body::from(vec![b' '; 128 * 1024]))
         .unwrap();
     assert_eq!(status(&dashboard, oversized_login).await, 413);
+
+    // ----- CWE-613: server-side dashboard session revocation -----------------
+    let get_keys = |cookie_hdr: &str| {
+        Request::get("/api/dashboard/keys")
+            .header("cookie", cookie_hdr)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let post_logout = |cookie_hdr: Option<&str>| {
+        let mut b =
+            Request::post("/api/dashboard/logout").header("content-type", "application/json");
+        if let Some(c) = cookie_hdr {
+            b = b.header("cookie", c);
+        }
+        b.body(Body::from("{}")).unwrap()
+    };
+    let hmac_b64 = |msg: &str| {
+        let mut mac = Hmac::<Sha256>::new_from_slice(PASSWORD.as_bytes()).unwrap();
+        mac.update(msg.as_bytes());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    };
+
+    // 1. Active session accesses protected admin endpoint.
+    assert_eq!(status(&dashboard, get_keys(&cookie)).await, 200);
+
+    // Parse active cookie parts: kiro_lb_session={sid}.{expires}.{sig}
+    let raw_token = cookie.strip_prefix("kiro_lb_session=").unwrap();
+    let parts: Vec<&str> = raw_token.split('.').collect();
+    assert_eq!(
+        parts.len(),
+        3,
+        "session cookie must be 3-part sid.expires.sig"
+    );
+    let (active_sid, active_expires, active_sig) = (parts[0], parts[1], parts[2]);
+
+    // 2. Legacy 2-part "{expires}.{sig}" cookie is rejected even with valid password HMAC.
+    let future_exp = kiro_lb::store::now_i64() + 3600;
+    let legacy_cookie = format!(
+        "kiro_lb_session={future_exp}.{}",
+        hmac_b64(&future_exp.to_string())
+    );
+    assert_eq!(
+        status(&dashboard, get_keys(&legacy_cookie)).await,
+        401,
+        "legacy 2-part cookie must be rejected"
+    );
+
+    // 3. Forged session_id cookies (tampered sid OR unpersisted sid with valid HMAC) are rejected.
+    let tampered_sid_cookie = format!("kiro_lb_session=forged-sid.{active_expires}.{active_sig}");
+    assert_eq!(
+        status(&dashboard, get_keys(&tampered_sid_cookie)).await,
+        401,
+        "tampered session_id must be rejected"
+    );
+    let ghost_payload = format!("ghost-session-id.{future_exp}");
+    let ghost_signed_cookie = format!(
+        "kiro_lb_session={ghost_payload}.{}",
+        hmac_b64(&ghost_payload)
+    );
+    assert_eq!(
+        status(&dashboard, get_keys(&ghost_signed_cookie)).await,
+        401,
+        "signed cookie without an active server-side session row must be rejected"
+    );
+
+    // 4. Logout with a forged signature must NOT revoke another user's active session.
+    let forged_logout_cookie = format!("kiro_lb_session={active_sid}.{active_expires}.AAAAforged");
+    let forged_logout_res = dashboard
+        .clone()
+        .oneshot(post_logout(Some(&forged_logout_cookie)))
+        .await
+        .unwrap();
+    assert_eq!(forged_logout_res.status().as_u16(), 200);
+    assert!(
+        forged_logout_res.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"),
+        "logout still clears client cookie"
+    );
+    assert_eq!(
+        status(&dashboard, get_keys(&cookie)).await,
+        200,
+        "forged-signature logout must not revoke victim's active session"
+    );
+
+    // Logout with no cookie or expired cookie still succeeds cleanly with 200 + Max-Age=0.
+    assert_eq!(status(&dashboard, post_logout(None)).await, 200);
+    let expired_exp = kiro_lb::store::now_i64() - 60;
+    let expired_payload = format!("expired-sid.{expired_exp}");
+    let expired_cookie = format!(
+        "kiro_lb_session={expired_payload}.{}",
+        hmac_b64(&expired_payload)
+    );
+    assert_eq!(
+        status(&dashboard, post_logout(Some(&expired_cookie))).await,
+        200
+    );
+
+    // 5. Real logout revokes the session server-side; reusing the old cookie gets 401.
+    assert_eq!(status(&dashboard, post_logout(Some(&cookie))).await, 200);
+    assert_eq!(
+        status(&dashboard, get_keys(&cookie)).await,
+        401,
+        "logged-out cookie must be rejected on reuse"
+    );
+
+    // 6. Re-login issues a new session; old cookie stays 401, only new cookie gets 200.
+    let relogin = kiro_lb::routes_dashboard::login(
+        headers(&[("content-type", "application/json")]),
+        bytes::Bytes::from(format!("{{\"password\":\"{PASSWORD}\"}}")),
+    )
+    .await;
+    assert_eq!(relogin.status().as_u16(), 200);
+    let new_cookie = relogin.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_cookie, cookie);
+    assert_eq!(
+        status(&dashboard, get_keys(&cookie)).await,
+        401,
+        "previously revoked cookie stays 401 after re-login"
+    );
+    assert_eq!(
+        status(&dashboard, get_keys(&new_cookie)).await,
+        200,
+        "new session cookie succeeds"
+    );
+
+    // 7. Expired sessions are pruned when a new session is created.
+    let past = kiro_lb::store::now_i64() - 10;
+    kiro_lb::dashboard_store::create_dashboard_session("stale-session-to-prune", past).unwrap();
+    assert!(!kiro_lb::dashboard_store::dashboard_session_active(
+        "stale-session-to-prune",
+        kiro_lb::store::now_i64()
+    ));
+    let _ = kiro_lb::routes_dashboard::login(
+        headers(&[("content-type", "application/json")]),
+        bytes::Bytes::from(format!("{{\"password\":\"{PASSWORD}\"}}")),
+    )
+    .await;
+    let remaining_stale: i64 = kiro_lb::store::with(|c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM dashboard_sessions WHERE session_id = 'stale-session-to-prune'",
+            [],
+            |r| r.get(0),
+        )
+    })
+    .unwrap();
+    assert_eq!(remaining_stale, 0, "expired session row must be pruned");
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn spawn_gateway(dir: &std::path::Path, port: u16) -> ChildGuard {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kirolb"));
+    cmd.current_dir(dir)
+        .env("PROXY_API_KEY", ROOT)
+        .env("DASHBOARD_AUTH", "true")
+        .env("DASHBOARD_PASSWORD", PASSWORD)
+        .env("SERVER_HOST", "127.0.0.1")
+        .env("SERVER_PORT", port.to_string())
+        .env("DASHBOARD_DATA_DIR", dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let guard = ChildGuard(cmd.spawn().unwrap());
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        if let Ok(r) = client.get(&health_url).send().await {
+            if r.status().as_u16() == 200 {
+                return guard;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("gateway did not become healthy on port {port}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dashboard_session_revocation_persists_across_server_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Start server instance #1, log in twice, and log out session A while keeping session B active.
+    let port1 = free_port();
+    let server1 = spawn_gateway(dir.path(), port1).await;
+    let base1 = format!("http://127.0.0.1:{port1}");
+
+    let login = |base: &str| {
+        let client = client.clone();
+        let url = format!("{base}/api/dashboard/login");
+        async move {
+            let res = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(format!("{{\"password\":\"{PASSWORD}\"}}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status().as_u16(), 200);
+            res.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    let cookie_a = login(&base1).await;
+    let cookie_b = login(&base1).await;
+    assert_ne!(cookie_a, cookie_b);
+
+    for c in [&cookie_a, &cookie_b] {
+        let res = client
+            .get(format!("{base1}/api/dashboard/keys"))
+            .header("cookie", c)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 200);
+    }
+
+    // Revoke session A via logout.
+    let logout_res = client
+        .post(format!("{base1}/api/dashboard/logout"))
+        .header("content-type", "application/json")
+        .header("cookie", &cookie_a)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_res.status().as_u16(), 200);
+
+    // Confirm session A is 401 and session B is still 200 before restart.
+    assert_eq!(
+        client
+            .get(format!("{base1}/api/dashboard/keys"))
+            .header("cookie", &cookie_a)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("{base1}/api/dashboard/keys"))
+            .header("cookie", &cookie_b)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Stop instance #1 and start instance #2 against the same SQLite database (true SQLite reopen).
+    drop(server1);
+    let port2 = free_port();
+    let _server2 = spawn_gateway(dir.path(), port2).await;
+    let base2 = format!("http://127.0.0.1:{port2}");
+
+    assert_eq!(
+        client
+            .get(format!("{base2}/api/dashboard/keys"))
+            .header("cookie", &cookie_a)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401,
+        "revoked session must remain 401 after SQLite reopen / server restart"
+    );
+    assert_eq!(
+        client
+            .get(format!("{base2}/api/dashboard/keys"))
+            .header("cookie", &cookie_b)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200,
+        "active session must remain 200 after SQLite reopen / server restart"
+    );
 }

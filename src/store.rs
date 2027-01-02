@@ -180,6 +180,12 @@ pub fn initialize() -> rusqlite::Result<()> {
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS dashboard_sessions (
+                session_id TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_expires_at
+                ON dashboard_sessions(expires_at);
             CREATE TABLE IF NOT EXISTS request_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at INTEGER NOT NULL,
